@@ -1,0 +1,1451 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Client of OliviaDB's native protocol (`native-protocol.md` of the specification
+//! repository): one long-lived connection (TCP, TLS or a Unix socket) carrying many requests
+//! at once, reads answered as **rows**: each node's stored key component and value bytes,
+//! described by type descriptors the connection receives once. Nothing is converted on
+//! arrival: a [`Node`] borrows its bytes from the received frame, and a field is decoded only
+//! when it is read ([`Node::str`], [`Node::int`], [`Node::decimal`], ...), by a [`Field`]
+//! resolved once per descriptor ([`Desc::field`]).
+//!
+//! ```no_run
+//! use oliviadb::native::Native;
+//! # fn main() -> oliviadb::Result<()> {
+//! // TLS (the image's native port, OLIVIADB_NATIVE=1); ca_file for its self-signed certificate.
+//! let tls = oliviadb::native::TlsOptions { ca_file: Some("oliviadb-ca.pem".into()), server_name: None };
+//! let db = Native::connect_tls("localhost:7655", &tls, "token", "my-api-key")?;
+//! let rows = db.get("Customer/C1", &[("tree", "true"), ("each", "100")])?;
+//! for n in rows.nodes() {
+//!     let n = n?;
+//!     if let Some(f) = n.desc().field("amount") {
+//!         println!("{} {:?}", n.desc().type_name(), n.decimal(&f));
+//!     }
+//! }
+//! # Ok(()) }
+//! ```
+//!
+//! [`Rows::to_json`] gives a result as the HTTP API's JSON answer (for debugging and the
+//! contract tests, which compare the two).
+
+use crate::{Error, Problem, Result};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+
+const HEADER: usize = 10;
+const MORE: u8 = 0x02;
+
+mod op {
+    pub const HELLO: u8 = 0x01;
+    pub const READY: u8 = 0x02;
+    pub const AUTH: u8 = 0x03;
+    pub const AUTH_OK: u8 = 0x04;
+    pub const REQUEST: u8 = 0x10;
+    pub const DESCRIBE: u8 = 0x11;
+    pub const ROWS: u8 = 0x12;
+    pub const JSON: u8 = 0x13;
+    pub const ERROR: u8 = 0x14;
+    pub const CHANGE: u8 = 0x15;
+    pub const END: u8 = 0x16;
+    pub const UNDESCRIBE: u8 = 0x17;
+    pub const CANCEL: u8 = 0x20;
+}
+
+// ---- body fields (spec section 2: big-endian integers, LEB128 varints) ----
+
+struct Rd<'a> {
+    b: &'a [u8],
+    p: usize,
+}
+
+fn short() -> Error {
+    Error::Decode("a frame shorter than its fields".into())
+}
+
+impl<'a> Rd<'a> {
+    fn new(b: &'a [u8]) -> Rd<'a> {
+        Rd { b, p: 0 }
+    }
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let s = self.b.get(self.p..self.p.checked_add(n).ok_or_else(short)?).ok_or_else(short)?;
+        self.p += n;
+        Ok(s)
+    }
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Result<u16> {
+        Ok(u16::from_be_bytes(self.take(2)?.try_into().unwrap()))
+    }
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_be_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_be_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn varint(&mut self) -> Result<u64> {
+        let mut v = 0u64;
+        for i in 0..10 {
+            let x = self.u8()?;
+            v |= ((x & 0x7F) as u64) << (7 * i);
+            if x & 0x80 == 0 {
+                return Ok(v);
+            }
+        }
+        Err(Error::Decode("a varint longer than 10 bytes".into()))
+    }
+    fn lp(&mut self) -> Result<&'a [u8]> {
+        let n = self.varint()? as usize;
+        self.take(n)
+    }
+    fn str(&mut self) -> Result<&'a str> {
+        std::str::from_utf8(self.lp()?).map_err(|_| Error::Decode("a string that is not UTF-8".into()))
+    }
+    fn done(&self) -> bool {
+        self.p == self.b.len()
+    }
+}
+
+fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+fn put_lp(out: &mut Vec<u8>, b: &[u8]) {
+    put_varint(out, b.len() as u64);
+    out.extend_from_slice(b);
+}
+
+fn frame(op: u8, stream: u32, body: &[u8]) -> Vec<u8> {
+    let mut f = Vec::with_capacity(HEADER + body.len());
+    f.extend_from_slice(&((HEADER - 4 + body.len()) as u32).to_be_bytes());
+    f.push(op);
+    f.push(0);
+    f.extend_from_slice(&stream.to_be_bytes());
+    f.extend_from_slice(body);
+    f
+}
+
+// ---- types ----
+
+/// A logical type of a field or key part (`schema.md` 4.1).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Type {
+    String,
+    Bytes(usize),
+    Int {
+        signed: bool,
+    },
+    Decimal {
+        scale: u32,
+    },
+    Date,
+    Timestamp,
+    Bool,
+    Float64,
+    /// Members: (name, stored value).
+    Enum(Vec<(String, String)>),
+    Text,
+    Ref,
+}
+
+fn parse_type(t: &str) -> Result<Type> {
+    let bad = || Error::Decode(format!("type {t}"));
+    Ok(if t.starts_with("string(") {
+        Type::String
+    } else if let Some(n) = t.strip_prefix("bytes(").and_then(|x| x.strip_suffix(')')) {
+        Type::Bytes(n.parse().map_err(|_| bad())?)
+    } else if let Some(s) = t.strip_prefix("decimal(").and_then(|x| x.strip_suffix(')')) {
+        Type::Decimal { scale: s.split(',').nth(1).unwrap_or("0").trim().parse().map_err(|_| bad())? }
+    } else if t.starts_with("int") {
+        Type::Int { signed: true }
+    } else if t.starts_with("uint") {
+        Type::Int { signed: false }
+    } else {
+        match t {
+            "date" => Type::Date,
+            "timestamp" => Type::Timestamp,
+            "bool" => Type::Bool,
+            "float64" => Type::Float64,
+            "text" => Type::Text,
+            _ => {
+                let v: Value = serde_json::from_str(t).map_err(|_| bad())?;
+                if let Some(m) = v.get("enum").and_then(|e| e.as_array()) {
+                    Type::Enum(m.iter().map(|x| (x["name"].as_str().unwrap_or("").to_string(), x["value"].as_str().unwrap_or("").to_string())).collect())
+                } else if v.get("ref").is_some() {
+                    Type::Ref
+                } else {
+                    return Err(bad());
+                }
+            }
+        }
+    })
+}
+
+/// A field of a descriptor: where it lies in a node's data and whether the caller sees it.
+#[derive(Debug, Clone)]
+pub struct Field {
+    pub number: u32,
+    pub name: String,
+    pub ty: Type,
+    /// In the tail (`offset` is then the index among the tail fields).
+    pub tail: bool,
+    pub offset: usize,
+    pub length: usize,
+    pub scale: u32,
+    /// 0 hidden, 1 shown, 2 masked (spec section 5).
+    pub shown: u8,
+    /// A variant case's discriminator and values, when the field belongs to one.
+    case: Option<(u32, Vec<String>)>,
+}
+
+/// A type descriptor (spec section 5).
+#[derive(Debug)]
+pub struct Desc {
+    pub layout: String,
+    pub type_path: String,
+    bucket: usize,
+    ordinal: bool,
+    /// Key parts: name, type, descending.
+    pub key: Vec<(String, Type, bool)>,
+    fixed: usize,
+    pub fields: Vec<Field>,
+    defaults: Vec<(Field, Vec<u8>)>,
+    children: HashMap<u16, String>,
+    /// The fixed `string(n)` fields outside variant cases, by offset (offset, n): node values
+    /// carry them trimmed (spec native-protocol.md section 6.3).
+    strs: Vec<(usize, usize)>,
+}
+
+impl Desc {
+    /// The node type's name (the last segment of its type path).
+    pub fn type_name(&self) -> &str {
+        self.type_path.rsplit('/').next().unwrap_or("")
+    }
+    /// The aggregate's name.
+    pub fn aggregate(&self) -> &str {
+        self.type_path.split('/').next().unwrap_or("")
+    }
+    /// A field by name, to read it from nodes of this descriptor.
+    pub fn field(&self, name: &str) -> Option<Field> {
+        self.fields.iter().find(|f| f.name == name).cloned()
+    }
+}
+
+fn read_field(r: &mut Rd) -> Result<Field> {
+    Ok(Field {
+        number: r.varint()? as u32,
+        name: r.str()?.to_string(),
+        ty: parse_type(r.str()?)?,
+        tail: r.u8()? == 1,
+        offset: r.varint()? as usize,
+        length: r.varint()? as usize,
+        scale: r.u8()? as u32,
+        shown: r.u8()?,
+        case: None,
+    })
+}
+
+fn describe(body: &[u8]) -> Result<(u64, Desc)> {
+    let mut r = Rd::new(body);
+    let id = r.varint()?;
+    let layout = format!("sha256:{}", r.take(32)?.iter().map(|x| format!("{x:02x}")).collect::<String>());
+    let _agg = r.str()?;
+    let type_path = r.str()?.to_string();
+    let _code = r.u16()?;
+    let (bucket, ordinal) = (r.u8()? as usize, r.u8()? == 1);
+    let mut key = vec![];
+    for _ in 0..r.varint()? {
+        let n = r.str()?.to_string();
+        let t = parse_type(r.str()?)?;
+        let desc = r.u8()? == 1;
+        let coll = r.str()?;
+        if !coll.is_empty() && coll != "binary" {
+            return Err(Error::Decode(format!("key collation {coll}: this client reads binary collations only")));
+        }
+        key.push((n, t, desc));
+    }
+    let fixed = r.varint()? as usize;
+    let mut fields = vec![];
+    for _ in 0..r.varint()? {
+        fields.push(read_field(&mut r)?);
+    }
+    for _ in 0..r.varint()? {
+        let d = r.varint()? as u32;
+        let vals: Vec<String> = (0..r.varint()?).map(|_| r.str().map(String::from)).collect::<Result<_>>()?;
+        for _ in 0..r.varint()? {
+            let mut f = read_field(&mut r)?;
+            f.case = Some((d, vals.clone()));
+            fields.push(f);
+        }
+    }
+    let mut defaults = vec![];
+    for _ in 0..r.varint()? {
+        let f = read_field(&mut r)?;
+        defaults.push((f, r.lp()?.to_vec()));
+    }
+    let mut children = HashMap::new();
+    for _ in 0..r.varint()? {
+        let c = r.u16()?;
+        children.insert(c, r.str()?.to_string());
+    }
+    let mut strs: Vec<(usize, usize)> =
+        fields.iter().filter(|f| f.case.is_none() && !f.tail && matches!(f.ty, Type::String)).map(|f| (f.offset, f.length)).collect();
+    strs.sort_unstable();
+    Ok((id, Desc { layout, type_path, bucket, ordinal, key, fixed, fields, defaults, children, strs }))
+}
+
+type Descs = Arc<HashMap<u64, Arc<Desc>>>;
+
+// ---- values ----
+
+fn be_int(b: &[u8], signed: bool) -> i128 {
+    let mut v: i128 = if signed && b.first().is_some_and(|x| x & 0x80 != 0) { -1 } else { 0 };
+    for &x in b {
+        v = (v << 8) | x as i128;
+    }
+    v
+}
+
+fn packed(b: &[u8]) -> Option<i128> {
+    let mut v: i128 = 0;
+    for (i, &x) in b.iter().enumerate() {
+        let (hi, lo) = (x >> 4, x & 15);
+        if hi > 9 {
+            return None;
+        }
+        v = v * 10 + hi as i128;
+        if i + 1 < b.len() {
+            if lo > 9 {
+                return None;
+            }
+            v = v * 10 + lo as i128;
+        } else {
+            return match lo {
+                0xC | 0xF | 0xA | 0xE => Some(v),
+                0xD | 0xB => Some(-v),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// A decimal's text with `scale` digits after the point.
+pub fn decimal_text(unscaled: i128, scale: u32) -> String {
+    let digits = unscaled.unsigned_abs().to_string();
+    let s = scale as usize;
+    let body = if s == 0 {
+        digits
+    } else {
+        let d = format!("{digits:0>width$}", width = s + 1);
+        format!("{}.{}", &d[..d.len() - s], &d[d.len() - s..])
+    };
+    if unscaled < 0 {
+        format!("-{body}")
+    } else {
+        body
+    }
+}
+
+fn civil(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+/// `YYYY-MM-DD` of days since 1970-01-01.
+pub fn date_text(days: i64) -> String {
+    let (y, m, d) = civil(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// `YYYY-MM-DDTHH:MM:SS.ffffffZ` of microseconds since the epoch.
+pub fn timestamp_text(us: i64) -> String {
+    let (days, rem) = (us.div_euclid(86_400_000_000), us.rem_euclid(86_400_000_000));
+    format!("{}T{:02}:{:02}:{:02}.{:06}Z", date_text(days), rem / 3_600_000_000, rem / 60_000_000 % 60, rem / 1_000_000 % 60, rem % 1_000_000)
+}
+
+fn int_json(v: i128) -> Value {
+    if v.unsigned_abs() < (1u128 << 53) {
+        json!(v as i64)
+    } else {
+        json!(v.to_string())
+    }
+}
+
+// ---- nodes ----
+
+/// One node of a result: borrowed from the frame it came in.
+pub struct Node<'a> {
+    desc: Arc<Desc>,
+    pub depth: usize,
+    /// The node's own key component, as stored (`path-keys.md`).
+    pub key: &'a [u8],
+    /// The value as received: layout bytes, with the fixed strings trimmed (`trim`).
+    data: &'a [u8],
+    /// Where each fixed string is in `data`: (layout offset, n, offset in data, trimmed
+    /// length). Empty: `data` is layout bytes as they are.
+    trim: Vec<(usize, usize, usize, usize)>,
+    masks: Vec<(u32, &'a str)>,
+    /// The granted child listings (a tree read), by type name.
+    pub lists: Option<Vec<String>>,
+    /// LOOKUP: the indexed node's path; SEARCH: the parent path and the score.
+    pub hit: Option<&'a str>,
+    pub parent: Option<&'a str>,
+    pub score: Option<f32>,
+}
+
+/// A key part's value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeyValue {
+    Int(i128),
+    Float(f64),
+    Bool(bool),
+    Bytes(Vec<u8>),
+    Str(String),
+}
+
+impl<'a> Node<'a> {
+    pub fn desc(&self) -> &Desc {
+        &self.desc
+    }
+
+    /// The bytes at a layout offset and length: a fixed string's trimmed bytes, any other
+    /// range where the strings before it leave it in `data`.
+    fn span(&self, off: usize, len: usize) -> Option<&'a [u8]> {
+        if self.trim.is_empty() {
+            return self.data.get(off..off + len);
+        }
+        if let Some(&(_, _, wo, k)) = self.trim.iter().find(|t| t.0 == off && t.1 == len) {
+            return self.data.get(wo..wo + k);
+        }
+        let at = self.wire_at(off)?;
+        self.data.get(at..at + len)
+    }
+
+    /// The offset in `data` of a layout offset outside the fixed strings.
+    fn wire_at(&self, off: usize) -> Option<usize> {
+        let mut at = off;
+        for &(lo, n, wo, k) in &self.trim {
+            if lo + n <= off {
+                at = off - (lo + n) + wo + k;
+            } else if lo < off {
+                return None;
+            }
+        }
+        Some(at)
+    }
+
+    fn tails(&self) -> Vec<&'a [u8]> {
+        let mut out = vec![];
+        let Some(mut p) = self.wire_at(self.desc.fixed) else { return out };
+        let d = self.data;
+        while p < d.len() {
+            let mut n = 0usize;
+            for i in 0..10 {
+                let x = d[p];
+                p += 1;
+                n |= ((x & 0x7F) as usize) << (7 * i);
+                if x & 0x80 == 0 {
+                    break;
+                }
+            }
+            out.push(&d[p..(p + n).min(d.len())]);
+            p += n;
+        }
+        out
+    }
+
+    fn present(&self, f: &Field) -> bool {
+        match &f.case {
+            None => true,
+            Some((disc, vals)) => self.desc.fields.iter().find(|x| x.number == *disc).is_some_and(|x| {
+                self.span(x.offset, x.length).and_then(|b| std::str::from_utf8(b).ok()).is_some_and(|s| vals.iter().any(|v| v == s.trim_end_matches(' ')))
+            }),
+        }
+    }
+
+    fn bytes_of(&self, f: &Field) -> Option<&'a [u8]> {
+        if f.shown != 1 || !self.present(f) {
+            return None;
+        }
+        if f.tail {
+            return self.tails().get(f.offset).copied();
+        }
+        self.span(f.offset, f.length)
+    }
+
+    /// A string, text, enum member or reference field (fixed strings without their padding);
+    /// a masked field's masked text. `None`: hidden, or not in this node's variant case.
+    pub fn str(&self, f: &Field) -> Option<&'a str> {
+        if f.shown == 2 {
+            return self.masks.iter().find(|(n, _)| *n == f.number).map(|(_, t)| *t);
+        }
+        let b = self.bytes_of(f)?;
+        let s = std::str::from_utf8(b).ok()?;
+        Some(if f.tail { s } else { s.trim_end_matches(' ') })
+    }
+
+    /// An integer field.
+    pub fn int(&self, f: &Field) -> Option<i128> {
+        match f.ty {
+            Type::Int { signed } => self.bytes_of(f).map(|b| be_int(b, signed)),
+            _ => None,
+        }
+    }
+
+    /// A decimal field: the unscaled value and the scale.
+    pub fn decimal(&self, f: &Field) -> Option<(i128, u32)> {
+        match f.ty {
+            Type::Decimal { scale } => packed(self.bytes_of(f)?).map(|v| (v, scale)),
+            _ => None,
+        }
+    }
+
+    /// A timestamp field: microseconds since 1970-01-01T00:00:00Z.
+    pub fn timestamp(&self, f: &Field) -> Option<i64> {
+        matches!(f.ty, Type::Timestamp).then(|| self.bytes_of(f).map(|b| be_int(b, true) as i64))?
+    }
+
+    /// A date field: days since 1970-01-01.
+    pub fn date(&self, f: &Field) -> Option<i64> {
+        matches!(f.ty, Type::Date).then(|| self.bytes_of(f).map(|b| be_int(b, true) as i64))?
+    }
+
+    /// A field's value as the HTTP API's JSON shows it.
+    pub fn json(&self, f: &Field) -> Option<Value> {
+        if f.shown == 2 {
+            return self.str(f).map(|s| json!(s));
+        }
+        let b = self.bytes_of(f)?;
+        Some(match &f.ty {
+            Type::String | Type::Text | Type::Ref => json!(self.str(f)?),
+            Type::Bytes(_) => json!(b.iter().map(|x| format!("{x:02x}")).collect::<String>()),
+            Type::Int { signed } => int_json(be_int(b, *signed)),
+            Type::Decimal { scale } => json!(decimal_text(packed(b)?, *scale)),
+            Type::Date => json!(date_text(be_int(b, true) as i64)),
+            Type::Timestamp => json!(timestamp_text(be_int(b, true) as i64)),
+            Type::Bool => json!(b.first() == Some(&1)),
+            Type::Float64 => {
+                let x = f64::from_be_bytes(b.try_into().ok()?);
+                serde_json::from_str(&format!("{x:?}")).unwrap_or(Value::Null)
+            }
+            Type::Enum(m) => {
+                let s = std::str::from_utf8(b).ok()?.trim_end_matches(' ');
+                json!(m.iter().find(|(_, v)| v == s).map(|(n, _)| n.as_str()).unwrap_or(s))
+            }
+        })
+    }
+
+    /// The node's key parts, decoded from its component (`path-keys.md`, format 2).
+    pub fn key_parts(&self) -> Result<Vec<KeyValue>> {
+        let mut p = 2 + self.desc.bucket;
+        let mut out = vec![];
+        for (_, t, desc) in &self.desc.key {
+            out.push(key_part(self.key, &mut p, t, *desc)?);
+        }
+        Ok(out)
+    }
+
+    /// The ordinal of a twin, as hexadecimal (`~` in paths).
+    pub fn ordinal(&self) -> Option<String> {
+        if !self.desc.ordinal {
+            return None;
+        }
+        let mut p = 2 + self.desc.bucket;
+        for (_, t, desc) in &self.desc.key {
+            key_part(self.key, &mut p, t, *desc).ok()?;
+        }
+        Some(self.key.get(p..self.key.len().saturating_sub(1))?.iter().map(|x| format!("{x:02x}")).collect())
+    }
+
+    /// The node's level as a path segment (`key,key~ordinal`, percent-encoded).
+    pub fn segment(&self) -> Result<String> {
+        let mut parts = vec![];
+        for ((_, t, _), v) in self.desc.key.iter().zip(self.key_parts()?) {
+            parts.push(pct(&key_text(t, &v)));
+        }
+        let mut s = parts.join(",");
+        if let Some(o) = self.ordinal() {
+            s.push('~');
+            s.push_str(&o);
+        }
+        Ok(s)
+    }
+
+    fn key_json(&self) -> Result<Value> {
+        let mut m = Map::new();
+        for ((n, t, _), v) in self.desc.key.iter().zip(self.key_parts()?) {
+            m.insert(n.clone(), key_value_json(t, &v));
+        }
+        if let Some(o) = self.ordinal() {
+            m.insert("~".into(), json!(o));
+        }
+        Ok(Value::Object(m))
+    }
+
+    /// The node as the HTTP API's JSON shows it, under `parent` (a path, "" for a root).
+    pub fn to_json(&self, parent: &str, defaults: bool) -> Result<Map<String, Value>> {
+        let mut fields = Map::new();
+        for f in &self.desc.fields {
+            if let Some(v) = self.json(f) {
+                fields.insert(f.name.clone(), v);
+            }
+        }
+        if defaults {
+            for (f, b) in &self.desc.defaults {
+                match f.shown {
+                    1 => {
+                        let v = if f.tail {
+                            json!("")
+                        } else {
+                            let n = Node {
+                                desc: self.desc.clone(),
+                                depth: 0,
+                                key: &[],
+                                data: b,
+                                trim: vec![],
+                                masks: vec![],
+                                lists: None,
+                                hit: None,
+                                parent: None,
+                                score: None,
+                            };
+                            n.json(&Field { offset: 0, ..f.clone() }).unwrap_or(Value::Null)
+                        };
+                        fields.insert(f.name.clone(), v);
+                    }
+                    2 => {
+                        fields.insert(f.name.clone(), json!(String::from_utf8_lossy(b)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let seg = self.segment()?;
+        let path = if parent.is_empty() { format!("{}/{seg}", self.desc.aggregate()) } else { format!("{parent}/{}/{seg}", self.desc.type_name()) };
+        let mut v = Map::new();
+        v.insert("fields".into(), Value::Object(fields));
+        v.insert("key".into(), self.key_json()?);
+        v.insert("layout".into(), json!(self.desc.layout));
+        v.insert("path".into(), json!(path));
+        v.insert("type".into(), json!(self.desc.type_name()));
+        Ok(v)
+    }
+}
+
+fn pct(s: &str) -> String {
+    let mut o = String::new();
+    for c in s.bytes() {
+        if c.is_ascii_alphanumeric() || b"-._:".contains(&c) {
+            o.push(c as char);
+        } else {
+            o.push_str(&format!("%{c:02X}"));
+        }
+    }
+    o
+}
+
+fn key_value_json(t: &Type, v: &KeyValue) -> Value {
+    match (t, v) {
+        (Type::Enum(m), KeyValue::Str(s)) => json!(m.iter().find(|(_, x)| x == s).map(|(n, _)| n.clone()).unwrap_or(s.clone())),
+        (Type::Decimal { scale }, KeyValue::Int(i)) => json!(decimal_text(*i, *scale)),
+        (Type::Date, KeyValue::Int(i)) => json!(date_text(*i as i64)),
+        (Type::Timestamp, KeyValue::Int(i)) => json!(timestamp_text(*i as i64)),
+        (_, KeyValue::Int(i)) => int_json(*i),
+        (_, KeyValue::Float(f)) => serde_json::from_str(&format!("{f:?}")).unwrap_or(Value::Null),
+        (_, KeyValue::Bool(b)) => json!(b),
+        (_, KeyValue::Bytes(b)) => json!(b.iter().map(|x| format!("{x:02x}")).collect::<String>()),
+        (_, KeyValue::Str(s)) => json!(s),
+    }
+}
+
+fn key_text(t: &Type, v: &KeyValue) -> String {
+    match key_value_json(t, v) {
+        Value::String(s) => s,
+        x => x.to_string(),
+    }
+}
+
+/// One key part from a component (`path-keys.md`, format 2, "Part encodings").
+fn key_part(b: &[u8], p: &mut usize, t: &Type, desc: bool) -> Result<KeyValue> {
+    let bad = || Error::Decode("a key part shorter than its encoding".into());
+    let byte = |i: usize| -> Result<u8> { b.get(i).map(|x| if desc { !x } else { *x }).ok_or_else(bad) };
+    match t {
+        Type::Int { .. } | Type::Decimal { .. } | Type::Date | Type::Timestamp => {
+            let h = byte(*p)?;
+            let n = if h >= 0x80 { (h - 0x80) as usize } else { (0x80 - h) as usize };
+            let mut m = 0u128;
+            for i in 0..n {
+                let x = byte(*p + 1 + i)?;
+                m = (m << 8) | if h >= 0x80 { x } else { !x } as u128;
+            }
+            *p += 1 + n;
+            Ok(KeyValue::Int(if h >= 0x80 { m as i128 } else { -(m as i128) }))
+        }
+        Type::Float64 => {
+            let mut a = [0u8; 8];
+            for (i, x) in a.iter_mut().enumerate() {
+                *x = byte(*p + i)?;
+            }
+            *p += 8;
+            let k = u64::from_be_bytes(a);
+            Ok(KeyValue::Float(f64::from_bits(if k >> 63 == 1 { k & !(1 << 63) } else { !k })))
+        }
+        Type::Bool => {
+            let x = byte(*p)?;
+            *p += 1;
+            Ok(KeyValue::Bool(x != 0))
+        }
+        Type::Bytes(n) => {
+            let v = (0..*n).map(|i| byte(*p + i)).collect::<Result<Vec<_>>>()?;
+            *p += n;
+            Ok(KeyValue::Bytes(v))
+        }
+        Type::String | Type::Text | Type::Enum(_) => {
+            // Escaped (0x00 as 0x00 0xFF), ended by 0x00 0x01.
+            let mut v = vec![];
+            loop {
+                let x = byte(*p)?;
+                if x == 0 {
+                    let y = byte(*p + 1)?;
+                    *p += 2;
+                    if y == 0x01 {
+                        break;
+                    }
+                    v.push(0);
+                } else {
+                    v.push(x);
+                    *p += 1;
+                }
+            }
+            Ok(KeyValue::Str(String::from_utf8(v).map_err(|_| Error::Decode("a key string that is not UTF-8".into()))?))
+        }
+        Type::Ref => Err(Error::Decode("a reference as a key part".into())),
+    }
+}
+
+fn node<'a>(r: &mut Rd<'a>, descs: &Descs) -> Result<std::result::Result<Node<'a>, (&'a str, &'a str)>> {
+    let id = r.varint()?;
+    if id == 0 {
+        return Ok(Err((r.str()?, r.str()?)));
+    }
+    let desc = descs.get(&id).cloned().ok_or_else(|| Error::Decode(format!("descriptor {id} not held (protocol error P10)")))?;
+    let depth = r.varint()? as usize;
+    let key = r.lp()?;
+    let data = r.lp()?;
+    let trim = trimmed(&desc, data)?;
+    let nf = r.u8()?;
+    let lists = if nf & 1 != 0 {
+        let n = r.varint()?;
+        Some((0..n).map(|_| r.u16().map(|c| desc.children.get(&c).cloned().unwrap_or_default())).collect::<Result<Vec<_>>>()?)
+    } else {
+        None
+    };
+    let mut masks = vec![];
+    if nf & 2 != 0 {
+        for _ in 0..r.varint()? {
+            masks.push((r.varint()? as u32, r.str()?));
+        }
+    }
+    let parent = if nf & 4 != 0 { Some(r.str()?) } else { None };
+    let score = if nf & 8 != 0 { Some(f32::from_bits(r.u32()?)) } else { None };
+    let hit = if nf & 16 != 0 { Some(r.str()?) } else { None };
+    Ok(Ok(Node { desc, depth, key, data, trim, masks, lists, hit, parent, score }))
+}
+
+/// Where a value's trimmed fixed strings are (spec section 6.3): for each, its layout offset
+/// and n, and the offset and length of its bytes in the value.
+fn trimmed(desc: &Desc, data: &[u8]) -> Result<Vec<(usize, usize, usize, usize)>> {
+    let bad = |m: &str| Error::Decode(format!("{m} (protocol error P13)"));
+    let mut out = Vec::with_capacity(desc.strs.len());
+    let (mut p, mut end) = (0usize, 0usize);
+    for &(off, n) in &desc.strs {
+        p += off - end;
+        let mut k = 0usize;
+        let mut i = 0;
+        loop {
+            let x = *data.get(p).ok_or_else(|| bad("a value that ends before a fixed string"))?;
+            p += 1;
+            k |= ((x & 0x7F) as usize) << (7 * i);
+            i += 1;
+            if x & 0x80 == 0 {
+                break;
+            }
+            if i == 10 {
+                return Err(bad("a varint longer than 10 bytes"));
+            }
+        }
+        if k > n {
+            return Err(bad("a trimmed length above the field's"));
+        }
+        if p + k > data.len() {
+            return Err(bad("a value that ends inside a fixed string"));
+        }
+        out.push((off, n, p, k));
+        p += k;
+        end = off + n;
+    }
+    if data.len() < p + desc.fixed.saturating_sub(end) {
+        return Err(bad("a value that ends inside the fixed area"));
+    }
+    Ok(out)
+}
+
+// ---- results ----
+
+/// A ROWS frame's head: where its nodes start, flags, version, next, base, async state, tokens.
+type Head = (usize, u8, Option<u64>, Option<String>, Option<String>, Option<(u64, bool)>, Option<u64>);
+
+/// A read's answer: its frames as received, nodes read from them on demand.
+pub struct Rows {
+    frames: Vec<(Vec<u8>, Descs)>,
+    pub version: Option<u64>,
+    /// A listing page's `after` for the next page.
+    pub next: Option<String>,
+    /// The path of the depth-0 nodes' parent.
+    pub base: String,
+    pub applied_through: Option<(u64, bool)>,
+    pub tokens: Option<u64>,
+}
+
+/// An item of a LOOKUP answer.
+pub enum Entry<'a> {
+    Node(Node<'a>),
+    /// A record whose root the caller's profile does not show: its path and the indexed
+    /// node's.
+    Paths(&'a str, &'a str),
+}
+
+impl Rows {
+    fn head(b: &[u8]) -> Result<Head> {
+        let mut r = Rd::new(b);
+        let f = r.u8()?;
+        let v = if f & 1 != 0 { Some(r.u64()?) } else { None };
+        let n = if f & 2 != 0 { Some(r.str()?.to_string()) } else { None };
+        let base = if f & 4 != 0 { Some(r.str()?.to_string()) } else { None };
+        let a = if f & 8 != 0 { Some((r.u64()?, r.u8()? == 1)) } else { None };
+        let t = if f & 16 != 0 { Some(r.u64()?) } else { None };
+        Ok((r.p, f, v, n, base, a, t))
+    }
+
+    /// Every entry (node, or LOOKUP's path-only entry) in order.
+    pub fn entries(&self) -> impl Iterator<Item = Result<Entry<'_>>> + '_ {
+        self.frames.iter().flat_map(|(b, descs)| {
+            let mut out = vec![];
+            match Rows::head(b) {
+                Err(e) => out.push(Err(e)),
+                Ok((at, ..)) => {
+                    let mut r = Rd::new(b);
+                    r.p = at;
+                    while !r.done() {
+                        match node(&mut r, descs) {
+                            Ok(Ok(n)) => out.push(Ok(Entry::Node(n))),
+                            Ok(Err((a, h))) => out.push(Ok(Entry::Paths(a, h))),
+                            Err(e) => {
+                                out.push(Err(e));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        })
+    }
+
+    /// The nodes, in order (pre-order for a tree).
+    pub fn nodes(&self) -> impl Iterator<Item = Result<Node<'_>>> + '_ {
+        self.entries().filter_map(|e| match e {
+            Ok(Entry::Node(n)) => Some(Ok(n)),
+            Ok(Entry::Paths(..)) => None,
+            Err(e) => Some(Err(e)),
+        })
+    }
+
+    /// The answer as the HTTP API's JSON for a GET of a node (`listing` false) or a listing.
+    pub fn to_json(&self, listing: bool) -> Result<Value> {
+        let mut paths: Vec<String> = vec![];
+        let mut stack: Vec<(Map<String, Value>, String)> = vec![];
+        let mut tops: Vec<Map<String, Value>> = vec![];
+        let attach = |stack: &mut Vec<(Map<String, Value>, String)>, tops: &mut Vec<Map<String, Value>>| {
+            let (done, tn) = stack.pop().unwrap();
+            match stack.last_mut() {
+                Some(p) => {
+                    p.0.entry("children")
+                        .or_insert_with(|| json!({}))
+                        .as_object_mut()
+                        .unwrap()
+                        .entry(tn)
+                        .or_insert_with(|| json!([]))
+                        .as_array_mut()
+                        .unwrap()
+                        .push(Value::Object(done))
+                }
+                None => tops.push(done),
+            }
+        };
+        for n in self.nodes() {
+            let n = n?;
+            let parent = if n.depth == 0 { n.parent.map(String::from).unwrap_or_else(|| self.base.clone()) } else { paths[n.depth - 1].clone() };
+            let mut v = n.to_json(&parent, true)?;
+            paths.truncate(n.depth);
+            paths.push(v["path"].as_str().unwrap_or("").to_string());
+            while stack.len() > n.depth {
+                attach(&mut stack, &mut tops);
+            }
+            if let Some(l) = n.lists.as_ref().filter(|l| !l.is_empty()) {
+                v.insert("children".into(), Value::Object(l.iter().map(|t| (t.clone(), json!([]))).collect()));
+            }
+            stack.push((v, n.desc().type_name().to_string()));
+        }
+        while !stack.is_empty() {
+            attach(&mut stack, &mut tops);
+        }
+        let version = self.version.map(|v| int_json(v as i128));
+        if listing {
+            return Ok(json!({"next": self.next, "nodes": tops, "version": version}));
+        }
+        let mut v = tops.pop().ok_or_else(|| Error::Decode("a node read without its node".into()))?;
+        v.insert("version".into(), version.unwrap_or(Value::Null));
+        Ok(Value::Object(v))
+    }
+}
+
+// ---- TLS ----
+
+/// TLS settings of [`Native::connect_tls`].
+#[cfg(feature = "tls")]
+#[derive(Debug, Clone, Default)]
+pub struct TlsOptions {
+    /// Trust the certificates of this PEM file instead of the platform's roots.
+    pub ca_file: Option<std::path::PathBuf>,
+    /// The name to verify in the server's certificate, when it is not the host connected to.
+    pub server_name: Option<String>,
+}
+
+#[cfg(feature = "tls")]
+mod tls {
+    use super::{Error, Result, TlsOptions};
+    use rustls::pki_types::{CertificateDer, ServerName};
+    use rustls::{ClientConfig, ClientConnection, RootCertStore};
+    use std::io::{self, Read, Write};
+    use std::net::TcpStream;
+    use std::sync::{Arc, Mutex};
+
+    const ALPN: &[u8] = b"oliviadb/1";
+
+    fn roots(tls: &TlsOptions) -> Result<RootCertStore> {
+        let mut store = RootCertStore::empty();
+        match &tls.ca_file {
+            Some(p) => {
+                let pem = std::fs::read(p).map_err(|e| Error::Config(format!("{}: {e}", p.display())))?;
+                let certs: Vec<CertificateDer<'static>> = rustls_pki_types::pem::PemObject::pem_slice_iter(&pem)
+                    .collect::<std::result::Result<_, _>>()
+                    .map_err(|e| Error::Config(format!("{}: {e:?}", p.display())))?;
+                if certs.is_empty() {
+                    return Err(Error::Config(format!("{}: no certificate", p.display())));
+                }
+                for c in certs {
+                    store.add(c).map_err(|e| Error::Config(format!("{}: {e}", p.display())))?;
+                }
+            }
+            None => {
+                let found = rustls_native_certs::load_native_certs();
+                for c in found.certs {
+                    // A platform root rustls cannot parse is skipped, as the platform's own
+                    // verifier would not use it either.
+                    let _ = store.add(c);
+                }
+                if store.is_empty() {
+                    return Err(Error::Config(format!("no platform root certificates: {:?}", found.errors)));
+                }
+            }
+        }
+        Ok(store)
+    }
+
+    /// The TLS connection, its handshake done; reads and writes from two threads share the
+    /// rustls state under a lock and use two handles of the socket.
+    pub(super) fn connect(addr: &str, tls: &TlsOptions) -> Result<(TlsRead, TlsWrite)> {
+        let host = match &tls.server_name {
+            Some(n) => n.clone(),
+            None => {
+                let h = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
+                h.trim_start_matches('[').trim_end_matches(']').to_string()
+            }
+        };
+        let name = ServerName::try_from(host.clone()).map_err(|e| Error::Config(format!("server name {host}: {e}")))?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut cfg = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| Error::Config(e.to_string()))?
+            .with_root_certificates(roots(tls)?)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![ALPN.to_vec()];
+        let mut conn = ClientConnection::new(Arc::new(cfg), name).map_err(|e| Error::Connect(e.to_string()))?;
+        let mut sock = TcpStream::connect(addr).map_err(|e| Error::Connect(format!("{addr}: {e}")))?;
+        let _ = sock.set_nodelay(true);
+        while conn.is_handshaking() {
+            conn.complete_io(&mut sock).map_err(|e| Error::Connect(format!("{addr}: TLS handshake: {e}")))?;
+        }
+        if conn.alpn_protocol() != Some(ALPN) {
+            return Err(Error::Connect(format!("{addr}: the server selected ALPN {:?}, not oliviadb/1", conn.alpn_protocol().map(String::from_utf8_lossy))));
+        }
+        let rd = sock.try_clone().map_err(|e| Error::Connect(e.to_string()))?;
+        let conn = Arc::new(Mutex::new(conn));
+        Ok((TlsRead { sock: rd, wsock: sock.try_clone().map_err(|e| Error::Connect(e.to_string()))?, conn: conn.clone() }, TlsWrite { sock, conn }))
+    }
+
+    pub(super) struct TlsRead {
+        sock: TcpStream,
+        wsock: TcpStream,
+        conn: Arc<Mutex<ClientConnection>>,
+    }
+
+    pub(super) struct TlsWrite {
+        sock: TcpStream,
+        conn: Arc<Mutex<ClientConnection>>,
+    }
+
+    fn other(e: impl std::fmt::Display) -> io::Error {
+        io::Error::other(e.to_string())
+    }
+
+    impl Read for TlsRead {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let mut raw = vec![0u8; 16 * 1024];
+            loop {
+                {
+                    let mut c = self.conn.lock().map_err(other)?;
+                    match c.reader().read(buf) {
+                        Ok(n) => return Ok(n),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                // Wait for bytes without holding the lock, so that writers go on.
+                let n = self.sock.read(&mut raw)?;
+                if n == 0 {
+                    return Ok(0);
+                }
+                let mut c = self.conn.lock().map_err(other)?;
+                let mut rest = &raw[..n];
+                while !rest.is_empty() {
+                    c.read_tls(&mut rest)?;
+                    c.process_new_packets().map_err(other)?;
+                }
+                while c.wants_write() {
+                    c.write_tls(&mut self.wsock)?;
+                }
+            }
+        }
+    }
+
+    impl Write for TlsWrite {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut c = self.conn.lock().map_err(other)?;
+            let n = c.writer().write(buf)?;
+            while c.wants_write() {
+                c.write_tls(&mut self.sock)?;
+            }
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            let mut c = self.conn.lock().map_err(other)?;
+            c.writer().flush()?;
+            while c.wants_write() {
+                c.write_tls(&mut self.sock)?;
+            }
+            self.sock.flush()
+        }
+    }
+}
+
+// ---- the connection ----
+
+struct Inner {
+    out: Mutex<Box<dyn Write + Send>>,
+    streams: Mutex<HashMap<u32, Sender<Received>>>,
+    next: AtomicU32,
+}
+
+enum Received {
+    Frame(u8, u8, Vec<u8>, Descs),
+    Closed(String),
+}
+
+/// A native-protocol connection. Requests from several threads share it: each gets its own
+/// stream, and answers arrive on their stream in any order.
+#[derive(Clone)]
+pub struct Native {
+    inner: Arc<Inner>,
+}
+
+impl Native {
+    /// Connects over plain TCP (the server serves plain text on loopback only, unless
+    /// configured otherwise) and authenticates with `scheme` (`token` or `bearer`) and the
+    /// credential the HTTP `Authorization` header would carry.
+    pub fn connect_tcp(addr: &str, scheme: &str, credential: &str) -> Result<Native> {
+        let s = std::net::TcpStream::connect(addr).map_err(|e| Error::Connect(format!("{addr}: {e}")))?;
+        let _ = s.set_nodelay(true);
+        let r = s.try_clone().map_err(|e| Error::Connect(e.to_string()))?;
+        Native::start(Box::new(r), Box::new(s), scheme, credential)
+    }
+
+    /// Connects over TLS (spec `native-protocol.md` section 1): the connection is TLS from its
+    /// first byte, offers ALPN `oliviadb/1` and refuses a server that selects another protocol
+    /// or none, verifies the certificate chain against the platform's roots, or `tls.ca_file`'s
+    /// certificates when given, and the server name: `tls.server_name`, else the host of
+    /// `addr`. Then authenticates as [`Native::connect_tcp`] does.
+    #[cfg(feature = "tls")]
+    pub fn connect_tls(addr: &str, tls: &TlsOptions, scheme: &str, credential: &str) -> Result<Native> {
+        let (r, w) = tls::connect(addr, tls)?;
+        Native::start(Box::new(r), Box::new(w), scheme, credential)
+    }
+
+    /// Connects over a Unix socket.
+    #[cfg(unix)]
+    pub fn connect_unix(path: &str, scheme: &str, credential: &str) -> Result<Native> {
+        let s = std::os::unix::net::UnixStream::connect(path).map_err(|e| Error::Connect(format!("{path}: {e}")))?;
+        let r = s.try_clone().map_err(|e| Error::Connect(e.to_string()))?;
+        Native::start(Box::new(r), Box::new(s), scheme, credential)
+    }
+
+    fn start(mut rd: Box<dyn Read + Send>, mut wr: Box<dyn Write + Send>, scheme: &str, credential: &str) -> Result<Native> {
+        // HELLO and AUTH together (spec section 3), then READY and AUTH_OK.
+        let mut hello = 1u16.to_be_bytes().to_vec();
+        hello.extend_from_slice(&1u16.to_be_bytes());
+        put_varint(&mut hello, 1);
+        put_lp(&mut hello, b"client");
+        put_lp(&mut hello, format!("oliviadb-rust {}", env!("CARGO_PKG_VERSION")).as_bytes());
+        let mut auth = vec![];
+        put_lp(&mut auth, scheme.as_bytes());
+        put_lp(&mut auth, credential.as_bytes());
+        let mut both = frame(op::HELLO, 1, &hello);
+        both.extend(frame(op::AUTH, 1, &auth));
+        wr.write_all(&both).map_err(|e| Error::Connect(e.to_string()))?;
+        let mut buf = vec![];
+        for want in [op::READY, op::AUTH_OK] {
+            let (o, _, body) = read_frame(&mut rd, &mut buf)
+                .map_err(|e| Error::Connect(e.to_string()))?
+                .ok_or_else(|| Error::Connect("closed during the handshake".into()))?;
+            if o == op::ERROR {
+                return Err(Error::Api(problem(&body)?));
+            }
+            if o != want {
+                return Err(Error::Decode(format!("opcode {o:#04x} in the handshake")));
+            }
+        }
+        let inner = Arc::new(Inner { out: Mutex::new(wr), streams: Mutex::new(HashMap::new()), next: AtomicU32::new(3) });
+        let i2 = inner.clone();
+        // The reader: frames to their streams, descriptors kept in arrival order.
+        std::thread::spawn(move || {
+            let mut descs: Descs = Arc::new(HashMap::new());
+            let why = loop {
+                match read_frame(&mut rd, &mut buf) {
+                    Ok(Some((o, flags, body))) => {
+                        let stream = u32::from_be_bytes(buf_stream(&body));
+                        let body = body[4..].to_vec();
+                        match o {
+                            op::DESCRIBE => match describe(&body) {
+                                Ok((id, d)) => {
+                                    let mut m = (*descs).clone();
+                                    m.insert(id, Arc::new(d));
+                                    descs = Arc::new(m);
+                                }
+                                Err(e) => break e.to_string(),
+                            },
+                            op::UNDESCRIBE => {
+                                if let Ok(id) = Rd::new(&body).varint() {
+                                    let mut m = (*descs).clone();
+                                    m.remove(&id);
+                                    descs = Arc::new(m);
+                                }
+                            }
+                            _ => {
+                                let tx = i2.streams.lock().unwrap().get(&stream).cloned();
+                                if let Some(tx) = tx {
+                                    let _ = tx.send(Received::Frame(o, flags, body, descs.clone()));
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => break "the server closed the connection".to_string(),
+                    Err(e) => break e.to_string(),
+                }
+            };
+            for (_, tx) in i2.streams.lock().unwrap().drain() {
+                let _ = tx.send(Received::Closed(why.clone()));
+            }
+        });
+        Ok(Native { inner })
+    }
+
+    fn send(&self, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<(u32, Receiver<Received>)> {
+        let s = self.inner.next.fetch_add(2, Ordering::Relaxed);
+        let (tx, rx) = channel();
+        self.inner.streams.lock().unwrap().insert(s, tx);
+        let mut b = vec![route];
+        put_lp(&mut b, path.as_bytes());
+        let m: BTreeMap<&str, &str> = params.iter().copied().collect();
+        put_varint(&mut b, m.len() as u64);
+        for (k, v) in m {
+            put_lp(&mut b, k.as_bytes());
+            put_lp(&mut b, v.as_bytes());
+        }
+        put_lp(&mut b, body);
+        self.inner.out.lock().unwrap().write_all(&frame(op::REQUEST, s, &b)).map_err(|e| Error::Io(e.to_string()))?;
+        Ok((s, rx))
+    }
+
+    fn rows(&self, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<Rows> {
+        let (s, rx) = self.send(route, path, params, body)?;
+        let mut rows = Rows { frames: vec![], version: None, next: None, base: String::new(), applied_through: None, tokens: None };
+        let r = loop {
+            match rx.recv() {
+                Ok(Received::Frame(op::ROWS, flags, b, d)) => {
+                    let (_, _, v, n, base, a, t) = Rows::head(&b)?;
+                    if let Some(b) = base {
+                        rows.base = b;
+                    }
+                    rows.frames.push((b, d));
+                    if flags & MORE == 0 {
+                        (rows.version, rows.next, rows.applied_through, rows.tokens) = (v, n, a, t);
+                        break Ok(rows);
+                    }
+                }
+                Ok(Received::Frame(op::ERROR, _, b, _)) => break Err(Error::Api(problem(&b)?)),
+                Ok(Received::Frame(o, ..)) => break Err(Error::Decode(format!("opcode {o:#04x} in a result"))),
+                Ok(Received::Closed(why)) => break Err(Error::Io(why)),
+                Err(_) => break Err(Error::Io("the connection's reader ended".into())),
+            }
+        };
+        self.inner.streams.lock().unwrap().remove(&s);
+        r
+    }
+
+    /// `GET /v1/aggregates/{path}` (a node, `tree=true` with `each`, or a listing page).
+    pub fn get(&self, path: &str, params: &[(&str, &str)]) -> Result<Rows> {
+        self.rows(0x01, path, params, b"")
+    }
+
+    /// `GET /v1/lookup/{index}`.
+    pub fn lookup(&self, index: &str, params: &[(&str, &str)]) -> Result<Rows> {
+        self.rows(0x02, index, params, b"")
+    }
+
+    /// `POST /v1/search/{aggregate}` with the HTTP body.
+    pub fn search(&self, aggregate: &str, body: &Value) -> Result<Rows> {
+        self.rows(0x03, aggregate, &[], body.to_string().as_bytes())
+    }
+
+    fn json(&self, route: u8, path: &str, params: &[(&str, &str)], body: &Value) -> Result<(u16, Value)> {
+        let (s, rx) = self.send(route, path, params, body.to_string().as_bytes())?;
+        let r = match rx.recv() {
+            Ok(Received::Frame(op::JSON, _, b, _)) => {
+                let mut r = Rd::new(&b);
+                let st = r.u16()?;
+                Ok((st, serde_json::from_slice(r.lp()?).map_err(|e| Error::Decode(e.to_string()))?))
+            }
+            Ok(Received::Frame(op::ERROR, _, b, _)) => Err(Error::Api(problem(&b)?)),
+            Ok(Received::Frame(o, ..)) => Err(Error::Decode(format!("opcode {o:#04x} for a write"))),
+            Ok(Received::Closed(why)) => Err(Error::Io(why)),
+            Err(_) => Err(Error::Io("the connection's reader ended".into())),
+        };
+        self.inner.streams.lock().unwrap().remove(&s);
+        r
+    }
+
+    /// `POST /v1/txn`: the HTTP route's status and answer.
+    pub fn txn(&self, body: &Value) -> Result<(u16, Value)> {
+        self.json(0x04, "", &[], body)
+    }
+
+    /// `POST`, `PATCH` or `DELETE /v1/aggregates/{path}`.
+    pub fn write(&self, method: &str, path: &str, body: &Value) -> Result<(u16, Value)> {
+        self.json(0x05, path, &[("method", method)], body)
+    }
+
+    /// Cancels a stream in flight (a change stream).
+    fn cancel(&self, stream: u32) {
+        let _ = self.inner.out.lock().unwrap().write_all(&frame(op::CANCEL, 0, &stream.to_be_bytes()));
+    }
+
+    /// The change stream of native aggregates under `paths`, from a position (`start`,
+    /// `now` or a record's), until the returned [`Changes`] is dropped.
+    pub fn changes(&self, paths: &[&str], from: &str) -> Result<Changes> {
+        let joined = paths.join(" ");
+        let (s, rx) = self.send(0x06, "", &[("path", &joined), ("from", from)], b"")?;
+        Ok(Changes { conn: self.clone(), stream: s, rx })
+    }
+}
+
+/// A change stream (`CHANGES`): its records as they come.
+pub struct Changes {
+    conn: Native,
+    stream: u32,
+    rx: Receiver<Received>,
+}
+
+/// One change record, its nodes borrowed from the frame.
+pub struct Change {
+    body: Vec<u8>,
+    descs: Descs,
+}
+
+impl Change {
+    /// The record as the HTTP change stream's JSON object.
+    pub fn to_json(&self) -> Result<Value> {
+        let mut r = Rd::new(&self.body);
+        let cflags = r.u8()?;
+        let position = r.str()?;
+        let version = r.u64()?;
+        let op = match r.u8()? {
+            1 => "insert",
+            2 => "replace",
+            3 => "delete",
+            x => return Err(Error::Decode(format!("change op {x}"))),
+        };
+        let id: String = r.take(16)?.iter().map(|x| format!("{x:02x}")).collect();
+        let parent = r.str()?.to_string();
+        let mut sides = vec![];
+        for bit in [1u8, 2] {
+            if cflags & bit != 0 {
+                match node(&mut r, &self.descs)? {
+                    Ok(n) => sides.push((bit, n.to_json(&parent, false)?, n.desc().clone_names())),
+                    Err(_) => return Err(Error::Decode("an entry in a change".into())),
+                }
+            }
+        }
+        let (_, last, (agg, ty)) = sides.last().ok_or_else(|| Error::Decode("a change without a node".into()))?;
+        let mut rec = json!({"key": id, "position": position, "collection": agg, "path": last["path"], "type": ty,
+            "node_key": last["key"], "op": op, "version": int_json(version as i128), "layout": last["layout"]});
+        for (bit, v, _) in &sides {
+            rec[if *bit == 1 { "before" } else { "after" }] = v["fields"].clone();
+        }
+        Ok(rec)
+    }
+}
+
+impl Desc {
+    fn clone_names(&self) -> (String, String) {
+        (self.aggregate().to_string(), self.type_name().to_string())
+    }
+}
+
+impl Iterator for Changes {
+    type Item = Result<Change>;
+    fn next(&mut self) -> Option<Result<Change>> {
+        match self.rx.recv() {
+            Ok(Received::Frame(op::CHANGE, _, body, descs)) => Some(Ok(Change { body, descs })),
+            Ok(Received::Frame(op::END, ..)) => None,
+            Ok(Received::Frame(op::ERROR, _, b, _)) => Some(problem(&b).and_then(|p| Err(Error::Api(p)))),
+            Ok(Received::Frame(o, ..)) => Some(Err(Error::Decode(format!("opcode {o:#04x} in a change stream")))),
+            Ok(Received::Closed(why)) => Some(Err(Error::Io(why))),
+            Err(_) => None,
+        }
+    }
+}
+
+impl Drop for Changes {
+    fn drop(&mut self) {
+        self.conn.cancel(self.stream);
+        self.conn.inner.streams.lock().unwrap().remove(&self.stream);
+    }
+}
+
+fn problem(body: &[u8]) -> Result<Problem> {
+    let mut r = Rd::new(body);
+    let st = r.u16()?;
+    let mut p: Problem = serde_json::from_slice(r.lp()?).map_err(|e| Error::Decode(e.to_string()))?;
+    if p.status == 0 {
+        p.status = st;
+    }
+    Ok(p)
+}
+
+/// The stream id is the first four bytes of what [`read_frame`] returns.
+fn buf_stream(body: &[u8]) -> [u8; 4] {
+    body[..4].try_into().unwrap()
+}
+
+/// One frame: opcode, flags, and the stream id followed by the body.
+fn read_frame(rd: &mut dyn Read, buf: &mut Vec<u8>) -> std::io::Result<Option<(u8, u8, Vec<u8>)>> {
+    loop {
+        if buf.len() >= 4 {
+            let len = u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize;
+            if len < 6 {
+                return Err(std::io::Error::other("a frame shorter than its header"));
+            }
+            if buf.len() >= 4 + len {
+                let f: Vec<u8> = buf.drain(..4 + len).collect();
+                return Ok(Some((f[4], f[5], f[6..].to_vec())));
+            }
+        }
+        let mut c = [0u8; 64 << 10];
+        let n = rd.read(&mut c)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&c[..n]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field(number: u32, ty: Type, tail: bool, offset: usize, length: usize, shown: u8) -> Field {
+        Field { number, name: format!("f{number}"), ty, tail, offset, length, scale: 0, shown, case: None }
+    }
+
+    /// Spec native-protocol.md section 6.3: fixed strings arrive as a length and their bytes
+    /// without trailing pad blanks; the other fields and the tail are where the trimmed
+    /// strings leave them.
+    #[test]
+    fn trimmed_fixed_strings_read_as_their_text() {
+        let fields = vec![
+            field(1, Type::String, false, 0, 6, 1),
+            field(2, Type::Int { signed: true }, false, 6, 4, 1),
+            field(3, Type::String, false, 10, 6, 0),
+            field(4, Type::Text, true, 0, 0, 1),
+        ];
+        let desc = Arc::new(Desc {
+            layout: String::new(),
+            type_path: "A".into(),
+            bucket: 0,
+            ordinal: false,
+            key: vec![],
+            fixed: 16,
+            strs: vec![(0, 6), (10, 6)],
+            fields,
+            defaults: vec![],
+            children: HashMap::new(),
+        });
+        // "ab" (stored "ab    "), the int -2, a hidden string (length 0), the text "xyz".
+        let data = [&[2, b'a', b'b'][..], &(-2i32).to_be_bytes(), &[0], &[3, b'x', b'y', b'z']].concat();
+        let trim = trimmed(&desc, &data).unwrap();
+        let n = Node { desc: desc.clone(), depth: 0, key: &[], data: &data, trim, masks: vec![], lists: None, hit: None, parent: None, score: None };
+        assert_eq!(n.str(&desc.fields[0]), Some("ab"));
+        assert_eq!(n.int(&desc.fields[1]), Some(-2));
+        assert_eq!(n.str(&desc.fields[2]), None);
+        assert_eq!(n.str(&desc.fields[3]), Some("xyz"));
+        // P13: a length above n, a value cut inside the fixed area.
+        assert!(trimmed(&desc, &[7, b'a']).is_err());
+        assert!(trimmed(&desc, &[2, b'a', b'b', 0, 0]).is_err());
+    }
+}

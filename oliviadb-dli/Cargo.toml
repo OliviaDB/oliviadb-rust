@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "oliviadb-dli"
+description = "DL/I calls from Rust: binds OliviaDB's DL/I library (liboliviadb_dli, loaded at run time) to schedule programs on DBD/PSB definitions and make GU, GN, ISRT, REPL, DLET and the other calls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+homepage = "https://olivia-db.com/"
+readme = "README.md"
+keywords = ["oliviadb", "dli", "ims", "database", "mainframe"]
+
+[dependencies]
+libloading = "0.8"

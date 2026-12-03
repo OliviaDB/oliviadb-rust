@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Agent memory, the path language, layer-1 data and agent state: the routes whose bodies
+//! are the MCP tools' arguments (`oliviadb-api.openapi.json`). Results the specification
+//! leaves untyped are `serde_json::Value`.
+
+use crate::client::{Client, Req};
+use crate::error::{Error, Result};
+use crate::num::Version;
+use crate::typed::enc;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+/// A fact stated by an episode.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Fact {
+    pub entity: String,
+    pub attr: String,
+    pub value: String,
+}
+
+/// `POST /v1/memory/remember`: an episode and its facts, idempotent per `step_id` (the
+/// same step sent again replays the first call's result instead of writing twice, which
+/// is why the server marks REMEMBER's 504 retryable).
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Remember {
+    pub thread: String,
+    pub text: String,
+    pub step_id: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub entities: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub facts: Vec<Fact>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub durability: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<String>,
+}
+
+/// `POST /v1/memory/recall`: context for a query within a token budget.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Recall {
+    pub query: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_at: Option<Version>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub known_at: Option<Version>,
+    /// Answer only from a state that has this transaction time (412 until then).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_ts: Option<Version>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub already: Vec<String>,
+}
+
+/// `POST /v1/memory/feedback`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Feedback {
+    pub pack: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub used_refs: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+}
+
+/// `POST /v1/state/put`: a document of agent state.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct StatePut {
+    pub namespace: Vec<String>,
+    pub key: String,
+    pub value: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+    /// `Some(Version(0))`: only if absent; else only if the document is at this version (409 otherwise).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<Version>,
+    /// Fields to index for search (`Some(vec![])`: none).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vector: Option<Vec<f32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<String>,
+}
+
+/// One operation of [`Client::state_update`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+pub enum StateOp {
+    /// Add `by` to the number at `path` (a JSON pointer): `1.into()`, or a fraction.
+    Inc {
+        path: String,
+        by: serde_json::Number,
+    },
+    Set {
+        path: String,
+        value: Value,
+    },
+    Remove {
+        path: String,
+    },
+    /// Merge an object into the document.
+    Merge {
+        value: Value,
+    },
+}
+
+/// The answer of [`Client::state_update`].
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct StateUpdated {
+    pub value: Value,
+    pub version: Version,
+    pub attempts: u32,
+    pub pessimistic: bool,
+}
+
+/// `POST /v1/state/search`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct StateSearch {
+    pub namespace_prefix: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vector: Option<Vec<f32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter: Option<serde_json::Map<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
+    /// Rank a text query by the server embedder's cosine only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semantic: Option<bool>,
+}
+
+fn body<T: Serialize>(v: &T) -> Result<Value> {
+    serde_json::to_value(v).map_err(|e| Error::Decode(e.to_string()))
+}
+
+/// Drop `null` members (optional arguments not given).
+fn clean(mut v: Value) -> Value {
+    if let Value::Object(m) = &mut v {
+        m.retain(|_, x| !x.is_null());
+    }
+    v
+}
+
+impl Client {
+    fn post<R: serde::de::DeserializeOwned>(&self, path: &str, b: Value, read: bool) -> Result<R> {
+        self.call(Req::post(path, &clean(b), read))
+    }
+
+    /// Write an episode and its facts.
+    pub fn remember(&self, r: &Remember) -> Result<Value> {
+        let mut q = Req::post("/v1/memory/remember", &body(r)?, false);
+        q.headers.push(("idempotency-key", r.step_id.clone()));
+        self.call(q)
+    }
+
+    /// Context for a query within a token budget: `{"text", "pack", "items", "tokens", ...}`.
+    pub fn recall(&self, r: &Recall) -> Result<Value> {
+        self.post("/v1/memory/recall", body(r)?, true)
+    }
+
+    pub fn expand(&self, pack: &str, r#ref: &str) -> Result<Value> {
+        self.post("/v1/memory/expand", json!({"pack": pack, "ref": r#ref}), true)
+    }
+
+    pub fn feedback(&self, f: &Feedback) -> Result<Value> {
+        self.post("/v1/memory/feedback", body(f)?, false)
+    }
+
+    /// Assert a fact (`expected_version`: only if the attribute is at that version).
+    pub fn assert_fact(&self, entity: &str, attr: &str, value: &str, evidence: &str, expected_version: Option<Version>) -> Result<Value> {
+        self.post(
+            "/v1/memory/facts",
+            json!({"entity": entity, "attr": attr, "value": value, "evidence": evidence, "expected_version": expected_version}),
+            false,
+        )
+    }
+
+    pub fn retract(&self, fact_id: Version, reason: &str) -> Result<Value> {
+        self.post("/v1/memory/facts/retract", json!({"fact_id": fact_id, "reason": reason}), false)
+    }
+
+    /// Consolidation (admin profile).
+    pub fn consolidate(&self, cool_after_days: Option<u32>) -> Result<Value> {
+        self.post("/v1/memory/consolidate", json!({"cool_after_days": cool_after_days}), false)
+    }
+
+    /// Everything memory holds about a data subject (admin profile).
+    pub fn export_subject(&self, entity: &str) -> Result<Value> {
+        self.post("/v1/admin/subjects/export", json!({"entity": entity}), true)
+    }
+
+    /// Erase a data subject (admin profile). The first call answers
+    /// `{"input_required": {...the confirmation URL...}, "request_state": ...}`; after a
+    /// person confirmed, call again with that `request_state`.
+    pub fn erase_subject(&self, entity: &str, request_state: Option<&str>) -> Result<Value> {
+        self.post("/v1/admin/subjects/erase", json!({"entity": entity, "request_state": request_state}), false)
+    }
+
+    /// A path of the path language (`ENTITY=Ann`, `CUSTDB/CUST=C001?as_of=...`).
+    pub fn path(&self, p: &str) -> Result<Value> {
+        self.call(Req::get(format!("/v1/path?p={}", enc(p))))
+    }
+
+    /// The layer-1 catalog: collections, types, fields.
+    pub fn catalog(&self) -> Result<Value> {
+        self.call(Req::get("/v1/data/catalog".into()))
+    }
+
+    /// Search layer-1 data within a token budget.
+    pub fn data_recall(&self, query: &str, budget: Option<u32>, collection: Option<&str>) -> Result<Value> {
+        self.post("/v1/data/recall", json!({"query": query, "budget": budget, "collection": collection}), true)
+    }
+
+    // ---- agent state ----------------------------------------------------------------
+
+    /// Write a document; `{"version"}`.
+    pub fn state_put(&self, p: &StatePut) -> Result<Value> {
+        self.post("/v1/state/put", body(p)?, false)
+    }
+
+    /// Change one document atomically (an optimistic transaction on the server).
+    pub fn state_update(&self, namespace: &[&str], key: &str, ops: &[StateOp], create: bool) -> Result<StateUpdated> {
+        self.post("/v1/state/update", json!({"namespace": namespace, "key": key, "ops": ops, "create": create}), false)
+    }
+
+    /// Add a document under a fresh increasing key; `{"key", "version"}`.
+    pub fn state_append(&self, namespace: &[&str], value: Value, ttl_ms: Option<u64>) -> Result<Value> {
+        self.post("/v1/state/append", json!({"namespace": namespace, "value": value, "ttl_ms": ttl_ms}), false)
+    }
+
+    /// A document, `None` when there is none (404).
+    pub fn state_get(&self, namespace: &[&str], key: &str) -> Result<Option<Value>> {
+        match self.post("/v1/state/get", json!({"namespace": namespace, "key": key}), true) {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if e.status() == Some(404) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Delete a document (`key`), or everything under the namespace (`key` None); the
+    /// number deleted.
+    pub fn state_delete(&self, namespace: &[&str], key: Option<&str>) -> Result<u64> {
+        let b = match key {
+            Some(k) => json!({"namespace": namespace, "key": k}),
+            None => json!({"namespace": namespace, "prefix": true}),
+        };
+        let v: Value = self.post("/v1/state/delete", b, false)?;
+        v["deleted"].as_u64().ok_or_else(|| Error::Decode(format!("state_delete: {v}")))
+    }
+
+    /// Documents of a namespace in key order.
+    pub fn state_list(&self, namespace: &[&str], after: Option<&str>, limit: Option<u32>, reverse: bool) -> Result<Vec<Value>> {
+        let v: Value = self.post(
+            "/v1/state/list",
+            json!({"namespace": namespace, "after": after, "limit": limit, "reverse": if reverse { Some(true) } else { None }}),
+            true,
+        )?;
+        items(v, "items")
+    }
+
+    /// Namespaces under a prefix.
+    pub fn state_namespaces(&self, prefix: &[&str], max_depth: Option<u32>, limit: Option<u32>) -> Result<Vec<Vec<String>>> {
+        let v: Value = self.post("/v1/state/namespaces", json!({"prefix": prefix, "max_depth": max_depth, "limit": limit}), true)?;
+        serde_json::from_value(v["namespaces"].clone()).map_err(|e| Error::Decode(format!("state_namespaces: {e}")))
+    }
+
+    /// Search documents under a namespace prefix (text, vector, filter).
+    pub fn state_search(&self, s: &StateSearch) -> Result<Vec<Value>> {
+        let v: Value = self.post("/v1/state/search", body(s)?, true)?;
+        items(v, "items")
+    }
+}
+
+fn items(v: Value, k: &str) -> Result<Vec<Value>> {
+    match v.get(k) {
+        Some(Value::Array(a)) => Ok(a.clone()),
+        _ => Err(Error::Decode(format!("no {k} in {v}"))),
+    }
+}

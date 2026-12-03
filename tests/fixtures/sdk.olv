@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: Apache-2.0
+// The schema the SDK's contract tests run against (tools/test-server.sh gives it to the
+// server): a shelf of books with a log of notes, and one profile for the test key.
+schema sdk version 1
+
+aggregate Shelf {
+  key id: string(16)
+  1 label: string(40)
+  2 count: int32
+
+  child Book [isbn: string(13)] unique {
+    1 title: string(80)
+    2 price: decimal(9,2)
+  }
+
+  child Log ordered { 1 note: text }
+}
+
+index book_by_isbn on Shelf/Book(isbn) unique
+
+profile sdk for service "sdk-agent" {
+  consistency strong, as_of allowed
+
+  get    Shelf/{id}/**
+  list   Shelf limit 100
+  list   Shelf/{id}/Book
+  list   Shelf/{id}/Log
+  insert Shelf
+  insert Shelf/{id}/Book
+  insert Shelf/{id}/Log
+  update Shelf/{id}           fields(label, count)
+  update Shelf/{id}/Book/{n}  fields(price)
+  delete Shelf/{id}
+  delete Shelf/{id}/Book/{n}
+  lookup book_by_isbn -> Shelf
+  search Shelf by text budget 2000 tokens
+  watch  Shelf/*
+}

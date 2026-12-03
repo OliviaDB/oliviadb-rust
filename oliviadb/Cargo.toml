@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "oliviadb"
+description = "Client of OliviaDB's network API: agent memory, agent state, native aggregates, change streams, with failover across the nodes of a high-availability pair; and the runtime of generated typed clients"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+homepage = "https://olivia-db.com/"
+readme = "../README.md"
+keywords = ["oliviadb", "database", "agent-memory", "cdc"]
+
+[features]
+default = ["http", "tls"]
+# The HTTP(S) client (`Client`) on ureq with rustls. Without it the crate has the types and
+# the `Transport` trait only (for generated clients over a transport of your own).
+http = ["dep:ureq"]
+# TLS for the native protocol (`native::Native::connect_tls`): rustls (ring), the platform's
+# root certificates or a CA file, ALPN oliviadb/1.
+tls = ["dep:rustls", "dep:rustls-native-certs", "dep:rustls-pki-types"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", optional = true, default-features = false, features = ["rustls"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-native-certs = { version = "0.8", optional = true }
+rustls-pki-types = { version = "1", optional = true, features = ["std"] }
+
+[dev-dependencies]
+# tests/native_tls.rs: a certificate for an in-process TLS server.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"

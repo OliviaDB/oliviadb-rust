@@ -1,0 +1,42 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+# oliviadb-dli
+
+DL/I calls from Rust on OliviaDB: open a store, import DBDGEN and PSBGEN source, schedule a
+program on a PSB and make its calls (GU, GN, GNP, the hold forms, ISRT, REPL, DLET, and the
+system service calls) with I/O areas and segment search arguments, as an IMS program does
+through its PCBs.
+
+```rust
+use oliviadb_dli::{Library, Runtime, Ssa};
+
+let lib = Library::load()?;                       // OLIVIADB_DLI_LIB, else the system search path
+let sys = lib.open("./store", true)?;
+sys.load_library("./dli")?;                       // PARTDB.dbd, PARTPSB.psb
+let mut prog = sys.schedule("PARTPSB", Runtime::AsciiBigEndian)?;
+let mut io = vec![b' '; prog.io_size(1)];
+let ssa = Ssa::new("PART").qual("PARTNO", "=", b"P001").build()?;
+let status = prog.call(1, "GU", &mut io, &[&ssa])?;
+assert!(status.is_blank());
+println!("{} {:?}", String::from_utf8_lossy(&io), prog.pcb(1)?.key_feedback());
+prog.terminate()?;                                // commit; dropping the program backs out
+```
+
+## The library
+
+This crate does not contain OliviaDB's DL/I library: it loads `liboliviadb_dli` at run time
+from the file the environment variable `OLIVIADB_DLI_LIB` names, else by its platform name
+(`liboliviadb_dli.so`, `liboliviadb_dli.dylib`) through the system's library search path. The
+library is in the OliviaDB release archives (GitHub Releases of OliviaDB/oliviadb, next to
+`oliviadb-server`) and needs C ABI version 13 or later (OliviaDB 0.1.0).
+
+## Licence
+
+This crate is Apache-2.0. The library it loads, `liboliviadb_dli`, is not part of it and is
+licensed separately: AGPL-3.0-only, or OliviaDB's commercial licence.
+
+## Character sets
+
+`Program::call` and `Ssa` write names, function codes and operators in ASCII, for programs
+scheduled with `Runtime::AsciiBigEndian` or `Runtime::AsciiLittleEndian`. A program scheduled
+with `Runtime::Ebcdic` makes its calls with `Program::call_bytes` and SSAs in EBCDIC bytes of
+its own; `call` refuses it.

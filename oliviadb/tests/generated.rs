@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A typed client generated from tests/fixtures/sdk.olv (profile `sdk`) by the core's
+//! command line (OLIVIADB_GENERATOR, `oliviadb schema client --lang rust --sdk path:...`)
+//! is built on this crate, clippy-clean, a patch with a field the profile does not grant
+//! does not compile, and tests/generated/sdk_main.rs runs against the live server.
+//! Skipped without OLIVIADB_GENERATOR and OLIVIADB_SERVER_URL; a failure then under
+//! OLIVIADB_REQUIRE_SERVER=1.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn env(k: &str) -> Option<String> {
+    std::env::var(k).ok().filter(|v| !v.is_empty())
+}
+
+fn ok(o: &std::process::Output, what: &str) {
+    assert!(o.status.success(), "{what} failed:\n{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+}
+
+/// `cargo <args>` in `dir`, offline first (the crates are this workspace's), then fetching.
+fn cargo(dir: &Path, target: &Path, args: &[&str]) -> std::process::Output {
+    let run = |offline: bool| {
+        let mut c = Command::new(env!("CARGO"));
+        c.args(args).current_dir(dir).env("CARGO_TARGET_DIR", target).env_remove("RUSTFLAGS");
+        if offline {
+            c.arg("--offline");
+        }
+        c.output().unwrap()
+    };
+    let o = run(true);
+    if o.status.success() || !String::from_utf8_lossy(&o.stderr).contains("offline") {
+        return o;
+    }
+    run(false)
+}
+
+#[test]
+fn generated_client_on_this_sdk() {
+    let (Some(generator), Some(url)) = (env("OLIVIADB_GENERATOR"), env("OLIVIADB_SERVER_URL")) else {
+        assert!(env("OLIVIADB_REQUIRE_SERVER").as_deref() != Some("1"), "OLIVIADB_REQUIRE_SERVER=1 without OLIVIADB_GENERATOR and OLIVIADB_SERVER_URL");
+        eprintln!("OLIVIADB_GENERATOR or OLIVIADB_SERVER_URL not set: the generated client is NOT tested");
+        return;
+    };
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let sdk = here.canonicalize().unwrap();
+    let fixture = here.join("../tests/fixtures/sdk.olv");
+    let tag = format!("g{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() % 0xffff_ffff);
+    let dir: PathBuf = std::env::temp_dir().join(format!("oliviadb-rust-gen-{tag}"));
+    std::fs::create_dir_all(dir.join("runner/src/bin")).unwrap();
+    std::fs::copy(&fixture, dir.join("sdk.olv")).unwrap();
+    // The generator runs in `dir` with relative paths (it may be a container with `dir` mounted).
+    let o = Command::new(&generator)
+        .args(["schema", "client", "sdk.olv", "--lang", "rust", "--profile", "sdk", "--out", "client", "--sdk"])
+        .arg(format!("path:{}", sdk.display()))
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    ok(&o, "oliviadb schema client");
+    let lib = std::fs::read_to_string(dir.join("client/src/lib.rs")).unwrap();
+    assert!(lib.contains("pub use oliviadb::typed::*;"), "the generated crate's runtime is the SDK");
+    std::fs::write(
+        dir.join("runner/Cargo.toml"),
+        format!(
+            "[package]\nname = \"runner\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[workspace]\n\n[dependencies]\nsdk-sdk-client = {{ path = \"../client\" }}\noliviadb = {{ path = {:?} }}\n",
+            sdk.display().to_string()
+        ),
+    )
+    .unwrap();
+    std::fs::copy(here.join("tests/generated/sdk_main.rs"), dir.join("runner/src/main.rs")).unwrap();
+    std::fs::copy(here.join("tests/generated/bad_patch.rs"), dir.join("runner/src/bin/bad.rs")).unwrap();
+    let target = here.join("../target/generated-clients");
+    let r = dir.join("runner");
+    ok(&cargo(&r, &target, &["clippy", "--bin", "runner", "--", "-D", "warnings"]), "cargo clippy (generated client)");
+    let o = cargo(&r, &target, &["check", "--bin", "bad"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && err.contains("title"), "bad_patch.rs must not compile:\n{err}");
+    ok(&cargo(&r, &target, &["build", "--bin", "runner"]), "cargo build (generated client)");
+    let o = Command::new(target.join("debug/runner"))
+        .env("OLIVIADB_URL", url)
+        .env("OLIVIADB_KEY", env("OLIVIADB_API_KEY").unwrap())
+        .env("OLIVIADB_CA_FILE", env("OLIVIADB_CA_FILE").unwrap_or_default())
+        .env("OLIVIADB_TAG", &tag)
+        .output()
+        .unwrap();
+    ok(&o, "the generated client's program");
+    let _ = std::fs::remove_dir_all(&dir);
+}

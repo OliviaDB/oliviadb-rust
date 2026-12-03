@@ -1,0 +1,23 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    # New releases wait a week before an update is proposed (supply-chain safety).
+    cooldown:
+      default-days: 7
+    groups:
+      cargo:
+        patterns: ["*"]
+    open-pull-requests-limit: 5
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # New releases wait a week before an update is proposed (supply-chain safety).
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]

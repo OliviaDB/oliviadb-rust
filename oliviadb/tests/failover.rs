@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The retry contract and node failover against stub nodes (plain HTTP/1.1 written here),
+//! so that each answer of the contract can be given on purpose. The expected behaviour is
+//! the network API's contract (core repository `docs/network-api.md`, "Errors" and
+//! "High availability"; `oliviadb-api.openapi.json`, the problem schema's `retryable` and
+//! `version`):
+//! * `retryable: true` (429, 503, REMEMBER's 504) means not done: sent again, at once to the
+//!   primary a 503 names (`oliviadb-primary`), else after `Retry-After`;
+//! * a 504 `outcome-unknown` (`retryable: false`) and every other answer are not resent;
+//! * the change stream resumes with `Last-Event-ID` (`id:` is the position).
+
+use oliviadb::{AggPath, Client, Error, Since, Version};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+struct Seen {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+}
+
+impl Seen {
+    fn header(&self, k: &str) -> Option<&str> {
+        self.headers.iter().find(|(h, _)| h == k).map(|(_, v)| v.as_str())
+    }
+}
+
+enum Act {
+    /// status, extra headers, body
+    Answer(u16, Vec<(&'static str, String)>, String),
+    /// Read the request, close without answering.
+    Drop,
+    /// An event stream: these chunks, then the connection closes.
+    Events(Vec<String>),
+}
+
+type Handler = Box<dyn Fn(usize, &Seen) -> Act + Send + Sync>;
+
+struct Stub {
+    url: String,
+    seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+impl Stub {
+    fn start(h: impl Fn(usize, &Seen) -> Act + Send + Sync + 'static) -> Stub {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(vec![]));
+        let (s2, h): (_, Arc<Handler>) = (seen.clone(), Arc::new(Box::new(h)));
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let Ok(c) = c else { continue };
+                let (s3, h2) = (s2.clone(), h.clone());
+                std::thread::spawn(move || serve(c, &s3, &h2));
+            }
+        });
+        Stub { url, seen }
+    }
+
+    fn count(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+fn serve(c: TcpStream, seen: &Mutex<Vec<Seen>>, h: &Handler) {
+    let mut r = BufReader::new(c.try_clone().unwrap());
+    let mut w = c;
+    loop {
+        let mut line = String::new();
+        if r.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let mut it = line.split_whitespace();
+        let (method, path) = (it.next().unwrap_or("").to_string(), it.next().unwrap_or("").to_string());
+        let mut headers = vec![];
+        let mut len = 0usize;
+        loop {
+            let mut l = String::new();
+            r.read_line(&mut l).unwrap();
+            let l = l.trim_end();
+            if l.is_empty() {
+                break;
+            }
+            let (k, v) = l.split_once(':').unwrap();
+            let (k, v) = (k.trim().to_ascii_lowercase(), v.trim().to_string());
+            if k == "content-length" {
+                len = v.parse().unwrap();
+            }
+            headers.push((k, v));
+        }
+        let mut body = vec![0; len];
+        r.read_exact(&mut body).unwrap();
+        let s = Seen { method, path, headers };
+        let n = {
+            let mut g = seen.lock().unwrap();
+            g.push(s.clone());
+            g.len() - 1
+        };
+        match h(n, &s) {
+            Act::Answer(st, extra, b) => {
+                let mut head = format!("HTTP/1.1 {st} X\r\ncontent-length: {}\r\ncontent-type: application/json\r\n", b.len());
+                for (k, v) in extra {
+                    head.push_str(&format!("{k}: {v}\r\n"));
+                }
+                let _ = w.write_all(format!("{head}\r\n{b}").as_bytes());
+            }
+            Act::Drop => return,
+            Act::Events(chunks) => {
+                let _ = w.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n");
+                for c in chunks {
+                    let _ = w.write_all(c.as_bytes());
+                    let _ = w.flush();
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                return;
+            }
+        }
+    }
+}
+
+fn problem(status: u16, kind: &str, retryable: bool) -> String {
+    format!(r#"{{"type":"https://olivia-db.com/problems/{kind}","title":"t","status":{status},"detail":"d","retryable":{retryable}}}"#)
+}
+
+fn ok_node() -> String {
+    r#"{"path":"Shelf/s1","key":{"id":"s1"},"fields":{"label":"x"},"layout":"sha256:0","version":5}"#.into()
+}
+
+fn client(nodes: &[&str]) -> Client {
+    Client::builder(nodes.iter().copied()).api_key("k").retries(2).max_retry_wait(Duration::from_millis(200)).build().unwrap()
+}
+
+/// A URL where nothing listens (a port bound and released).
+fn dead_url() -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a = l.local_addr().unwrap();
+    drop(l);
+    format!("http://{a}")
+}
+
+#[test]
+fn a_standby_names_the_primary_and_the_request_goes_there() {
+    let b = Stub::start(|_, _| Act::Answer(200, vec![], ok_node()));
+    let bu = b.url.clone();
+    let a = Stub::start(move |_, _| Act::Answer(503, vec![("retry-after", "1".into()), ("oliviadb-primary", bu.clone())], problem(503, "unavailable", true)));
+    let c = client(&[&a.url, &b.url]);
+    let t = std::time::Instant::now();
+    let n = c.agg_get(&AggPath::new("Shelf").key(["s1"]), None).unwrap();
+    assert_eq!((n.fields["label"].as_str(), n.version), (Some("x"), Some(Version(5))));
+    assert_eq!((a.count(), b.count()), (1, 1));
+    // Moving to the named primary does not wait for Retry-After.
+    assert!(t.elapsed() < Duration::from_millis(900), "{:?}", t.elapsed());
+    assert_eq!(c.current_node(), b.url);
+    // The next request goes to the primary directly.
+    c.agg_get(&AggPath::new("Shelf").key(["s1"]), None).unwrap();
+    assert_eq!((a.count(), b.count()), (1, 2));
+    assert_eq!(b.seen()[0].header("authorization"), Some("Token k"));
+}
+
+#[test]
+fn a_node_that_is_down_is_passed_over() {
+    let b = Stub::start(|_, _| Act::Answer(200, vec![], ok_node()));
+    let c = client(&[&dead_url(), &b.url]);
+    c.agg_get(&AggPath::new("Shelf").key(["s1"]), None).unwrap();
+    assert_eq!(b.count(), 1);
+    // A write that was not sent anywhere is safe to send to the next node too.
+    let w = Stub::start(|_, _| Act::Answer(201, vec![], r#"{"path":"Shelf/s2","version":6}"#.into()));
+    let c = client(&[&dead_url(), &w.url]);
+    assert_eq!(c.agg_insert(&AggPath::new("Shelf").key(["s2"]), serde_json::json!({"label": "y"}), None).unwrap().version, Version(6));
+}
+
+#[test]
+fn outcome_unknown_is_not_sent_again() {
+    let a = Stub::start(|_, _| {
+        Act::Answer(
+            504,
+            vec![],
+            r#"{"type":"https://olivia-db.com/problems/outcome-unknown","title":"outcome unknown","status":504,"detail":"committed, not confirmed","retryable":false,"version":"9007199254740993"}"#.into(),
+        )
+    });
+    let b = Stub::start(|_, _| Act::Answer(200, vec![], "{}".into()));
+    let c = client(&[&a.url, &b.url]);
+    let e = c.agg_update(&AggPath::new("Shelf").key(["s1"]), serde_json::json!({"count": 1})).unwrap_err();
+    assert!(e.outcome_unknown() && !e.retryable(), "{e}");
+    assert_eq!(e.status(), Some(504));
+    // 2^53 + 1 as the server sends it beyond 2^53 - 1: a decimal string, exact.
+    assert_eq!(e.problem().unwrap().version, Some(Version(9_007_199_254_740_993)));
+    assert_eq!((a.count(), b.count()), (1, 0));
+}
+
+#[test]
+fn other_refusals_are_not_sent_again() {
+    for (st, kind) in [(409, "conflict"), (412, "not-yet-visible"), (422, "invalid-request"), (403, "forbidden"), (404, "not-found")] {
+        let a = Stub::start(move |_, _| Act::Answer(st, vec![], problem(st, kind, false)));
+        let c = client(&[&a.url]);
+        let e = c.txn(&[]).unwrap_err();
+        assert_eq!((e.status(), e.problem().unwrap().short_kind(), a.count()), (Some(st), kind, 1));
+    }
+}
+
+#[test]
+fn retryable_answers_are_sent_again_after_retry_after() {
+    // 429 (quota), then done: the same node after Retry-After (0 here).
+    let a = Stub::start(|n, _| {
+        if n == 0 {
+            Act::Answer(429, vec![("retry-after", "0".into())], problem(429, "too-many-requests", true))
+        } else {
+            Act::Answer(200, vec![], r#"{"results":[],"version":3,"attempts":1}"#.into())
+        }
+    });
+    let c = client(&[&a.url]);
+    assert_eq!(c.txn(&[]).unwrap().version, Version(3));
+    assert_eq!(a.count(), 2);
+    // REMEMBER's 504 is retryable (the step id makes it idempotent): sent again, with the
+    // same Idempotency-Key.
+    let r = Stub::start(|n, _| {
+        if n == 0 {
+            Act::Answer(504, vec![("retry-after", "0".into())], problem(504, "outcome-unknown", true))
+        } else {
+            Act::Answer(200, vec![], r#"{"wts":"9007199254740993"}"#.into())
+        }
+    });
+    let c = client(&[&r.url]);
+    let v = c.remember(&oliviadb::memory::Remember { thread: "t".into(), text: "x".into(), step_id: "s-1".into(), ..Default::default() }).unwrap();
+    assert_eq!(v["wts"], "9007199254740993");
+    let seen = r.seen();
+    assert_eq!(seen.len(), 2);
+    assert!(seen.iter().all(|s| s.header("idempotency-key") == Some("s-1")));
+}
+
+#[test]
+fn retries_end_after_the_budget() {
+    let a = Stub::start(|_, _| Act::Answer(503, vec![("retry-after", "0".into())], problem(503, "unavailable", true)));
+    let b = Stub::start(|_, _| Act::Answer(503, vec![("retry-after", "0".into())], problem(503, "unavailable", true)));
+    let c = client(&[&a.url, &b.url]);
+    let e = c.agg_get(&AggPath::new("Shelf").key(["s1"]), None).unwrap_err();
+    assert_eq!((e.status(), e.retryable()), (Some(503), true));
+    // retries(2) per node, two nodes: the first try and four more.
+    assert_eq!(a.count() + b.count(), 5);
+}
+
+#[test]
+fn a_connection_lost_after_sending_a_write_is_outcome_unknown() {
+    let a = Stub::start(|_, _| Act::Drop);
+    let c = client(&[&a.url]);
+    let e = c.agg_delete(&AggPath::new("Shelf").key(["s1"])).unwrap_err();
+    assert!(matches!(e, Error::Io(_)) && e.outcome_unknown(), "{e:?}");
+    assert_eq!(a.count(), 1);
+    // A read is sent again.
+    let r = Stub::start(|n, _| if n == 0 { Act::Drop } else { Act::Answer(200, vec![], ok_node()) });
+    let c = client(&[&r.url]);
+    c.agg_get(&AggPath::new("Shelf").key(["s1"]), None).unwrap();
+    assert_eq!(r.count(), 2);
+}
+
+#[test]
+fn the_change_stream_resumes_with_last_event_id_on_the_other_node() {
+    // Node a streams two records and ends (it stopped serving); node b refuses a stream
+    // without the position, then gives the record after it.
+    let rec = |p: &str| format!("id: {p}\nevent: change\ndata: {{\"key\":\"k{p}\",\"position\":\"{p}\"}}\n\n");
+    let (r1, r2, r3) = (rec("agg_1"), rec("agg_2"), rec("agg_3"));
+    let b = Stub::start(move |_, s| match s.header("last-event-id") {
+        Some("agg_2") => Act::Events(vec![": keep-alive\n\n".into(), r3.clone()]),
+        _ => Act::Answer(400, vec![], problem(400, "bad", false)),
+    });
+    let bu = b.url.clone();
+    let a = Stub::start(move |n, _| {
+        if n == 0 {
+            // Split inside a record: the client joins the chunks.
+            let (x, y) = r2.split_at(9);
+            Act::Events(vec![r1.clone(), x.to_string(), y.to_string()])
+        } else {
+            Act::Answer(503, vec![("oliviadb-primary", bu.clone())], problem(503, "unavailable", true))
+        }
+    });
+    let c = client(&[&a.url, &b.url]);
+    let mut s = c.change_stream(&["Shelf/*"], &Since::Start);
+    let got: Vec<_> = (0..3).map(|_| s.next().unwrap().unwrap()).collect();
+    assert_eq!(got.iter().map(|e| e.id.clone().unwrap()).collect::<Vec<_>>(), ["agg_1", "agg_2", "agg_3"]);
+    assert_eq!(got[2].json::<serde_json::Value>().unwrap()["key"], "kagg_3");
+    assert_eq!(s.last_event_id(), Some("agg_3"));
+    let first = &a.seen()[0];
+    assert_eq!((first.method.as_str(), first.path.as_str()), ("GET", "/v1/changes?path=Shelf%2F%2A&from=start"));
+    assert_eq!(first.header("accept"), Some("text/event-stream"));
+    assert_eq!(first.header("last-event-id"), None);
+    assert_eq!(b.seen().last().unwrap().header("last-event-id"), Some("agg_2"));
+}

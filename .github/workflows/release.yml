@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: Apache-2.0
+# A release from a tag vX.Y.Z: the crate packages (`cargo package`: oliviadb, oliviadb-dli) with checksums and an
+# SPDX SBOM on a GitHub Release whose notes are the CHANGELOG section, and the crates on
+# crates.io by trusted publishing (OIDC, no token) when vars.OLIVIADB_CRATES_PUBLISH=true
+# (the crates' owner configures trusted publishing on crates.io for each first).
+name: release
+on:
+  push:
+    tags: ["v*.*.*"]
+permissions:
+  contents: read
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Package
+        run: |
+          cargo package --locked -p oliviadb -p oliviadb-dli
+          mkdir -p dist && cp target/package/*.crate dist/
+      - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: .
+          format: spdx-json
+          output-file: dist/oliviadb-rust-${{ github.ref_name }}.spdx.json
+          upload-artifact: false
+      - name: Checksums and notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          (cd dist && sha256sum ./* > SHA256SUMS)
+          v="${TAG#v}"
+          awk -v v="$v" '$0 ~ "^## \\[" v "\\]" {p=1; next} /^## \[/ {p=0} p' CHANGELOG.md > notes.md
+          [ -s notes.md ] || { echo "::error::CHANGELOG.md has no section [$v]"; exit 1; }
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/* --title "oliviadb (Rust) $TAG" --notes-file notes.md --verify-tag
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        if: ${{ vars.OLIVIADB_CRATES_PUBLISH == 'true' }}
+        id: auth
+      - name: Publish to crates.io
+        if: ${{ vars.OLIVIADB_CRATES_PUBLISH == 'true' }}
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          cargo publish --locked -p oliviadb
+          cargo publish --locked -p oliviadb-dli

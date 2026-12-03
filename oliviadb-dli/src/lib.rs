@@ -1,0 +1,461 @@
+// SPDX-License-Identifier: Apache-2.0
+//! DL/I calls from Rust on OliviaDB's DL/I library.
+//!
+//! This crate binds the C ABI of `liboliviadb_dli` (header `oliviadb_dli.h` of the OliviaDB
+//! core, docs.olivia-db.com "DL/I quick start"): it opens a store, imports DBDGEN and PSBGEN
+//! source, schedules a program on a PSB and makes the program's DL/I calls with their I/O
+//! areas and segment search arguments, as an IMS program does through its PCBs.
+//!
+//! The library itself is not part of this crate: it is loaded at run time ([`Library::load`])
+//! from the file `OLIVIADB_DLI_LIB` names, else by its platform name (`liboliviadb_dli.so`,
+//! `liboliviadb_dli.dylib`, `oliviadb_dli.dll`) from the system's library search path. It
+//! comes with the OliviaDB release archives and is licensed under AGPL-3.0-only or OliviaDB's
+//! commercial licence; this crate is Apache-2.0.
+//!
+//! ```no_run
+//! use oliviadb_dli::{Library, Runtime, Ssa};
+//! # fn main() -> oliviadb_dli::Result<()> {
+//! let lib = Library::load()?;
+//! let sys = lib.open("./store", true)?;
+//! sys.load_library("./dli")?; // PARTDB.dbd, PARTPSB.psb
+//! let mut prog = sys.schedule("PARTPSB", Runtime::AsciiBigEndian)?;
+//! let mut io = vec![b' '; prog.io_size(1)];
+//! let ssa = Ssa::new("PART").qual("PARTNO", "=", b"P001").build()?;
+//! let status = prog.call(1, "GU", &mut io, &[&ssa])?;
+//! if status.is_blank() {
+//!     println!("{}", String::from_utf8_lossy(&io));
+//! }
+//! prog.terminate()?;
+//! # Ok(()) }
+//! ```
+
+mod ffi;
+mod pcb;
+mod ssa;
+
+use std::ffi::{CStr, CString};
+use std::fmt;
+use std::marker::PhantomData;
+use std::os::raw::{c_int, c_void};
+use std::path::Path;
+use std::sync::Arc;
+
+pub use pcb::Pcb;
+pub use ssa::Ssa;
+
+/// The lowest C ABI version of `liboliviadb_dli` this crate works with: 13, the version of
+/// OliviaDB 0.1.0 (`oliviadb_abi_version`).
+pub const MIN_ABI_VERSION: i32 = 13;
+
+/// An error of this crate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// The library could not be loaded, or is older than [`MIN_ABI_VERSION`].
+    Load(String),
+    /// A call of the library failed: its `oliviadb_last_error` text. A DL/I call returns this
+    /// when the call could not be attributed to the program or PCB (return value -1).
+    Library(String),
+    /// The DL/I call ended the program abnormally (return value -2): the abend code
+    /// (`U0778` after ROLL, `U0777` for a deadlock victim). The unit of work was backed out;
+    /// end the program with [`Program::abort`].
+    Abend(String),
+    /// The call needs a lock another program holds (return value -3). Nothing was done;
+    /// make the call again later.
+    LockWait,
+    /// An argument this crate cannot pass (a name with a NUL byte, an SSA it cannot build).
+    Argument(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Load(m) => write!(f, "liboliviadb_dli: {m}"),
+            Error::Library(m) => write!(f, "liboliviadb_dli: {m}"),
+            Error::Abend(c) => write!(f, "the program ended abnormally: {c}"),
+            Error::LockWait => write!(f, "the call waits for a lock another program holds"),
+            Error::Argument(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Result of this crate.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// How the program's storage represents characters and binary numbers (the `runtime`
+/// argument of `oliviadb_schedule`). Segment data, keys and SSA values are the program's
+/// bytes; names and function codes in SSAs and calls are in the program's character set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Runtime {
+    /// EBCDIC (code page 037), big-endian binary: byte for byte as on the source system.
+    Ebcdic,
+    /// ASCII, big-endian binary.
+    AsciiBigEndian,
+    /// ASCII, little-endian binary.
+    AsciiLittleEndian,
+}
+
+impl Runtime {
+    fn code(self) -> c_int {
+        match self {
+            Runtime::Ebcdic => 0,
+            Runtime::AsciiBigEndian => 1,
+            Runtime::AsciiLittleEndian => 2,
+        }
+    }
+
+    fn big_endian(self) -> bool {
+        !matches!(self, Runtime::AsciiLittleEndian)
+    }
+}
+
+/// The status code of a DL/I call: two blanks when the call succeeded, otherwise two
+/// characters (`GE`, `GB`, `II`, ...; Application Programming, "Specifying the DB PCB mask",
+/// Table 35 note 3). The library returns them in ISO-8859-1 whatever the program's
+/// character set.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Status([u8; 2]);
+
+impl Status {
+    /// The blank status of a successful call.
+    pub const BLANK: Status = Status(*b"  ");
+
+    fn from_rc(rc: c_int) -> Status {
+        if rc == 0 {
+            Status::BLANK
+        } else {
+            Status([(rc >> 8) as u8, rc as u8])
+        }
+    }
+
+    /// Whether the call succeeded (two blanks).
+    pub fn is_blank(self) -> bool {
+        self == Status::BLANK
+    }
+
+    /// The two characters.
+    pub fn code(self) -> [u8; 2] {
+        self.0
+    }
+
+    /// The two characters as text (ISO-8859-1).
+    pub fn as_string(self) -> String {
+        self.0.iter().map(|&b| b as char).collect()
+    }
+}
+
+impl PartialEq<&str> for Status {
+    fn eq(&self, other: &&str) -> bool {
+        other.as_bytes() == self.0
+    }
+}
+
+impl fmt::Debug for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Status({:?})", self.as_string())
+    }
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.as_string())
+    }
+}
+
+/// The loaded `liboliviadb_dli`. Cheap to clone.
+#[derive(Clone)]
+pub struct Library {
+    api: Arc<ffi::Api>,
+}
+
+impl fmt::Debug for Library {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Library").field("abi_version", &self.abi_version()).finish()
+    }
+}
+
+/// The library's file name on this platform.
+pub fn library_file_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "oliviadb_dli.dll"
+    } else if cfg!(target_vendor = "apple") {
+        "liboliviadb_dli.dylib"
+    } else {
+        "liboliviadb_dli.so"
+    }
+}
+
+impl Library {
+    /// Load the library from the file `OLIVIADB_DLI_LIB` names, else by
+    /// [`library_file_name`] through the system's library search path.
+    pub fn load() -> Result<Library> {
+        match std::env::var_os("OLIVIADB_DLI_LIB") {
+            Some(p) if !p.is_empty() => Library::load_from(p),
+            _ => Library::load_from(library_file_name()),
+        }
+    }
+
+    /// Load the library from a file (a bare file name is searched as the system loader
+    /// searches).
+    pub fn load_from(path: impl AsRef<std::ffi::OsStr>) -> Result<Library> {
+        let api = ffi::Api::load(path.as_ref())?;
+        let v = unsafe { (api.abi_version)() };
+        if v < MIN_ABI_VERSION {
+            return Err(Error::Load(format!("{} has C ABI version {v}; this crate needs {MIN_ABI_VERSION} or later", path.as_ref().to_string_lossy())));
+        }
+        Ok(Library { api: Arc::new(api) })
+    }
+
+    /// The library's C ABI version (`oliviadb_abi_version`).
+    pub fn abi_version(&self) -> i32 {
+        unsafe { (self.api.abi_version)() }
+    }
+
+    /// Open (or create) the databases stored in directory `dir`; `sync`: every commit is
+    /// durable when it returns.
+    pub fn open(&self, dir: impl AsRef<Path>, sync: bool) -> Result<System> {
+        let d = cstr_path(dir.as_ref())?;
+        let ptr = unsafe { (self.api.open)(d.as_ptr(), sync as c_int) };
+        if ptr.is_null() {
+            return Err(self.api.error("open"));
+        }
+        Ok(System { api: self.api.clone(), ptr })
+    }
+}
+
+/// The databases of one store directory with their DBD and PSB definitions
+/// (`oliviadb_system`). One system serves programs on several threads.
+pub struct System {
+    api: Arc<ffi::Api>,
+    ptr: *mut c_void,
+}
+
+// The C ABI lets one system serve several programs from several threads: each call holds
+// the system's lock for its duration ("Online use (ABI version 3)" in oliviadb_dli.h).
+unsafe impl Send for System {}
+unsafe impl Sync for System {}
+
+impl fmt::Debug for System {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("System").finish_non_exhaustive()
+    }
+}
+
+impl System {
+    fn check(&self, rc: c_int, what: &str) -> Result<()> {
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(self.api.error(what))
+        }
+    }
+
+    /// Import DBDGEN or PSBGEN source text (the kind is told by its statements).
+    pub fn define(&self, source: &str) -> Result<()> {
+        let rc = unsafe { (self.api.define)(self.ptr, source.as_ptr().cast(), source.len()) };
+        self.check(rc, "define")
+    }
+
+    /// Import every `*.dbd` and `*.psb` file of a directory.
+    pub fn load_library(&self, dir: impl AsRef<Path>) -> Result<()> {
+        let d = cstr_path(dir.as_ref())?;
+        let rc = unsafe { (self.api.load_library)(self.ptr, d.as_ptr()) };
+        self.check(rc, "load library")
+    }
+
+    /// Keep database `dbd` (and its secondary indexes) in the store at `path`, before the
+    /// database's first use.
+    pub fn map_database(&self, dbd: &str, path: impl AsRef<Path>) -> Result<()> {
+        let n = cstr(dbd)?;
+        let p = cstr_path(path.as_ref())?;
+        let rc = unsafe { (self.api.map_database)(self.ptr, n.as_ptr(), p.as_ptr()) };
+        self.check(rc, "map database")
+    }
+
+    /// The data set of a GSAM or HSAM DD name for programs scheduled afterwards; `None`
+    /// makes the DD a dummy.
+    pub fn set_dd(&self, dd: &str, dataset: Option<&Path>) -> Result<()> {
+        let n = cstr(dd)?;
+        let p = dataset.map(cstr_path).transpose()?;
+        let rc = unsafe { (self.api.set_dd)(self.ptr, n.as_ptr(), p.as_ref().map_or(std::ptr::null(), |p| p.as_ptr())) };
+        self.check(rc, "set DD")
+    }
+
+    /// Schedule a program with PSB `psb`. The program ends with [`Program::terminate`]
+    /// (commit) or [`Program::abort`] (backout); dropping it aborts it.
+    pub fn schedule(&self, psb: &str, runtime: Runtime) -> Result<Program<'_>> {
+        let n = cstr(psb)?;
+        let ptr = unsafe { (self.api.schedule)(self.ptr, n.as_ptr(), runtime.code()) };
+        if ptr.is_null() {
+            return Err(self.api.error(&format!("schedule {psb}")));
+        }
+        Ok(Program { api: self.api.clone(), ptr, runtime, _system: PhantomData })
+    }
+}
+
+impl Drop for System {
+    fn drop(&mut self) {
+        unsafe { (self.api.close)(self.ptr) }
+    }
+}
+
+/// A scheduled program (`oliviadb_program`): its PCBs, its DL/I calls, its unit of work.
+/// A program is used by one thread at a time.
+pub struct Program<'s> {
+    api: Arc<ffi::Api>,
+    ptr: *mut c_void,
+    runtime: Runtime,
+    _system: PhantomData<&'s System>,
+}
+
+// One thread at a time (`&mut self` on calls), on any thread.
+unsafe impl Send for Program<'_> {}
+
+impl fmt::Debug for Program<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Program").field("runtime", &self.runtime).finish_non_exhaustive()
+    }
+}
+
+impl Program<'_> {
+    /// The program's storage representation.
+    pub fn runtime(&self) -> Runtime {
+        self.runtime
+    }
+
+    /// Number of PCBs: the I/O PCB (index 0) and the PSB's PCBs (1..).
+    pub fn pcb_count(&self) -> usize {
+        unsafe { (self.api.pcb_count)(self.ptr) }.max(0) as usize
+    }
+
+    /// Bytes of the I/O area the library may read or write for calls on PCB `pcb` (the
+    /// longest segment it can return).
+    pub fn io_size(&self, pcb: usize) -> usize {
+        unsafe { (self.api.io_size)(self.ptr, pcb as c_int) }
+    }
+
+    /// A copy of PCB `pcb`'s mask as the last call left it.
+    pub fn pcb(&self, pcb: usize) -> Result<Pcb> {
+        if pcb >= self.pcb_count() {
+            return Err(Error::Argument(format!("PCB {pcb}: the program has {} PCBs", self.pcb_count())));
+        }
+        let len = unsafe { (self.api.mask_len)(self.ptr, pcb as c_int) };
+        let addr = unsafe { (self.api.pcb_address)(self.ptr, pcb as c_int) };
+        if addr.is_null() {
+            return Err(self.api.error("PCB address"));
+        }
+        // The mask lives in the library's storage for the life of the program.
+        let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, len) }.to_vec();
+        Ok(Pcb::new(bytes, pcb == 0, self.runtime.big_endian()))
+    }
+
+    /// A database call on PCB `pcb` (1.. for the PSB's PCBs): function `func` (`GU`, `GN`,
+    /// `GNP`, `GHU`, `ISRT`, `REPL`, `DLET`, ...; padded to 4 bytes with blanks), the I/O
+    /// area and the SSAs ([`Ssa`], or bytes of your own). Names and function codes are
+    /// ASCII: for [`Runtime::Ebcdic`] use [`Program::call_bytes`].
+    pub fn call(&mut self, pcb: usize, func: &str, io: &mut [u8], ssas: &[&[u8]]) -> Result<Status> {
+        if self.runtime == Runtime::Ebcdic {
+            return Err(Error::Argument("the function code of an EBCDIC program is EBCDIC bytes: use call_bytes".into()));
+        }
+        let f = func_code(func)?;
+        let mut args: Vec<Vec<u8>> = ssas.iter().map(|s| s.to_vec()).collect();
+        let mut all: Vec<&mut [u8]> = Vec::with_capacity(args.len() + 1);
+        all.push(io);
+        all.extend(args.iter_mut().map(|a| a.as_mut_slice()));
+        self.call_bytes(pcb, &f, &mut all)
+    }
+
+    /// A call with the function code as the program's bytes and every argument after the
+    /// PCB with its length: database calls take the I/O area, then the SSAs; system service
+    /// calls on the I/O PCB (`pcb` 0) take their argument areas (CHKP symbolic: I/O area
+    /// length, I/O area, area length, area, ...; SETS and ROLS: I/O area, token). The library
+    /// writes into the areas it returns data in.
+    pub fn call_bytes(&mut self, pcb: usize, func: &[u8; 4], args: &mut [&mut [u8]]) -> Result<Status> {
+        if pcb >= self.pcb_count() {
+            return Err(Error::Argument(format!("PCB {pcb}: the program has {} PCBs", self.pcb_count())));
+        }
+        let a: Vec<ffi::Arg> = args.iter_mut().map(|s| ffi::Arg { ptr: s.as_mut_ptr().cast(), len: s.len() }).collect();
+        let rc = unsafe { (self.api.call)(self.ptr, pcb as c_int, func.as_ptr().cast(), std::ptr::null_mut(), 0, a.as_ptr(), a.len() as c_int) };
+        match rc {
+            -1 => Err(self.api.error("call")),
+            -2 => Err(Error::Abend(self.abend_code())),
+            -3 => Err(Error::LockWait),
+            rc => Ok(Status::from_rc(rc)),
+        }
+    }
+
+    /// The abend code after a call that ended the program abnormally.
+    pub fn abend_code(&self) -> String {
+        let p = unsafe { (self.api.abend_code)(self.ptr) };
+        if p.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+        }
+    }
+
+    /// Sync point for a program that goes on: commit, release locks, positions reset.
+    pub fn sync(&mut self) -> Result<()> {
+        let rc = unsafe { (self.api.sync)(self.ptr) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(self.api.error("sync"))
+        }
+    }
+
+    /// Back out the updates since the last sync point, release locks, go on.
+    pub fn backout(&mut self) -> Result<()> {
+        let rc = unsafe { (self.api.backout)(self.ptr) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(self.api.error("backout"))
+        }
+    }
+
+    /// End the program normally: its updates are committed.
+    pub fn terminate(mut self) -> Result<()> {
+        let p = std::mem::replace(&mut self.ptr, std::ptr::null_mut());
+        // oliviadb_terminate frees the program whatever it returns.
+        let rc = unsafe { (self.api.terminate)(p) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(self.api.error("terminate"))
+        }
+    }
+
+    /// End the program abnormally: its uncommitted updates are discarded.
+    pub fn abort(self) {
+        drop(self)
+    }
+}
+
+impl Drop for Program<'_> {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { (self.api.abort)(self.ptr) }
+        }
+    }
+}
+
+fn cstr(s: &str) -> Result<CString> {
+    CString::new(s).map_err(|_| Error::Argument(format!("{s:?} contains a NUL byte")))
+}
+
+fn cstr_path(p: &Path) -> Result<CString> {
+    let s = p.to_str().ok_or_else(|| Error::Argument(format!("{} is not UTF-8", p.display())))?;
+    cstr(s)
+}
+
+fn func_code(func: &str) -> Result<[u8; 4]> {
+    let b = func.as_bytes();
+    if b.is_empty() || b.len() > 4 || !b.iter().all(|c| c.is_ascii_graphic()) {
+        return Err(Error::Argument(format!("function code {func:?}: 1 to 4 ASCII characters")));
+    }
+    let mut f = [b' '; 4];
+    f[..b.len()].copy_from_slice(b);
+    Ok(f)
+}
