@@ -7,6 +7,15 @@ server releases).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-04
+
+### Added
+- `oliviadb-dli` client mode (C ABI 14, OliviaDB 0.1.1): `Library::connect` with
+  `ConnectOptions`, `System::is_remote`, `System::outcome`, `Error::Lost`: a program's calls run
+  in an `oliviadb-server` that holds the store, beside other programs. Libraries of C ABI 13
+  still load.
+- A README of its own for the `oliviadb` crate on crates.io.
+
 ## [0.1.0] - 2026-12-03
 
 ### Added

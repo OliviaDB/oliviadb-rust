@@ -38,6 +38,10 @@ pub(crate) struct Api {
     pub backout: unsafe extern "C" fn(Prog) -> c_int,
     pub terminate: unsafe extern "C" fn(Prog) -> c_int,
     pub abort: unsafe extern "C" fn(Prog),
+    /// C ABI 14 (client mode); absent from older libraries.
+    pub connect: Option<unsafe extern "C" fn(*const c_char, *const c_char) -> Sys>,
+    pub is_remote: Option<unsafe extern "C" fn(Sys) -> c_int>,
+    pub outcome: Option<unsafe extern "C" fn(Sys) -> c_int>,
 }
 
 impl Api {
@@ -71,6 +75,9 @@ impl Api {
             backout: sym!("oliviadb_backout"),
             terminate: sym!("oliviadb_terminate"),
             abort: sym!("oliviadb_abort"),
+            connect: unsafe { lib.get(b"oliviadb_connect\0") }.ok().map(|f| *f),
+            is_remote: unsafe { lib.get(b"oliviadb_is_remote\0") }.ok().map(|f| *f),
+            outcome: unsafe { lib.get(b"oliviadb_outcome\0") }.ok().map(|f| *f),
             _lib: lib,
         })
     }

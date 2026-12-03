@@ -21,13 +21,32 @@ println!("{} {:?}", String::from_utf8_lossy(&io), prog.pcb(1)?.key_feedback());
 prog.terminate()?;                                // commit; dropping the program backs out
 ```
 
+## Through a server (client mode)
+
+With OliviaDB 0.1.1 (C ABI 14) a program can run its calls in an `oliviadb-server` that holds the
+store, beside other programs and network clients, isolated from them by the server's locks:
+
+```rust
+use oliviadb_dli::{ConnectOptions, Library, Runtime};
+
+let lib = Library::load()?;
+let opts = ConnectOptions { key: Some(api_key), ca_file: Some("ca.pem".into()), ..Default::default() };
+let sys = lib.connect("dli.example.com:7655", &opts)?;   // or "unix:/run/oliviadb/dli.sock"
+sys.load_library("./dli")?;                               // checked against the server's library
+let mut prog = sys.schedule("PARTPSB", Runtime::AsciiBigEndian)?;
+// calls as above; a lost connection is Error::Lost, then sys.outcome() for the last commit point
+```
+
+`Library::open` binds to a server too when `OLIVIADB_DLI_SERVER` is set. See
+<https://docs.olivia-db.com/> ("DL/I programs").
+
 ## The library
 
 This crate does not contain OliviaDB's DL/I library: it loads `liboliviadb_dli` at run time
 from the file the environment variable `OLIVIADB_DLI_LIB` names, else by its platform name
 (`liboliviadb_dli.so`, `liboliviadb_dli.dylib`) through the system's library search path. The
 library is in the OliviaDB release archives (GitHub Releases of OliviaDB/oliviadb, next to
-`oliviadb-server`) and needs C ABI version 13 or later (OliviaDB 0.1.0).
+`oliviadb-server`) and needs C ABI version 13 or later (OliviaDB 0.1.0); client mode needs 14 (OliviaDB 0.1.1).
 
 ## Licence
 

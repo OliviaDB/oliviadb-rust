@@ -64,6 +64,10 @@ pub enum Error {
     LockWait,
     /// An argument this crate cannot pass (a name with a NUL byte, an SSA it cannot build).
     Argument(String),
+    /// Client mode (C ABI 14): the connection to the DL/I server ended during the call
+    /// (return value -5). The unit of work since the last commit point is backed out in the
+    /// server; after a commit point, [`System::outcome`] says whether it committed.
+    Lost(String),
 }
 
 impl fmt::Display for Error {
@@ -74,6 +78,7 @@ impl fmt::Display for Error {
             Error::Abend(c) => write!(f, "the program ended abnormally: {c}"),
             Error::LockWait => write!(f, "the call waits for a lock another program holds"),
             Error::Argument(m) => write!(f, "{m}"),
+            Error::Lost(m) => write!(f, "the connection to the DL/I server ended: {m}"),
         }
     }
 }
@@ -213,12 +218,68 @@ impl Library {
     }
 
     /// Open (or create) the databases stored in directory `dir`; `sync`: every commit is
-    /// durable when it returns.
+    /// durable when it returns. With `OLIVIADB_DLI_SERVER` set the system is bound to that
+    /// DL/I server instead (client mode, C ABI 14; [`Library::connect`]).
     pub fn open(&self, dir: impl AsRef<Path>, sync: bool) -> Result<System> {
         let d = cstr_path(dir.as_ref())?;
         let ptr = unsafe { (self.api.open)(d.as_ptr(), sync as c_int) };
         if ptr.is_null() {
             return Err(self.api.error("open"));
+        }
+        Ok(System { api: self.api.clone(), ptr })
+    }
+}
+
+/// Settings of a DL/I server for [`Library::connect`] (spec/dli-programs.md, section 2).
+#[derive(Debug, Clone, Default)]
+pub struct ConnectOptions {
+    /// The API key (or `key_file`, a file holding it).
+    pub key: Option<String>,
+    pub key_file: Option<String>,
+    /// TLS: a CA file instead of the platform's roots; the name the certificate must carry.
+    pub ca_file: Option<String>,
+    pub server_name: Option<String>,
+    /// The store, when the server serves several.
+    pub store: Option<String>,
+}
+
+impl ConnectOptions {
+    fn json(&self) -> String {
+        let q = |s: &str| {
+            let mut o = String::from("\"");
+            for c in s.chars() {
+                match c {
+                    '"' => o.push_str("\\\""),
+                    '\\' => o.push_str("\\\\"),
+                    c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => o.push(c),
+                }
+            }
+            o.push('"');
+            o
+        };
+        let items: Vec<String> =
+            [("key", &self.key), ("key_file", &self.key_file), ("ca_file", &self.ca_file), ("server_name", &self.server_name), ("store", &self.store)]
+                .iter()
+                .filter_map(|(k, v)| v.as_ref().map(|v| format!("{}: {}", q(k), q(v))))
+                .collect();
+        format!("{{{}}}", items.join(", "))
+    }
+}
+
+impl Library {
+    /// A system bound to the DL/I server at `address` (`host:port`, the native protocol
+    /// over TLS; or `unix:/path`): its programs' calls run in the server (client mode, C ABI
+    /// 14, `oliviadb_connect`).
+    pub fn connect(&self, address: &str, options: &ConnectOptions) -> Result<System> {
+        let Some(f) = self.api.connect else {
+            return Err(Error::Load(format!("the library has C ABI version {}; client mode needs 14", self.abi_version())));
+        };
+        let a = cstr(address)?;
+        let o = cstr(&options.json())?;
+        let ptr = unsafe { f(a.as_ptr(), o.as_ptr()) };
+        if ptr.is_null() {
+            return Err(self.api.error(&format!("connect {address}")));
         }
         Ok(System { api: self.api.clone(), ptr })
     }
@@ -280,6 +341,23 @@ impl System {
         let p = dataset.map(cstr_path).transpose()?;
         let rc = unsafe { (self.api.set_dd)(self.ptr, n.as_ptr(), p.as_ref().map_or(std::ptr::null(), |p| p.as_ptr())) };
         self.check(rc, "set DD")
+    }
+
+    /// Whether the system is bound to a DL/I server (client mode).
+    pub fn is_remote(&self) -> bool {
+        self.api.is_remote.is_some_and(|f| unsafe { f(self.ptr) } == 1)
+    }
+
+    /// Client mode, after [`Error::Lost`]: connect again (the same session) and say whether
+    /// the last commit point asked for committed.
+    pub fn outcome(&self) -> Result<bool> {
+        let Some(f) = self.api.outcome else { return Err(Error::Load("client mode needs C ABI 14".into())) };
+        match unsafe { f(self.ptr) } {
+            1 => Ok(true),
+            0 => Ok(false),
+            -5 => Err(Error::Lost(self.api.error("outcome").to_string())),
+            _ => Err(self.api.error("outcome")),
+        }
     }
 
     /// Schedule a program with PSB `psb`. The program ends with [`Program::terminate`]
@@ -381,6 +459,7 @@ impl Program<'_> {
             -1 => Err(self.api.error("call")),
             -2 => Err(Error::Abend(self.abend_code())),
             -3 => Err(Error::LockWait),
+            -5 => Err(Error::Lost(self.api.error("call").to_string())),
             rc => Ok(Status::from_rc(rc)),
         }
     }
@@ -398,20 +477,20 @@ impl Program<'_> {
     /// Sync point for a program that goes on: commit, release locks, positions reset.
     pub fn sync(&mut self) -> Result<()> {
         let rc = unsafe { (self.api.sync)(self.ptr) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(self.api.error("sync"))
+        match rc {
+            0 => Ok(()),
+            -5 => Err(Error::Lost(self.api.error("sync").to_string())),
+            _ => Err(self.api.error("sync")),
         }
     }
 
     /// Back out the updates since the last sync point, release locks, go on.
     pub fn backout(&mut self) -> Result<()> {
         let rc = unsafe { (self.api.backout)(self.ptr) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(self.api.error("backout"))
+        match rc {
+            0 => Ok(()),
+            -5 => Err(Error::Lost(self.api.error("backout").to_string())),
+            _ => Err(self.api.error("backout")),
         }
     }
 
@@ -420,10 +499,10 @@ impl Program<'_> {
         let p = std::mem::replace(&mut self.ptr, std::ptr::null_mut());
         // oliviadb_terminate frees the program whatever it returns.
         let rc = unsafe { (self.api.terminate)(p) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(self.api.error("terminate"))
+        match rc {
+            0 => Ok(()),
+            -5 => Err(Error::Lost(self.api.error("terminate").to_string())),
+            _ => Err(self.api.error("terminate")),
         }
     }
 

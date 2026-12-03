@@ -9,29 +9,9 @@
 
 use oliviadb_dli::{Error, Library, Runtime, Ssa, Status};
 
-const DBD: &str = "         DBD   NAME=BANKDB,ACCESS=(HIDAM,VSAM)
-         SEGM  NAME=CUST,PARENT=0,BYTES=20
-         FIELD NAME=(CUSTNO,SEQ,U),BYTES=6,START=1,TYPE=C
-         FIELD NAME=CNAME,BYTES=10,START=7,TYPE=C
-         SEGM  NAME=ACCT,PARENT=CUST,BYTES=12
-         FIELD NAME=(ACCTNO,SEQ,U),BYTES=4,START=1,TYPE=C
-         FIELD NAME=BAL,BYTES=4,START=5,TYPE=P
-         DBDGEN
-         FINISH
-         END
-";
-const PSBL: &str = "         PCB   TYPE=DB,DBDNAME=BANKDB,PROCOPT=L,KEYLEN=10
-         SENSEG NAME=CUST,PARENT=0
-         SENSEG NAME=ACCT,PARENT=CUST
-         PSBGEN LANG=COBOL,PSBNAME=LOADPSB,CMPAT=YES
-         END
-";
-const PSBA: &str = "DBPCB    PCB   TYPE=DB,DBDNAME=BANKDB,PROCOPT=A,KEYLEN=10
-         SENSEG NAME=CUST,PARENT=0
-         SENSEG NAME=ACCT,PARENT=CUST
-         PSBGEN LANG=COBOL,PSBNAME=READPSB,CMPAT=YES
-         END
-";
+const DBD: &str = include_str!("../../tests/fixtures/dli/bankdb.dbd");
+const PSBL: &str = include_str!("../../tests/fixtures/dli/loadpsb.psb");
+const PSBA: &str = include_str!("../../tests/fixtures/dli/readpsb.psb");
 
 fn library() -> Option<Library> {
     if std::env::var_os("OLIVIADB_DLI_LIB").is_none_or(|v| v.is_empty()) {
@@ -55,6 +35,13 @@ fn basic_scenario() {
     assert!(lib.abi_version() >= 13);
     let dir = tmp("basic");
     let sys = lib.open(&dir, true).unwrap();
+    scenario(&sys);
+    drop(sys);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The scenario of basic.c on `sys` (a store of its own, or a DL/I server's).
+fn scenario(sys: &oliviadb_dli::System) {
     sys.define(DBD).unwrap();
     sys.define(PSBL).unwrap();
     sys.define(PSBA).unwrap();
@@ -117,8 +104,33 @@ fn basic_scenario() {
     assert_eq!(st, "AC");
     assert_eq!(p.pcb(1).unwrap().status(), *b"AC", "status in the PCB");
     p.abort();
-    drop(sys);
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Client mode (C ABI 14): the same scenario through a DL/I server (the test server's
+/// `dli` section serves this repository's tests/fixtures/dli library to principal
+/// sdk-agent: tools/test-server.sh exports OLIVIADB_DLI_TEST_SERVER). The definitions are
+/// the server's (the same source hashes); a different source is refused.
+#[test]
+fn basic_scenario_through_a_server() {
+    let Some(lib) = library() else { return };
+    let Some(addr) = std::env::var("OLIVIADB_DLI_TEST_SERVER").ok().filter(|v| !v.is_empty()) else {
+        assert!(std::env::var("OLIVIADB_REQUIRE_DLI").as_deref() != Ok("1"), "OLIVIADB_REQUIRE_DLI=1 but OLIVIADB_DLI_TEST_SERVER is not set");
+        eprintln!("SKIPPED: OLIVIADB_DLI_TEST_SERVER is not set (a DL/I server); the client-mode test did not run");
+        return;
+    };
+    let opts = oliviadb_dli::ConnectOptions {
+        key: std::env::var("OLIVIADB_API_KEY").ok(),
+        ca_file: std::env::var("OLIVIADB_CA_FILE").ok(),
+        server_name: Some("localhost".into()),
+        ..Default::default()
+    };
+    let sys = lib.connect(&addr, &opts).unwrap();
+    assert!(sys.is_remote());
+    scenario(&sys);
+    let other = DBD.replace("BYTES=20", "BYTES=24");
+    assert!(matches!(sys.define(&other), Err(Error::Library(m)) if m.contains("BANKDB")));
+    // A local engine function is refused in client mode.
+    assert!(matches!(sys.map_database("BANKDB", "/tmp/x"), Err(Error::Library(m)) if m.contains("client mode")));
 }
 
 #[test]

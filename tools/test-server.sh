@@ -102,7 +102,12 @@ else
   _nport=$(oliviadb_free_port)
   cp "$_oliviadb_repo/tests/fixtures/sdk.olv" "$OLIVIADB_TEST_DIR/sdk.olv"
   oliviadb_certs "$OLIVIADB_TEST_DIR"
-  oliviadb_config data sdk.olv "127.0.0.1:$_port" " \"native_listen\": \"127.0.0.1:$_nport\", \"tls\": {\"cert\": \"server.pem\", \"key\": \"server.key\"}," > "$OLIVIADB_TEST_DIR/config.json"
+  # DL/I programs through the server (client mode of liboliviadb_dli): the library of
+  # tests/fixtures/dli, its PSBs granted to sdk-agent, over the native protocol's TLS.
+  mkdir -p "$OLIVIADB_TEST_DIR/dli"
+  cp "$_oliviadb_repo"/tests/fixtures/dli/* "$OLIVIADB_TEST_DIR/dli/"
+  _dli=' "dli": {"store": "dli-store", "library": "dli", "views": {}, "programs": {"grants": {"sdk-agent": ["LOADPSB", "READPSB"]}}},'
+  oliviadb_config data sdk.olv "127.0.0.1:$_port" " \"native_listen\": \"127.0.0.1:$_nport\", \"tls\": {\"cert\": \"server.pem\", \"key\": \"server.key\"},$_dli" > "$OLIVIADB_TEST_DIR/config.json"
   (cd "$OLIVIADB_TEST_DIR" && exec "$OLIVIADB_TARGET/release/oliviadb-server" --config config.json 2>server.log) &
   OLIVIADB_TEST_PID=$!
   trap '_rc=$?; kill $OLIVIADB_TEST_PID 2>/dev/null || true; wait $OLIVIADB_TEST_PID 2>/dev/null || true; rm -rf "$OLIVIADB_TEST_DIR"; exit $_rc' EXIT
@@ -110,6 +115,7 @@ else
   export OLIVIADB_CA_FILE="$OLIVIADB_TEST_DIR/ca.pem" OLIVIADB_WRONG_CA_FILE="$OLIVIADB_TEST_DIR/wrong-ca.pem"
   # The native protocol over TLS, with the same certificate.
   export OLIVIADB_NATIVE_ADDR="localhost:$_nport" OLIVIADB_NATIVE_TLS=1
+  export OLIVIADB_DLI_TEST_SERVER="localhost:$_nport"
   oliviadb_wait "$OLIVIADB_SERVER_URL" --cacert "$OLIVIADB_CA_FILE" || { cat "$OLIVIADB_TEST_DIR/server.log" >&2; exit 1; }
 fi
 echo "test-server: $OLIVIADB_SERVER_URL" >&2
