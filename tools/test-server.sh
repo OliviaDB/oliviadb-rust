@@ -71,7 +71,12 @@ elif [ -n "${OLIVIADB_IMAGE:-}" ]; then
   mkdir -p "$OLIVIADB_TEST_DIR/conf/tls"
   oliviadb_certs "$OLIVIADB_TEST_DIR/conf/tls"
   cp "$_oliviadb_repo/tests/fixtures/sdk.olv" "$OLIVIADB_TEST_DIR/conf/sdk.olv"
-  oliviadb_config /data/state /conf/sdk.olv 0.0.0.0:8443 ' "tls": {"cert": "/conf/tls/server.pem", "key": "/conf/tls/server.key"}, "native_listen": "0.0.0.0:7655",' > "$OLIVIADB_TEST_DIR/conf/config.json"
+  # DL/I programs through the server, as below: the library of tests/fixtures/dli, its PSBs
+  # granted to sdk-agent, the store in the container's data directory.
+  mkdir -p "$OLIVIADB_TEST_DIR/conf/dli"
+  cp "$_oliviadb_repo"/tests/fixtures/dli/* "$OLIVIADB_TEST_DIR/conf/dli/"
+  _dli=' "dli": {"store": "/data/state/dli-store", "library": "/conf/dli", "views": {}, "programs": {"grants": {"sdk-agent": ["LOADPSB", "READPSB"]}}},'
+  oliviadb_config /data/state /conf/sdk.olv 0.0.0.0:8443 " \"tls\": {\"cert\": \"/conf/tls/server.pem\", \"key\": \"/conf/tls/server.key\"}, \"native_listen\": \"0.0.0.0:7655\",$_dli" > "$OLIVIADB_TEST_DIR/conf/config.json"
   chmod -R a+rX "$OLIVIADB_TEST_DIR/conf"
   _port=$(oliviadb_free_port)
   _nport=$(oliviadb_free_port)
@@ -80,6 +85,7 @@ elif [ -n "${OLIVIADB_IMAGE:-}" ]; then
   export OLIVIADB_SERVER_URL="https://localhost:$_port" OLIVIADB_API_KEY=sdk-key OLIVIADB_ADMIN_KEY=sdk-admin-key
   export OLIVIADB_CA_FILE="$OLIVIADB_TEST_DIR/conf/tls/ca.pem" OLIVIADB_WRONG_CA_FILE="$OLIVIADB_TEST_DIR/conf/tls/wrong-ca.pem"
   export OLIVIADB_NATIVE_ADDR="localhost:$_nport" OLIVIADB_NATIVE_TLS=1
+  export OLIVIADB_DLI_TEST_SERVER="localhost:$_nport"
   trap '_rc=$?; docker rm -f "$OLIVIADB_TEST_CONTAINER" >/dev/null 2>&1; rm -rf "$OLIVIADB_TEST_DIR"; exit $_rc' EXIT
   oliviadb_wait "$OLIVIADB_SERVER_URL" --cacert "$OLIVIADB_CA_FILE" || { docker logs "$OLIVIADB_TEST_CONTAINER" >&2; exit 1; }
   # The generator from the image, when it has the command line.

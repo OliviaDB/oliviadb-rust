@@ -45,6 +45,27 @@ fn main() {
     let Some(ShelfChange::Shelf(after)) = &mine[1].after else { panic!("{:?}", mine[1]) };
     assert_eq!(after.count, 2);
 
+    // Two shelves in one transaction (the profile's `txn scope cross`, spec/schema.md 6.2):
+    // both written, or neither.
+    let other = format!("{}z", &id[..id.len() - 1]);
+    db.insert(Shelf::all(), NewShelf { id: other.clone(), label: "Other".into(), count: 10 }).send().unwrap();
+    db.txn(|t| {
+        t.update(Shelf::key(&id), ShelfPatch::new().set_count(3))?;
+        t.update(Shelf::key(&other), ShelfPatch::new().set_count(11))
+    })
+    .unwrap();
+    assert_eq!((db.get(Shelf::key(&id)).send().unwrap().count, db.get(Shelf::key(&other)).send().unwrap().count), (3, 11));
+    // The second shelf has no such book (404): the first shelf's change is not made either.
+    let e = db
+        .txn(|t| {
+            t.update(Shelf::key(&id), ShelfPatch::new().set_count(4))?;
+            t.update(Shelf::key(&other).book("0000000000000"), BookPatch::new().set_price(dec("1")))
+        })
+        .unwrap_err();
+    assert_eq!(e.status(), Some(404));
+    assert_eq!(db.get(Shelf::key(&id)).send().unwrap().count, 3);
+    db.delete(Shelf::key(&other)).send().unwrap();
+
     // Not found is an error with the status.
     assert_eq!(db.get(Shelf::key("nope-none")).tree().send().unwrap_err().status(), Some(404));
     db.delete(Shelf::key(&id)).send().unwrap();

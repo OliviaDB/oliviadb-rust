@@ -20,6 +20,7 @@ index book_by_isbn on Shelf/Book(isbn) unique
 
 profile sdk for service "sdk-agent" {
   consistency strong, as_of allowed
+  txn scope cross max 4 records
 
   get    Shelf/{id}/**
   list   Shelf limit 100

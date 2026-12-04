@@ -7,6 +7,11 @@ server releases).
 
 ## [Unreleased]
 
+### Added
+- Tests: a transaction over two records (two shelves, all or none) through the generated
+  typed code against a live server, whose test profile now says `txn scope cross max 4
+  records` (spec `schema.md` 6.2); `oliviadb::dsl` needed no change.
+
 ## [0.1.3] - 2026-12-04
 
 No changes; released in lockstep with the Java client fix.
