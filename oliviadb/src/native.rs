@@ -30,9 +30,10 @@ use crate::{Error, Problem, Result};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const HEADER: usize = 10;
 const MORE: u8 = 0x02;
@@ -51,6 +52,7 @@ mod op {
     pub const END: u8 = 0x16;
     pub const UNDESCRIBE: u8 = 0x17;
     pub const CANCEL: u8 = 0x20;
+    pub const PING: u8 = 0x21;
 }
 
 // ---- body fields (spec section 2: big-endian integers, LEB128 varints) ----
@@ -989,7 +991,7 @@ mod tls {
 
     /// The TLS connection, its handshake done; reads and writes from two threads share the
     /// rustls state under a lock and use two handles of the socket.
-    pub(super) fn connect(addr: &str, tls: &TlsOptions) -> Result<(TlsRead, TlsWrite)> {
+    pub(super) fn connect(addr: &str, tls: &TlsOptions) -> Result<(TlsRead, TlsWrite, TcpStream)> {
         let host = match &tls.server_name {
             Some(n) => n.clone(),
             None => {
@@ -1016,7 +1018,8 @@ mod tls {
         }
         let rd = sock.try_clone().map_err(|e| Error::Connect(e.to_string()))?;
         let conn = Arc::new(Mutex::new(conn));
-        Ok((TlsRead { sock: rd, wsock: sock.try_clone().map_err(|e| Error::Connect(e.to_string()))?, conn: conn.clone() }, TlsWrite { sock, conn }))
+        let down = sock.try_clone().map_err(|e| Error::Connect(e.to_string()))?;
+        Ok((TlsRead { sock: rd, wsock: sock.try_clone().map_err(|e| Error::Connect(e.to_string()))?, conn: conn.clone() }, TlsWrite { sock, conn }, down))
     }
 
     pub(super) struct TlsRead {
@@ -1090,14 +1093,31 @@ mod tls {
 /// A writer layout's fields as a descriptor gives them: (number, name, type text).
 pub type LayoutFields = Arc<Vec<(u32, String, String)>>;
 
+/// How often an idle connection is kept open with a PING by default: the server closes a
+/// connection with no frame in either direction for `idle_timeout` (default 300 s; spec
+/// `native-protocol.md` section 3, "Clients send PING to keep a quiet connection open").
+pub const KEEPALIVE: Duration = Duration::from_secs(60);
+
 struct Inner {
     /// The fields of every writer layout a descriptor of this connection described, by layout
     /// id (typed code reads a node of an older layout by them; never dropped, a few hundred
     /// bytes per layout).
     layouts: Mutex<HashMap<String, LayoutFields>>,
     out: Mutex<Box<dyn Write + Send>>,
-    streams: Mutex<HashMap<u32, Sender<Received>>>,
+    streams: Mutex<Streams>,
     next: AtomicU32,
+    /// Shuts the socket down in both directions: the reader then ends.
+    shutdown: Box<dyn Fn() + Send + Sync>,
+    /// The keep-alive interval in milliseconds, 0 for none.
+    keepalive_ms: AtomicU64,
+}
+
+/// The streams in flight, and why the connection ended once it has: a request sent after
+/// that fails at once instead of waiting for an answer no reader will deliver.
+#[derive(Default)]
+struct Streams {
+    open: HashMap<u32, Sender<Received>>,
+    closed: Option<String>,
 }
 
 enum Received {
@@ -1105,18 +1125,61 @@ enum Received {
     Closed(String),
 }
 
-/// A native-protocol connection. Requests from several threads share it: each gets its own
-/// stream, and answers arrive on their stream in any order.
+/// What the handles of a connection share: when the last one goes, the socket is shut down
+/// (the reader and the keep-alive thread end with it).
+struct Handle {
+    inner: Arc<Inner>,
+    /// Dropping it wakes the keep-alive thread, which then ends; a send wakes it to read a new
+    /// interval.
+    wake: Mutex<Sender<()>>,
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        (self.inner.shutdown)();
+    }
+}
+
+/// A native-protocol connection.
+///
+/// **Concurrency.** `Native` is `Send + Sync` and cheap to clone; clones are handles of the
+/// same connection. Requests from any number of threads share it: each request gets its own
+/// stream, its answer arrives on that stream (answers of different requests never cross),
+/// and the requests run on the server at the same time. Share one per process (or per
+/// server you talk to); do not open one per request and do not put it in a pool. One
+/// connection carries up to the server's `max_streams` requests in flight (default 1024; one
+/// more is answered 429). Small reads of one connection are served one after another on the
+/// server's task for it, so a process with many threads that issue small reads in a tight
+/// loop can open a few connections and spread its threads over them.
+///
+/// **Lifecycle.** The connection stays open while a handle (or a [`Changes`] stream) exists;
+/// it is kept open through quiet periods with a PING every [`KEEPALIVE`]
+/// ([`Native::set_keepalive`]). [`Native::close`] or dropping the last handle shuts the
+/// socket down. A connection that ended (server restart, failover, network) is not
+/// reconnected: every request on it fails with [`Error::Io`] naming why, and
+/// [`Native::is_closed`] says so; connect again (to the new primary after a failover) and
+/// send the request again if it was a read, or read before you write again if it was a
+/// write whose answer you did not get.
 #[derive(Clone)]
 pub struct Native {
-    inner: Arc<Inner>,
+    h: Arc<Handle>,
+}
+
+impl std::fmt::Debug for Native {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Native").field("closed", &self.h.inner.streams.lock().unwrap().closed).finish_non_exhaustive()
+    }
 }
 
 impl Native {
+    fn inner(&self) -> &Inner {
+        &self.h.inner
+    }
+
     /// The fields of a writer layout a descriptor of this connection described: (number, name,
     /// type text), the fixed, variant-case and tail fields (`spec/native-protocol.md` 5).
     pub fn layout_fields(&self, id: &str) -> Option<LayoutFields> {
-        self.inner.layouts.lock().unwrap().get(id).cloned()
+        self.inner().layouts.lock().unwrap().get(id).cloned()
     }
 
     /// Connects over plain TCP (the server serves plain text on loopback only, unless
@@ -1126,7 +1189,8 @@ impl Native {
         let s = std::net::TcpStream::connect(addr).map_err(|e| Error::Connect(format!("{addr}: {e}")))?;
         let _ = s.set_nodelay(true);
         let r = s.try_clone().map_err(|e| Error::Connect(e.to_string()))?;
-        Native::start(Box::new(r), Box::new(s), scheme, credential)
+        let d = s.try_clone().map_err(|e| Error::Connect(e.to_string()))?;
+        Native::start(Box::new(r), Box::new(s), Box::new(move || drop(d.shutdown(std::net::Shutdown::Both))), scheme, credential)
     }
 
     /// Connects over TLS (spec `native-protocol.md` section 1): the connection is TLS from its
@@ -1136,8 +1200,8 @@ impl Native {
     /// `addr`. Then authenticates as [`Native::connect_tcp`] does.
     #[cfg(feature = "tls")]
     pub fn connect_tls(addr: &str, tls: &TlsOptions, scheme: &str, credential: &str) -> Result<Native> {
-        let (r, w) = tls::connect(addr, tls)?;
-        Native::start(Box::new(r), Box::new(w), scheme, credential)
+        let (r, w, d) = tls::connect(addr, tls)?;
+        Native::start(Box::new(r), Box::new(w), Box::new(move || drop(d.shutdown(std::net::Shutdown::Both))), scheme, credential)
     }
 
     /// Connects over a Unix socket.
@@ -1145,10 +1209,46 @@ impl Native {
     pub fn connect_unix(path: &str, scheme: &str, credential: &str) -> Result<Native> {
         let s = std::os::unix::net::UnixStream::connect(path).map_err(|e| Error::Connect(format!("{path}: {e}")))?;
         let r = s.try_clone().map_err(|e| Error::Connect(e.to_string()))?;
-        Native::start(Box::new(r), Box::new(s), scheme, credential)
+        let d = s.try_clone().map_err(|e| Error::Connect(e.to_string()))?;
+        Native::start(Box::new(r), Box::new(s), Box::new(move || drop(d.shutdown(std::net::Shutdown::Both))), scheme, credential)
     }
 
-    fn start(mut rd: Box<dyn Read + Send>, mut wr: Box<dyn Write + Send>, scheme: &str, credential: &str) -> Result<Native> {
+    /// Shuts the connection down: requests in flight and later ones fail with [`Error::Io`]
+    /// ("closed by the client"). Other handles of the connection see it closed too.
+    pub fn close(&self) {
+        let mut st = self.inner().streams.lock().unwrap();
+        if st.closed.is_none() {
+            st.closed = Some("closed by the client".into());
+        }
+        for (_, tx) in st.open.drain() {
+            let _ = tx.send(Received::Closed("closed by the client".into()));
+        }
+        drop(st);
+        (self.inner().shutdown)();
+    }
+
+    /// Whether the connection has ended ([`Native::close`], the server closed it, or the
+    /// network failed): no request on it can succeed any more.
+    pub fn is_closed(&self) -> bool {
+        self.inner().streams.lock().unwrap().closed.is_some()
+    }
+
+    /// The keep-alive interval: a PING is sent every `every` (`None`: never). The default,
+    /// [`KEEPALIVE`], suits the server's default `idle_timeout` of 300 s; set a shorter one
+    /// for a server configured with an `idle_timeout_ms` below 60 s.
+    pub fn set_keepalive(&self, every: Option<Duration>) {
+        let ms = every.map_or(0, |d| d.as_millis().clamp(1, u64::MAX as u128) as u64);
+        self.inner().keepalive_ms.store(ms, Ordering::Relaxed);
+        let _ = self.h.wake.lock().unwrap().send(());
+    }
+
+    fn start(
+        mut rd: Box<dyn Read + Send>,
+        mut wr: Box<dyn Write + Send>,
+        shutdown: Box<dyn Fn() + Send + Sync>,
+        scheme: &str,
+        credential: &str,
+    ) -> Result<Native> {
         // HELLO and AUTH together (spec section 3), then READY and AUTH_OK.
         let mut hello = 1u16.to_be_bytes().to_vec();
         hello.extend_from_slice(&1u16.to_be_bytes());
@@ -1160,70 +1260,120 @@ impl Native {
         put_lp(&mut auth, credential.as_bytes());
         let mut both = frame(op::HELLO, 1, &hello);
         both.extend(frame(op::AUTH, 1, &auth));
-        wr.write_all(&both).map_err(|e| Error::Connect(e.to_string()))?;
+        let fail = |e: Error| {
+            shutdown();
+            e
+        };
+        wr.write_all(&both).map_err(|e| fail(Error::Connect(e.to_string())))?;
         let mut buf = vec![];
         for want in [op::READY, op::AUTH_OK] {
             let (o, _, body) = read_frame(&mut rd, &mut buf)
-                .map_err(|e| Error::Connect(e.to_string()))?
-                .ok_or_else(|| Error::Connect("closed during the handshake".into()))?;
+                .map_err(|e| fail(Error::Connect(e.to_string())))?
+                .ok_or_else(|| fail(Error::Connect("closed during the handshake".into())))?;
             if o == op::ERROR {
-                return Err(Error::Api(problem(&body)?));
+                return Err(fail(Error::Api(problem(&body)?)));
             }
             if o != want {
-                return Err(Error::Decode(format!("opcode {o:#04x} in the handshake")));
+                return Err(fail(Error::Decode(format!("opcode {o:#04x} in the handshake"))));
             }
         }
-        let inner = Arc::new(Inner { layouts: Mutex::new(HashMap::new()), out: Mutex::new(wr), streams: Mutex::new(HashMap::new()), next: AtomicU32::new(3) });
+        let inner = Arc::new(Inner {
+            layouts: Mutex::new(HashMap::new()),
+            out: Mutex::new(wr),
+            streams: Mutex::new(Streams::default()),
+            next: AtomicU32::new(3),
+            shutdown,
+            keepalive_ms: AtomicU64::new(KEEPALIVE.as_millis() as u64),
+        });
         let i2 = inner.clone();
         // The reader: frames to their streams, descriptors kept in arrival order.
-        std::thread::spawn(move || {
-            let mut descs: Descs = Arc::new(HashMap::new());
-            let why = loop {
-                match read_frame(&mut rd, &mut buf) {
-                    Ok(Some((o, flags, body))) => {
-                        let stream = u32::from_be_bytes(buf_stream(&body));
-                        let body = body[4..].to_vec();
-                        match o {
-                            op::DESCRIBE => match describe(&body) {
-                                Ok((id, d)) => {
-                                    let lf: Vec<(u32, String, String)> = d.fields.iter().map(|f| (f.number, f.name.clone(), f.type_text.clone())).collect();
-                                    i2.layouts.lock().unwrap().entry(d.layout.clone()).or_insert_with(|| Arc::new(lf));
-                                    let mut m = (*descs).clone();
-                                    m.insert(id, Arc::new(d));
-                                    descs = Arc::new(m);
+        std::thread::Builder::new()
+            .name("oliviadb-native-reader".into())
+            .spawn(move || {
+                let mut descs: Descs = Arc::new(HashMap::new());
+                let why = loop {
+                    match read_frame(&mut rd, &mut buf) {
+                        Ok(Some((o, flags, body))) => {
+                            let stream = u32::from_be_bytes(buf_stream(&body));
+                            let body = body[4..].to_vec();
+                            match o {
+                                op::DESCRIBE => match describe(&body) {
+                                    Ok((id, d)) => {
+                                        let lf: Vec<(u32, String, String)> = d.fields.iter().map(|f| (f.number, f.name.clone(), f.type_text.clone())).collect();
+                                        i2.layouts.lock().unwrap().entry(d.layout.clone()).or_insert_with(|| Arc::new(lf));
+                                        let mut m = (*descs).clone();
+                                        m.insert(id, Arc::new(d));
+                                        descs = Arc::new(m);
+                                    }
+                                    Err(e) => break e.to_string(),
+                                },
+                                op::UNDESCRIBE => {
+                                    if let Ok(id) = Rd::new(&body).varint() {
+                                        let mut m = (*descs).clone();
+                                        m.remove(&id);
+                                        descs = Arc::new(m);
+                                    }
                                 }
-                                Err(e) => break e.to_string(),
-                            },
-                            op::UNDESCRIBE => {
-                                if let Ok(id) = Rd::new(&body).varint() {
-                                    let mut m = (*descs).clone();
-                                    m.remove(&id);
-                                    descs = Arc::new(m);
-                                }
-                            }
-                            _ => {
-                                let tx = i2.streams.lock().unwrap().get(&stream).cloned();
-                                if let Some(tx) = tx {
-                                    let _ = tx.send(Received::Frame(o, flags, body, descs.clone()));
+                                _ => {
+                                    let tx = i2.streams.lock().unwrap().open.get(&stream).cloned();
+                                    if let Some(tx) = tx {
+                                        let _ = tx.send(Received::Frame(o, flags, body, descs.clone()));
+                                    }
                                 }
                             }
                         }
+                        Ok(None) => break "the server closed the connection".to_string(),
+                        Err(e) => break e.to_string(),
                     }
-                    Ok(None) => break "the server closed the connection".to_string(),
-                    Err(e) => break e.to_string(),
+                };
+                let mut st = i2.streams.lock().unwrap();
+                let why = st.closed.get_or_insert(why).clone();
+                for (_, tx) in st.open.drain() {
+                    let _ = tx.send(Received::Closed(why.clone()));
                 }
-            };
-            for (_, tx) in i2.streams.lock().unwrap().drain() {
-                let _ = tx.send(Received::Closed(why.clone()));
-            }
-        });
-        Ok(Native { inner })
+                drop(st);
+                // A connection the server ended is shut down on this side too.
+                (i2.shutdown)();
+            })
+            .map_err(|e| Error::Connect(e.to_string()))?;
+        // The keep-alive: a PING after each interval, until the last handle goes (its sender is
+        // dropped) or the connection ends.
+        let (wake, sleep) = channel::<()>();
+        let i3 = inner.clone();
+        std::thread::Builder::new()
+            .name("oliviadb-native-keepalive".into())
+            .spawn(move || loop {
+                let ms = i3.keepalive_ms.load(Ordering::Relaxed);
+                let r = if ms == 0 { sleep.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { sleep.recv_timeout(Duration::from_millis(ms)) };
+                match r {
+                    Ok(()) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {
+                        if i3.streams.lock().unwrap().closed.is_some() {
+                            break;
+                        }
+                        let mut ping = vec![];
+                        put_lp(&mut ping, b"");
+                        if i3.out.lock().unwrap().write_all(&frame(op::PING, 0, &ping)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| Error::Connect(e.to_string()))?;
+        Ok(Native { h: Arc::new(Handle { inner, wake: Mutex::new(wake) }) })
     }
 
     fn send(&self, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<(u32, Receiver<Received>)> {
-        let s = self.inner.next.fetch_add(2, Ordering::Relaxed);
+        let s = self.inner().next.fetch_add(2, Ordering::Relaxed);
         let (tx, rx) = channel();
-        self.inner.streams.lock().unwrap().insert(s, tx);
+        {
+            let mut st = self.inner().streams.lock().unwrap();
+            if let Some(why) = &st.closed {
+                return Err(Error::Io(why.clone()));
+            }
+            st.open.insert(s, tx);
+        }
         let mut b = vec![route];
         put_lp(&mut b, path.as_bytes());
         let m: BTreeMap<&str, &str> = params.iter().copied().collect();
@@ -1233,7 +1383,10 @@ impl Native {
             put_lp(&mut b, v.as_bytes());
         }
         put_lp(&mut b, body);
-        self.inner.out.lock().unwrap().write_all(&frame(op::REQUEST, s, &b)).map_err(|e| Error::Io(e.to_string()))?;
+        if let Err(e) = self.inner().out.lock().unwrap().write_all(&frame(op::REQUEST, s, &b)) {
+            self.inner().streams.lock().unwrap().open.remove(&s);
+            return Err(Error::Io(e.to_string()));
+        }
         Ok((s, rx))
     }
 
@@ -1259,7 +1412,7 @@ impl Native {
                 Err(_) => break Err(Error::Io("the connection's reader ended".into())),
             }
         };
-        self.inner.streams.lock().unwrap().remove(&s);
+        self.inner().streams.lock().unwrap().open.remove(&s);
         r
     }
 
@@ -1291,7 +1444,7 @@ impl Native {
             Ok(Received::Closed(why)) => Err(Error::Io(why)),
             Err(_) => Err(Error::Io("the connection's reader ended".into())),
         };
-        self.inner.streams.lock().unwrap().remove(&s);
+        self.inner().streams.lock().unwrap().open.remove(&s);
         r
     }
 
@@ -1307,7 +1460,7 @@ impl Native {
 
     /// Cancels a stream in flight (a change stream).
     fn cancel(&self, stream: u32) {
-        let _ = self.inner.out.lock().unwrap().write_all(&frame(op::CANCEL, 0, &stream.to_be_bytes()));
+        let _ = self.inner().out.lock().unwrap().write_all(&frame(op::CANCEL, 0, &stream.to_be_bytes()));
     }
 
     /// The change stream of native aggregates under `paths`, from a position (`start`,
@@ -1319,7 +1472,9 @@ impl Native {
     }
 }
 
-/// A change stream (`CHANGES`): its records as they come.
+/// A change stream (`CHANGES`): its records as they come. Read by one thread at a time
+/// (`Send`, not `Sync`); it shares the connection with other requests, and dropping it
+/// cancels the stream (spec section 3, CANCEL).
 pub struct Changes {
     conn: Native,
     stream: u32,
@@ -1389,7 +1544,7 @@ impl Iterator for Changes {
 impl Drop for Changes {
     fn drop(&mut self) {
         self.conn.cancel(self.stream);
-        self.conn.inner.streams.lock().unwrap().remove(&self.stream);
+        self.conn.inner().streams.lock().unwrap().open.remove(&self.stream);
     }
 }
 

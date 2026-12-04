@@ -21,6 +21,21 @@
 //! Retries follow the API's contract (see [`Client`]): only answers marked `retryable`
 //! (the request was not done) are sent again; a 504 `outcome-unknown` is returned to the
 //! caller, who reads before deciding.
+//!
+//! # Threads and lifecycle
+//!
+//! | Type | Share across threads? | How many | Closing |
+//! |---|---|---|---|
+//! | [`Client`] (HTTP) | yes, `Send + Sync`, `Clone` | one per process (per installation) | nothing to close; reconnects and fails over by itself |
+//! | [`native::Native`] | yes, `Send + Sync`, `Clone` (clones are the same connection) | one per process; a few when many threads issue small reads in a tight loop | [`native::Native::close`] or the last handle dropped; a connection that ended is not reconnected: connect again |
+//! | [`dsl::Db`] (typed) | yes, `Send + Sync` | one per process, over one of the two above | its connection's |
+//! | [`dsl::Txn`] | no: the closure of [`dsl::Db::txn`] gets it on its own thread | one per transaction | sent when the closure returns |
+//! | [`native::Changes`], [`EventStream`] | `Send`, read by one thread | one per watch | dropped: cancelled |
+//!
+//! The calls block. From async code (tokio) call them in `spawn_blocking`. Do not pool these
+//! types: the HTTP client pools its connections itself, and one native connection carries
+//! many requests at once, each on its own stream. Answers never cross between threads:
+//! `tests/concurrency.rs` runs transactions and reads on one client from many threads.
 
 pub mod dsl;
 mod error;

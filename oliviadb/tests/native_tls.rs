@@ -50,7 +50,7 @@ fn alpn_oliviadb_1_is_offered_and_a_server_without_it_is_refused() {
     // A server that selects no protocol: the client refuses after the handshake, sends nothing.
     let (addr, pem, h) = server(vec![], "none");
     let tls = TlsOptions { ca_file: Some(pem.clone()), server_name: None };
-    let e = Native::connect_tls(&addr, &tls, "token", "k").err().expect("no ALPN must be refused");
+    let e = Native::connect_tls(&addr, &tls, "token", "k").expect_err("no ALPN must be refused");
     assert!(e.to_string().contains("ALPN"), "{e}");
     let _ = h.join();
     let _ = std::fs::remove_file(pem);
@@ -59,7 +59,7 @@ fn alpn_oliviadb_1_is_offered_and_a_server_without_it_is_refused() {
     // it) and the client's first frame arrives over TLS; the server then closes.
     let (addr, pem, h) = server(vec![b"oliviadb/1".to_vec()], "alpn");
     let tls = TlsOptions { ca_file: Some(pem.clone()), server_name: None };
-    let e = Native::connect_tls(&addr, &tls, "token", "k").err().expect("the server closes after HELLO");
+    let e = Native::connect_tls(&addr, &tls, "token", "k").expect_err("the server closes after HELLO");
     assert!(!e.to_string().contains("TLS handshake") && !e.to_string().contains("ALPN"), "{e}");
     let first = h.join().unwrap().expect("handshake with ALPN oliviadb/1");
     assert!(!first.is_empty(), "the client's HELLO frame over TLS");

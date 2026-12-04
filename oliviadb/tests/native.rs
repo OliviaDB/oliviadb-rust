@@ -51,11 +51,11 @@ fn tls_handshake_checks_the_chain_and_the_name() {
     drop(n);
     // A CA that did not sign the server's certificate: the handshake fails, before any frame.
     let wrong = TlsOptions { ca_file: env("OLIVIADB_WRONG_CA_FILE").map(Into::into), server_name: None };
-    let e = Native::connect_tls(&addr, &wrong, "token", &key).err().expect("a wrong CA must fail");
+    let e = Native::connect_tls(&addr, &wrong, "token", &key).expect_err("a wrong CA must fail");
     assert!(matches!(e, oliviadb::Error::Connect(ref m) if m.contains("TLS handshake")), "{e}");
     // The right CA but another name than the certificate's (localhost, 127.0.0.1): refused.
     let other = TlsOptions { ca_file: env("OLIVIADB_CA_FILE").map(Into::into), server_name: Some("other.example".into()) };
-    let e = Native::connect_tls(&addr, &other, "token", &key).err().expect("a wrong name must fail");
+    let e = Native::connect_tls(&addr, &other, "token", &key).expect_err("a wrong name must fail");
     assert!(matches!(e, oliviadb::Error::Connect(ref m) if m.contains("TLS handshake")), "{e}");
     // No CA file: the platform's roots do not hold this self-signed certificate.
     let roots = TlsOptions::default();

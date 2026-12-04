@@ -28,6 +28,17 @@
 //! prog.terminate()?;
 //! # Ok(()) }
 //! ```
+//!
+//! # Threads
+//!
+//! A [`System`] is `Send + Sync`: open one per store (or one per DL/I server connection) and
+//! share it; it serves several scheduled programs from several threads, each call holding the
+//! system's lock for its duration (`oliviadb_dli.h`, "Online use"). A [`Program`] is `Send` but
+//! not `Sync`, and its calls take `&mut self`: one thread uses it at a time, as one IMS region
+//! runs one program. Schedule one program per thread or per unit of work, never share one. A
+//! call that needs a lock another program holds returns [`Error::LockWait`] at once (nothing
+//! was done): make it again. In client mode a lost connection is [`Error::Lost`]; the system
+//! connects again and [`System::outcome`] tells whether the last commit point committed.
 
 mod ffi;
 mod pcb;

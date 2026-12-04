@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The native connection's lifecycle against an in-process server that speaks the handshake
+//! of spec `native-protocol.md` section 3 (HELLO and AUTH, then READY and AUTH_OK) and answers
+//! every REQUEST with a JSON frame (section 3, opcode 0x13): the last handle closes the socket,
+//! an idle connection sends PING (section 3, "Clients send PING to keep a quiet connection
+//! open"), and a request on a connection that ended fails instead of waiting for an answer.
+//! Every wait is bounded and ends on what the socket shows.
+
+use oliviadb::native::Native;
+use serde_json::json;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::{channel, Receiver};
+use std::time::{Duration, Instant};
+
+const REQUEST: u8 = 0x10;
+const JSON: u8 = 0x13;
+const PING: u8 = 0x21;
+const LIMIT: Duration = Duration::from_secs(10);
+/// The server's read timeout: longer than LIMIT, so that a test fails on LIMIT first.
+const SERVER_WAIT: Duration = Duration::from_secs(30);
+
+/// What the server saw.
+#[derive(Debug, PartialEq)]
+enum Seen {
+    Request(u32),
+    Ping,
+    Eof,
+}
+
+fn frame(op: u8, stream: u32, body: &[u8]) -> Vec<u8> {
+    let mut f = ((6 + body.len()) as u32).to_be_bytes().to_vec();
+    f.push(op);
+    f.push(0);
+    f.extend_from_slice(&stream.to_be_bytes());
+    f.extend_from_slice(body);
+    f
+}
+
+/// A frame, `None` at the client's end of file; a read that times out panics (the server
+/// thread then ends without reporting an end of file).
+fn read_frame(s: &mut TcpStream) -> Option<(u8, u32, Vec<u8>)> {
+    let mut len = [0u8; 4];
+    match s.read_exact(&mut len) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof || e.kind() == std::io::ErrorKind::ConnectionReset => return None,
+        Err(e) => panic!("the server's read: {e}"),
+    }
+    let mut f = vec![0u8; u32::from_be_bytes(len) as usize];
+    s.read_exact(&mut f).unwrap();
+    Some((f[0], u32::from_be_bytes(f[2..6].try_into().unwrap()), f[6..].to_vec()))
+}
+
+/// A server for one connection: the handshake, then (unless `close_at_once`) a JSON answer
+/// `{"ok": true}` with status 200 to each REQUEST, until the client's end of file.
+fn server(close_at_once: bool) -> (String, Receiver<Seen>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(SERVER_WAIT)).unwrap();
+        // HELLO and AUTH.
+        for _ in 0..2 {
+            read_frame(&mut s).expect("HELLO and AUTH");
+        }
+        // READY: version 1, server name, max_frame, no options; AUTH_OK: tenant, principal.
+        let mut ready = vec![0, 1, 4];
+        ready.extend_from_slice(b"test");
+        ready.extend_from_slice(&(1u32 << 20).to_be_bytes());
+        ready.push(0);
+        s.write_all(&frame(0x02, 1, &ready)).unwrap();
+        s.write_all(&frame(0x04, 1, &[1, b't', 1, b'p'])).unwrap();
+        if close_at_once {
+            drop(s);
+            let _ = tx.send(Seen::Eof);
+            return;
+        }
+        loop {
+            match read_frame(&mut s) {
+                Some((REQUEST, stream, _)) => {
+                    let _ = tx.send(Seen::Request(stream));
+                    let answer = br#"{"ok":true}"#;
+                    let mut b = 200u16.to_be_bytes().to_vec();
+                    b.push(answer.len() as u8);
+                    b.extend_from_slice(answer);
+                    s.write_all(&frame(JSON, stream, &b)).unwrap();
+                }
+                Some((PING, _, _)) => {
+                    let _ = tx.send(Seen::Ping);
+                }
+                Some(_) => {}
+                None => {
+                    let _ = tx.send(Seen::Eof);
+                    return;
+                }
+            }
+        }
+    });
+    (addr, rx)
+}
+
+fn next(rx: &Receiver<Seen>) -> Seen {
+    rx.recv_timeout(LIMIT).expect("the server saw nothing within 10 s")
+}
+
+#[test]
+fn the_last_handle_closes_the_connection() {
+    let (addr, rx) = server(false);
+    let a = Native::connect_tcp(&addr, "token", "k").unwrap();
+    a.set_keepalive(None);
+    let b = a.clone();
+    drop(a);
+    // Another handle is left: the connection still serves it.
+    assert_eq!(b.write("POST", "Shelf/x", &json!({})).unwrap(), (200, json!({"ok": true})));
+    assert!(matches!(next(&rx), Seen::Request(_)));
+    drop(b);
+    assert_eq!(next(&rx), Seen::Eof, "dropping the last handle must close the socket");
+}
+
+#[test]
+fn close_ends_the_connection_for_every_handle() {
+    let (addr, rx) = server(false);
+    let a = Native::connect_tcp(&addr, "token", "k").unwrap();
+    a.set_keepalive(None);
+    let b = a.clone();
+    b.close();
+    assert_eq!(next(&rx), Seen::Eof);
+    assert!(a.is_closed());
+    let e = a.write("POST", "Shelf/x", &json!({})).unwrap_err();
+    assert!(matches!(e, oliviadb::Error::Io(ref m) if m.contains("closed by the client")), "{e}");
+}
+
+#[test]
+fn an_idle_connection_sends_ping() {
+    let (addr, rx) = server(false);
+    let n = Native::connect_tcp(&addr, "token", "k").unwrap();
+    n.set_keepalive(Some(Duration::from_millis(50)));
+    assert_eq!(next(&rx), Seen::Ping);
+    n.set_keepalive(None);
+}
+
+#[test]
+fn a_request_on_a_connection_the_server_closed_fails() {
+    let (addr, rx) = server(true);
+    let n = Native::connect_tcp(&addr, "token", "k").unwrap();
+    assert_eq!(next(&rx), Seen::Eof);
+    // The reader notices the end of file; until then a request may still be in the race.
+    let t0 = Instant::now();
+    while !n.is_closed() {
+        assert!(t0.elapsed() < LIMIT, "the client did not notice the closed connection");
+        std::thread::yield_now();
+    }
+    // The request fails at once: run it on a thread, so that a request waiting for an answer
+    // that cannot come fails the test instead of hanging it.
+    let (tx, done) = channel();
+    let n2 = n.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(n2.write("POST", "Shelf/x", &json!({})));
+    });
+    let r = done.recv_timeout(LIMIT).expect("a request on a closed connection must not wait");
+    assert!(matches!(r, Err(oliviadb::Error::Io(ref m)) if m.contains("closed")), "{r:?}");
+}

@@ -8,6 +8,18 @@ server releases).
 ## [Unreleased]
 
 ### Added
+- `native::Native::close`, `is_closed` and `set_keepalive`: an idle connection sends PING
+  every 60 s (`native::KEEPALIVE`), as spec `native-protocol.md` section 3 asks of clients,
+  so that the server's `idle_timeout` (300 s by default) does not close a shared connection.
+- Threads and lifecycle of every type, in the crate documentation and the README; tests that
+  run transactions and reads from many threads on one `Client`, one `Native` and one
+  `oliviadb_dli::System`, and that the shared types are `Send + Sync`.
+
+### Fixed
+- A request on a native connection the server had closed (restart, failover, idle timeout)
+  waited for ever: it now fails at once with `Error::Io` naming why.
+- Dropping every handle of a native connection left the socket and its reader thread open
+  until the server closed it: the last handle now shuts the connection down.
 - Tests: a transaction over two records (two shelves, all or none) through the generated
   typed code against a live server, whose test profile now says `txn scope cross max 4
   records` (spec `schema.md` 6.2); `oliviadb::dsl` needed no change.

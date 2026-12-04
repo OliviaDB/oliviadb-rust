@@ -48,6 +48,9 @@ pub struct Watch {
 /// the first `next()`; when it ends, it is opened again (on whichever node serves) with
 /// `Last-Event-ID` set to the id of the last event delivered. An `Err` item is a failure
 /// that the client's retries could not get past; calling `next()` again tries again.
+///
+/// One thread reads it at a time (`next` takes `&mut self`); it is `Send`: move it to the thread
+/// that consumes it.
 pub struct EventStream {
     client: Client,
     path: String,

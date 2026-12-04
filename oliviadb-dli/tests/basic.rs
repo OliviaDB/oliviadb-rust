@@ -181,3 +181,60 @@ fn errors_are_reported() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(matches!(Library::load_from("/nonexistent/liboliviadb_dli.so"), Err(Error::Load(_))));
 }
+
+/// One system shared by threads (`oliviadb_dli.h`, "Online use": one system serves several
+/// scheduled programs from several host threads; a program is used by one thread at a time):
+/// each thread schedules programs of its own on the shared system and inserts roots of its
+/// own; a call that needs a lock another program holds returns -3 ([`Error::LockWait`]:
+/// nothing done) and is made again. Afterwards every root is there, once, with its bytes.
+#[test]
+fn one_system_serves_programs_on_many_threads() {
+    fn shared<T: Send + Sync>() {}
+    fn sendable<T: Send>() {}
+    shared::<oliviadb_dli::System>();
+    sendable::<oliviadb_dli::Program<'static>>();
+    let Some(lib) = library() else { return };
+    let dir = tmp("threads");
+    let sys = lib.open(&dir, true).unwrap();
+    sys.define(DBD).unwrap();
+    sys.define(PSBA).unwrap();
+    const THREADS: usize = 6;
+    const ROOTS: usize = 10;
+    let cust = Ssa::new("CUST").build().unwrap();
+    std::thread::scope(|s| {
+        for t in 0..THREADS {
+            let (sys, cust) = (&sys, &cust);
+            s.spawn(move || {
+                for r in 0..ROOTS {
+                    let mut p = sys.schedule("READPSB", Runtime::AsciiBigEndian).unwrap();
+                    let mut io = format!("C{t}{r:04}T{t}R{r:<7}XXXX").into_bytes();
+                    let st = loop {
+                        match p.call(1, "ISRT", &mut io, &[cust]) {
+                            Err(Error::LockWait) => std::thread::yield_now(),
+                            r => break r.unwrap(),
+                        }
+                    };
+                    assert!(st.is_blank(), "{st:?}");
+                    p.terminate().unwrap();
+                }
+            });
+        }
+    });
+    let mut p = sys.schedule("READPSB", Runtime::AsciiBigEndian).unwrap();
+    let mut io = vec![0u8; 20];
+    let mut seen = vec![];
+    loop {
+        let st = p.call(1, "GN", &mut io, &[&cust]).unwrap();
+        if st == "GB" {
+            break;
+        }
+        assert!(st.is_blank(), "{st:?}");
+        seen.push(String::from_utf8(io.clone()).unwrap());
+    }
+    p.terminate().unwrap();
+    let mut want: Vec<String> = (0..THREADS).flat_map(|t| (0..ROOTS).map(move |r| format!("C{t}{r:04}T{t}R{r:<7}XXXX"))).collect();
+    want.sort();
+    assert_eq!(seen, want, "the roots in key order, each once");
+    drop(sys);
+    let _ = std::fs::remove_dir_all(&dir);
+}

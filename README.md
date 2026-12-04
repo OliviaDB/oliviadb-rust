@@ -63,6 +63,23 @@ defines (`retryable` in its problem documents):
 * a request that could not be sent (no connection) goes to the next node; a connection lost
   after sending is retried for reads only (`Error::Io` for a write: outcome unknown).
 
+## Threads and lifecycle
+
+| Type | Share across threads? | How many | Closing, reconnecting |
+|---|---|---|---|
+| `Client` (HTTP) | yes: `Send + Sync`, clones share it | one per process | nothing to close; the next request after a server restart connects again; with several nodes it fails over |
+| `native::Native` | yes: `Send + Sync`, clones are the same connection; requests run at once, each on its own stream | one per process; a few when many threads issue small reads in a tight loop (the server serves one connection's small reads in turn) | `close()` or the last handle dropped; idle connections send PING every 60 s (`set_keepalive`); one that ended is not reconnected: `is_closed()` says so, connect again |
+| `dsl::Db` (typed) | yes: `Send + Sync` | one per process, over a `Client` or a `Native` | its connection's |
+| `dsl::Txn` | no: the closure of `Db::txn` gets it on its own thread | one per transaction | sent when the closure returns |
+| `native::Changes`, `EventStream` | `Send`; one thread reads it | one per watch | dropped: cancelled |
+| `oliviadb_dli::System` | yes: `Send + Sync` | one per store or DL/I server | dropped: closed |
+| `oliviadb_dli::Program` | `Send`, not `Sync`; calls take `&mut self` | one per thread or unit of work | `terminate()` commits, `abort()` or drop backs out |
+
+The calls block; from async code run them in `tokio::task::spawn_blocking`. Do not pool
+these types: the HTTP client pools its connections itself, and one native connection carries
+many requests at once. `oliviadb/tests/concurrency.rs` runs transactions and reads from many
+threads on one client of each kind and checks that every answer is its own request's.
+
 ## Typed models and queries
 
 `oliviadb::dsl` is the runtime of the crate `oliviadb codegen --lang rust` generates from a

@@ -732,6 +732,14 @@ impl Conn {
 }
 
 /// A typed database: the generated `Db` is this.
+///
+/// **Concurrency.** `Db` is `Send + Sync` over either connection ([`Conn::Http`]: a
+/// [`crate::Client`], [`Conn::Native`]: a [`Native`] connection): make one per process and
+/// share it (`Arc<Db>`, or a reference in scoped threads); threads use it at the same time.
+/// The request builders it returns (`get`, `list`, ...) and the [`Txn`] a transaction's
+/// closure receives belong to the calling thread: a transaction is collected by one closure
+/// and sent as one request. Its lifecycle is its connection's: see [`crate::Client`] and
+/// [`Native`].
 pub struct Db {
     conn: Conn,
     /// Writer layouts read over HTTP (`GET /v1/layouts/{id}`), by id.

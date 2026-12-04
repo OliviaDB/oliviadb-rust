@@ -22,6 +22,19 @@ use std::time::Duration;
 
 /// A client of one OliviaDB installation (one server, or every node of an HA pair).
 /// Cheap to clone; clones share the node they currently use.
+///
+/// **Concurrency.** `Client` is `Send + Sync`: build one per process (per installation) and
+/// share it, by reference or by clone, across threads; requests of different threads run at
+/// the same time and each gets its own answer. Its HTTP connections are kept and reused
+/// (ureq's agent pools them), so do not put clients in a pool of your own and do not build one
+/// per request. The calls block the calling thread; from async code run them on a blocking
+/// thread (`tokio::task::spawn_blocking`).
+///
+/// **Lifecycle.** Nothing to open or close: connections are made when needed. After a server
+/// restart the next request connects again; with several nodes a refused connection or a 503
+/// moves the client to the node the answer names as primary (failover), under the retry
+/// contract above. A watch's event stream ([`crate::EventStream`]) resumes by itself from its
+/// last event id.
 #[derive(Clone)]
 pub struct Client {
     inner: Arc<Inner>,
