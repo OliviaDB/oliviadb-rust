@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0
+# cargo-fuzz targets of the decoders of what a server sends (nightly):
+#   cd fuzz && mkdir -p corpus/<target> &&
+#     cargo +nightly fuzz run -O -a --fuzz-dir . <target> corpus/<target> seeds/<target> -- -max_total_time=300
+# frames: DESCRIBE and ROWS bodies of the native protocol (oliviadb::native::fuzz_frames);
+# sse: the server-sent event stream of the change feed (oliviadb::sse::Parser).
+# seeds/<target>/ are the starting inputs; an input that once crashed goes to
+# regressions/<target>/. The stable test suite (oliviadb/tests/fuzz_inputs.rs) replays both.
+# Not a workspace member: nightly and libFuzzer are needed only here; .github/workflows/fuzz.yml
+# runs the targets on a schedule.
+[package]
+name = "oliviadb-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+oliviadb = { path = "../oliviadb" }
+
+[[bin]]
+name = "frames"
+path = "fuzz_targets/frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sse"
+path = "fuzz_targets/sse.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

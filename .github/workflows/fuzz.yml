@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: Apache-2.0
+# Fuzzing: every cargo-fuzz target of fuzz/ (the decoders of what a server sends: native
+# protocol DESCRIBE and ROWS bodies, the change feed's event stream) under libFuzzer, on a
+# schedule. Each target starts from its committed seeds and the corpus the previous run left
+# in the cache, and runs FUZZ_SECONDS. A crash fails the job and uploads the input; after the
+# fix the input goes to fuzz/regressions/<target>/, where the stable test suite
+# (oliviadb/tests/fuzz_inputs.rs) replays it.
+name: fuzz
+on:
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds per target
+        default: "600"
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  FUZZ_SECONDS: ${{ inputs.seconds || '600' }}
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [frames, sse]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Nightly toolchain and cargo-fuzz (pinned version, locked dependencies)
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo install cargo-fuzz --version 0.13.2 --locked
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Fuzz ${{ matrix.target }}
+        working-directory: fuzz
+        run: |
+          mkdir -p corpus/${{ matrix.target }} artifacts/${{ matrix.target }}
+          cargo +nightly fuzz run -O -a --fuzz-dir . ${{ matrix.target }} corpus/${{ matrix.target }} seeds/${{ matrix.target }} -- \
+            -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048 -timeout=10 -artifact_prefix=artifacts/${{ matrix.target }}/
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}

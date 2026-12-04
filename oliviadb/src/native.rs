@@ -465,17 +465,20 @@ impl<'a> Node<'a> {
         let Some(mut p) = self.wire_at(self.desc.fixed) else { return out };
         let d = self.data;
         while p < d.len() {
-            let mut n = 0usize;
+            // Each tail value: its length as a varint, then its bytes. A varint or a value that
+            // runs past the data ends the list there (never an index past it).
+            let mut n = 0u64;
             for i in 0..10 {
-                let x = d[p];
+                let Some(&x) = d.get(p) else { return out };
                 p += 1;
-                n |= ((x & 0x7F) as usize) << (7 * i);
+                n |= u64::from(x & 0x7F) << (7 * i);
                 if x & 0x80 == 0 {
                     break;
                 }
             }
-            out.push(&d[p..(p + n).min(d.len())]);
-            p += n;
+            let e = p.saturating_add(usize::try_from(n).unwrap_or(usize::MAX)).min(d.len());
+            out.push(&d[p..e]);
+            p = e;
         }
         out
     }
@@ -785,6 +788,11 @@ fn trimmed(desc: &Desc, data: &[u8]) -> Result<Vec<(usize, usize, usize, usize)>
     let mut out = Vec::with_capacity(desc.strs.len());
     let (mut p, mut end) = (0usize, 0usize);
     for &(off, n) in &desc.strs {
+        // The descriptor's fixed strings are in offset order and do not overlap (spec section
+        // 6.3); one that starts before the previous one ends cannot be restored.
+        if off < end || off.checked_add(n).is_none() {
+            return Err(bad("fixed strings that overlap"));
+        }
         p += off - end;
         let mut k = 0usize;
         let mut i = 0;
@@ -911,6 +919,11 @@ impl Rows {
         };
         for n in self.nodes() {
             let n = n?;
+            // A node's parent is the nearest earlier node with depth one less (spec
+            // native-protocol.md section 6): a deeper jump has no parent, a malformed body.
+            if n.depth > paths.len() {
+                return Err(Error::Decode(format!("a node at depth {} without a parent at depth {} (protocol error P01)", n.depth, n.depth - 1)));
+            }
             let parent = if n.depth == 0 { n.parent.map(String::from).unwrap_or_else(|| self.base.clone()) } else { paths[n.depth - 1].clone() };
             let mut v = n.to_json(&parent, true)?;
             paths.truncate(n.depth);
@@ -1585,6 +1598,53 @@ fn read_frame(rd: &mut dyn Read, buf: &mut Vec<u8>) -> std::io::Result<Option<(u
     }
 }
 
+/// One fuzz input for the decoders of what a server sends (the cargo-fuzz target `frames`
+/// in `fuzz/`, and the seed and regression inputs the test suite replays): a sequence of
+/// `[kind][length: u16 big-endian][body]`. An even kind is a DESCRIBE body (its layout is
+/// kept, as a connection keeps it); an odd kind is a ROWS body, decoded with the layouts
+/// described so far: every entry, every node's fields, key parts and JSON. A malformed body
+/// is an error, never a panic.
+#[doc(hidden)]
+pub fn fuzz_frames(data: &[u8]) {
+    let mut descs: HashMap<u64, Arc<Desc>> = HashMap::new();
+    let mut rest = data;
+    while rest.len() >= 3 {
+        let kind = rest[0];
+        let n = (u16::from_be_bytes([rest[1], rest[2]]) as usize).min(rest.len() - 3);
+        let body = &rest[3..3 + n];
+        rest = &rest[3 + n..];
+        if kind % 2 == 0 {
+            if let Ok((id, d)) = describe(body) {
+                if descs.len() < 64 {
+                    descs.insert(id, Arc::new(d));
+                }
+            }
+            continue;
+        }
+        let rows = Rows {
+            frames: vec![(body.to_vec(), Arc::new(descs.clone()))],
+            version: None,
+            next: None,
+            base: String::new(),
+            applied_through: None,
+            tokens: None,
+        };
+        for e in rows.entries() {
+            if let Ok(Entry::Node(node)) = e {
+                let _ = node.to_json("", true);
+                let _ = node.key_parts();
+                let _ = node.segment();
+                let _ = node.ordinal();
+                for f in &node.desc().fields {
+                    let _ = (node.str(f), node.int(f), node.decimal(f), node.timestamp(f), node.date(f), node.json(f));
+                }
+            }
+        }
+        let _ = rows.to_json(false);
+        let _ = rows.to_json(true);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1627,5 +1687,24 @@ mod tests {
         // P13: a length above n, a value cut inside the fixed area.
         assert!(trimmed(&desc, &[7, b'a']).is_err());
         assert!(trimmed(&desc, &[2, b'a', b'b', 0, 0]).is_err());
+    }
+
+    /// The fuzz target's seed (fuzz/seeds/frames) is a well-formed DESCRIBE and ROWS pair, so
+    /// the fuzzer starts from inputs that reach the node decoders.
+    #[test]
+    fn the_fuzz_seed_decodes_to_a_node() {
+        let seed = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../fuzz/seeds/frames/describe-rows")).unwrap();
+        let n = u16::from_be_bytes([seed[1], seed[2]]) as usize;
+        let (id, d) = describe(&seed[3..3 + n]).unwrap();
+        let rest = &seed[3 + n..];
+        let m = u16::from_be_bytes([rest[1], rest[2]]) as usize;
+        let descs: Descs = Arc::new(HashMap::from([(id, Arc::new(d))]));
+        let rows = Rows { frames: vec![(rest[3..3 + m].to_vec(), descs)], version: None, next: None, base: String::new(), applied_through: None, tokens: None };
+        let nodes: Vec<_> = rows.entries().map(|e| e.unwrap()).collect();
+        assert_eq!(nodes.len(), 1);
+        let Entry::Node(node) = &nodes[0] else { panic!("a path-only entry") };
+        let name = node.desc().field("name").unwrap();
+        assert_eq!(node.str(&name), Some("Ann"));
+        assert_eq!(node.key_parts().unwrap().len(), 1);
     }
 }

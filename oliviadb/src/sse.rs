@@ -111,6 +111,26 @@ impl Lines {
     }
 }
 
+/// One fuzz input for the event-stream decoder (the cargo-fuzz target `sse` in `fuzz/`, and
+/// the inputs the test suite replays): the bytes after the first are fed in two chunks, split
+/// where the first byte says, through [`Lines`] and [`Parser`]; every event's data is read as
+/// JSON. Never panics.
+#[doc(hidden)]
+pub fn fuzz_events(data: &[u8]) {
+    let Some((&cut, rest)) = data.split_first() else { return };
+    let cut = (cut as usize).min(rest.len());
+    let mut l = Lines::default();
+    let mut p = Parser::new(None);
+    for chunk in [&rest[..cut], &rest[cut..]] {
+        for line in l.push(chunk) {
+            if let Some(e) = p.line(&line) {
+                let _ = e.json::<serde_json::Value>();
+            }
+        }
+    }
+    let _ = p.last_id();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

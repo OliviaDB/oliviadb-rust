@@ -1,0 +1,9 @@
+id: 1
+event: change
+data: {"seq":1,"path":"Acct/A00001"}
+
+: keep-alive
+id: 2
+data: {"seq"
+data: :2}
+
