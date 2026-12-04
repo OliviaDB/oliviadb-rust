@@ -22,6 +22,7 @@
 //! (the request was not done) are sent again; a 504 `outcome-unknown` is returned to the
 //! caller, who reads before deciding.
 
+pub mod dsl;
 mod error;
 pub mod native;
 mod num;

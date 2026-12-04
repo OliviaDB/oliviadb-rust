@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! A typed client generated from tests/fixtures/sdk.olv (profile `sdk`) by the core's
-//! command line (OLIVIADB_GENERATOR, `oliviadb schema client --lang rust --sdk path:...`)
-//! is built on this crate, clippy-clean, a patch with a field the profile does not grant
+//! The typed code generated from tests/fixtures/sdk.olv (profile `sdk`) by the core's command
+//! line (OLIVIADB_GENERATOR, `oliviadb schema client --lang rust --sdk path:...`) is built on
+//! this crate's `oliviadb::dsl`, clippy-clean, a patch with a field the profile does not grant
 //! does not compile, and tests/generated/sdk_main.rs runs against the live server.
 //! Skipped without OLIVIADB_GENERATOR and OLIVIADB_SERVER_URL; a failure then under
 //! OLIVIADB_REQUIRE_SERVER=1.
@@ -57,11 +57,11 @@ fn generated_client_on_this_sdk() {
         .unwrap();
     ok(&o, "oliviadb schema client");
     let lib = std::fs::read_to_string(dir.join("client/src/lib.rs")).unwrap();
-    assert!(lib.contains("pub use oliviadb::typed::*;"), "the generated crate's runtime is the SDK");
+    assert!(lib.contains("pub use oliviadb::dsl::*;"), "the generated crate's runtime is the SDK");
     std::fs::write(
         dir.join("runner/Cargo.toml"),
         format!(
-            "[package]\nname = \"runner\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[workspace]\n\n[dependencies]\nsdk-sdk-client = {{ path = \"../client\" }}\noliviadb = {{ path = {:?} }}\n",
+            "[package]\nname = \"runner\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[workspace]\n\n[dependencies]\nsdk-sdk = {{ path = \"../client\" }}\noliviadb = {{ path = {:?} }}\n",
             sdk.display().to_string()
         ),
     )
@@ -73,7 +73,7 @@ fn generated_client_on_this_sdk() {
     ok(&cargo(&r, &target, &["clippy", "--bin", "runner", "--", "-D", "warnings"]), "cargo clippy (generated client)");
     let o = cargo(&r, &target, &["check", "--bin", "bad"]);
     let err = String::from_utf8_lossy(&o.stderr);
-    assert!(!o.status.success() && err.contains("title"), "bad_patch.rs must not compile:\n{err}");
+    assert!(!o.status.success() && err.contains("set_title"), "bad_patch.rs must not compile:\n{err}");
     ok(&cargo(&r, &target, &["build", "--bin", "runner"]), "cargo build (generated client)");
     let o = Command::new(target.join("debug/runner"))
         .env("OLIVIADB_URL", url)

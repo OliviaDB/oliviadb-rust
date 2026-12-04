@@ -65,6 +65,9 @@ pub enum Error {
     Decode(String),
     /// The client was set up wrongly (no node, an unreadable CA file, ...).
     Config(String),
+    /// A node written with a layout that conflicts with the generated code's (`dsl`): another type
+    /// under the same field number, or a layout the connection cannot describe.
+    SchemaMismatch(String),
 }
 
 impl Error {
@@ -90,7 +93,7 @@ impl Error {
         match self {
             Error::Api(p) => p.retryable,
             Error::Connect(_) => true,
-            Error::Io(_) | Error::Decode(_) | Error::Config(_) => false,
+            Error::Io(_) | Error::Decode(_) | Error::Config(_) | Error::SchemaMismatch(_) => false,
         }
     }
 
@@ -113,6 +116,7 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "connection failed after sending: {e}"),
             Error::Decode(e) => write!(f, "decode: {e}"),
             Error::Config(e) => write!(f, "configuration: {e}"),
+            Error::SchemaMismatch(e) => write!(f, "schema mismatch: {e}"),
         }
     }
 }

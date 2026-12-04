@@ -7,6 +7,22 @@ server releases).
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-04
+
+### Added
+- `oliviadb::dsl` reads a node written with an older layout of its type by field number
+  (`Raw::adapt`, the model's `Model::FIELDS`): the writer layout's fields from the native
+  descriptor (`Native::layout_fields`) or `GET /v1/layouts/{id}`; `SchemaMismatch` only for a
+  field whose type conflicts, naming it and both types.
+- `oliviadb::dsl`: the runtime of typed models and queries (`oliviadb codegen --lang rust`, the
+  specification's `sdk-dsl.md`): `Db` over `Client` or `Native`, `get`, `list`, `lookup`,
+  `search`, `insert`, `update`, `delete`, `txn` with `update_checked`, `get_untyped` and
+  `list_untyped`; `Decimal`, `Date`, `Timestamp`, `Ref`, `Path`; `Error::SchemaMismatch` for a
+  node written with a layout the generated code does not know.
+- `oliviadb::dsl` watch: `db.watch(path).from(..).limit(..)`, a batch over HTTP (`send`) or the
+  native protocol's stream (`stream`), each change's sides decoded into the models of the
+  watched type and the types under it; `Written::path`.
+
 ## [0.1.1] - 2026-12-04
 
 ### Added

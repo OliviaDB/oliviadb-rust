@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The `sdk` profile of tests/fixtures/sdk.olv through its generated typed client, on this
-//! SDK, against the server of tools/test-server.sh. Expected values follow from the
-//! writes made here and the API's documented forms (decimals at their scale as strings,
-//! twins in insertion order, listings in key order).
+//! The `sdk` profile of tests/fixtures/sdk.olv through its typed code (`oliviadb schema client`,
+//! the `oliviadb::dsl` runtime of this SDK), against the server of tools/test-server.sh.
+//! Expected values follow from the writes made here and the API's documented forms (decimals at
+//! their scale, twins in insertion order, listings in key order).
 
-use sdk_sdk_client::*;
+use sdk_sdk::*;
 
 fn main() {
     let url = std::env::var("OLIVIADB_URL").unwrap();
@@ -14,47 +14,40 @@ fn main() {
             b = b.ca_file(ca).unwrap();
         }
     }
-    let c = Client::new(b.build().unwrap());
+    let db = Db::new(b.build().unwrap());
     let id = std::env::var("OLIVIADB_TAG").unwrap();
+    let dec = |s: &str| -> Decimal { s.parse().unwrap() };
 
-    c.insert_shelf(&id, &ShelfNew { label: "Typed".into(), count: 1 }).unwrap();
+    db.insert(Shelf::all(), NewShelf { id: id.clone(), label: "Typed".into(), count: 1 }).send().unwrap();
     let isbn = format!("9{}", &id[1..]);
-    c.insert_shelf_book(&id, &isbn, &BookNew { title: "Generated".into(), price: "3.5".into() }).unwrap();
-    c.insert_shelf_log(&id, &LogNew { note: "second".into() }, &Position::Last).unwrap();
-    c.insert_shelf_log(&id, &LogNew { note: "first".into() }, &Position::First).unwrap();
+    db.insert(Shelf::key(&id).books(), NewBook { isbn: isbn.clone(), title: "Generated".into(), price: dec("3.5") }).send().unwrap();
+    db.insert(Shelf::key(&id).logs(), NewLog { note: "second".into() }).send().unwrap();
+    db.insert(Shelf::key(&id).logs(), NewLog { note: "first".into() }).position(Position::First).send().unwrap();
 
-    let t = c.get_shelf_tree(&id, None).unwrap();
-    assert_eq!((t.key.id.as_str(), t.fields.label.as_str(), t.fields.count), (id.as_str(), "Typed", 1));
-    assert_eq!(t.children.Book.len(), 1);
-    assert_eq!((t.children.Book[0].key.isbn.as_str(), t.children.Book[0].fields.price.as_str()), (isbn.as_str(), "3.50"));
-    assert_eq!(t.children.Log.iter().map(|n| n.fields.note.as_str()).collect::<Vec<_>>(), ["first", "second"]);
+    let (t, before) = db.get(Shelf::key(&id)).tree().send_versioned().unwrap();
+    assert_eq!((t.id.as_str(), t.label.as_str(), t.count), (id.as_str(), "Typed", 1));
+    assert_eq!(t.books.len(), 1);
+    assert_eq!((t.books[0].isbn.as_str(), t.books[0].price.to_string()), (isbn.as_str(), "3.50".to_string()));
+    assert_eq!(t.logs.iter().map(|n| n.note.as_str()).collect::<Vec<_>>(), ["first", "second"]);
 
-    let before = t.version.unwrap();
-    c.update_shelf(&id, &ShelfPatch { count: Some(2), ..Default::default() }).unwrap();
-    c.update_shelf_book(&id, &isbn, &BookPatch { price: Some("4".into()) }).unwrap();
-    let p = c.list_shelf_book(&id, &PageOpts::default(), None).unwrap();
-    assert_eq!(p.nodes[0].fields.price, "4.00");
-    assert_eq!(c.get_shelf_tree(&id, Some(before)).unwrap().fields.count, 1);
+    db.update(Shelf::key(&id), ShelfPatch::new().set_count(2)).unwrap();
+    db.update(Shelf::key(&id).book(&isbn), BookPatch::new().set_price(dec("4"))).unwrap();
+    let p = db.list(Shelf::key(&id).books()).send().unwrap();
+    assert_eq!(p.nodes[0].price.to_string(), "4.00");
+    assert_eq!(db.get(Shelf::key(&id)).tree().as_of(before).send().unwrap().count, 1);
 
-    let l = c.lookup_book_by_isbn(&isbn, None).unwrap();
-    assert_eq!(l.results.len(), 1);
-    assert_eq!(l.results[0].root.as_ref().unwrap().key.id, id);
+    assert_eq!(db.lookup(Index::book_by_isbn(&isbn)).send().unwrap().map(|s| s.id), Some(id.clone()));
 
-    // A typed change record of this shelf from the stream (from the start of history).
-    let ch = c.watch_shelf("start", Some(1000)).unwrap();
-    let mine: Vec<_> = ch
-        .changes
-        .iter()
-        .filter_map(|x| match x {
-            WatchShelfChange::Shelf(s) if s.node_key.id == id => Some(s),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(mine.iter().map(|s| s.op).collect::<Vec<_>>(), [oliviadb::typed::Op::Insert, oliviadb::typed::Op::Replace]);
-    assert_eq!(mine[1].after.as_ref().unwrap().count, 2);
+    // This shelf's changes from the stream (from the start of history), as models.
+    let ch = db.watch(Shelf::any()).from("start").limit(1000).send().unwrap();
+    let mine: Vec<_> = ch.changes.iter().filter(|c| c.path == format!("Shelf/{id}")).collect();
+    assert_eq!(mine.iter().map(|c| c.op).collect::<Vec<_>>(), [Op::Insert, Op::Replace]);
+    let Some(ShelfChange::Shelf(after)) = &mine[1].after else { panic!("{:?}", mine[1]) };
+    assert_eq!(after.count, 2);
 
     // Not found is an error with the status.
-    assert_eq!(c.get_shelf_tree("nope-none", None).unwrap_err().status(), Some(404));
-    assert_eq!(c.delete_shelf(&id).unwrap().deleted, 4);
+    assert_eq!(db.get(Shelf::key("nope-none")).tree().send().unwrap_err().status(), Some(404));
+    db.delete(Shelf::key(&id)).send().unwrap();
+    assert_eq!(db.get(Shelf::key(&id)).send().unwrap_err().status(), Some(404));
     println!("generated client: ok");
 }

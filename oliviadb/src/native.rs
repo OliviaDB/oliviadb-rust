@@ -193,6 +193,9 @@ pub struct Field {
     pub number: u32,
     pub name: String,
     pub ty: Type,
+    /// The type as the descriptor writes it (`string(80)`, `decimal(18,2)`, the canonical JSON
+    /// of an enum or a reference).
+    pub type_text: String,
     /// In the tail (`offset` is then the index among the tail fields).
     pub tail: bool,
     pub offset: usize,
@@ -238,10 +241,17 @@ impl Desc {
 }
 
 fn read_field(r: &mut Rd) -> Result<Field> {
+    let mut f = read_field_raw(r)?;
+    f.ty = parse_type(&f.type_text)?;
+    Ok(f)
+}
+
+fn read_field_raw(r: &mut Rd) -> Result<Field> {
     Ok(Field {
         number: r.varint()? as u32,
         name: r.str()?.to_string(),
-        ty: parse_type(r.str()?)?,
+        type_text: r.str()?.to_string(),
+        ty: Type::Bool,
         tail: r.u8()? == 1,
         offset: r.varint()? as usize,
         length: r.varint()? as usize,
@@ -1077,7 +1087,14 @@ mod tls {
 
 // ---- the connection ----
 
+/// A writer layout's fields as a descriptor gives them: (number, name, type text).
+pub type LayoutFields = Arc<Vec<(u32, String, String)>>;
+
 struct Inner {
+    /// The fields of every writer layout a descriptor of this connection described, by layout
+    /// id (typed code reads a node of an older layout by them; never dropped, a few hundred
+    /// bytes per layout).
+    layouts: Mutex<HashMap<String, LayoutFields>>,
     out: Mutex<Box<dyn Write + Send>>,
     streams: Mutex<HashMap<u32, Sender<Received>>>,
     next: AtomicU32,
@@ -1096,6 +1113,12 @@ pub struct Native {
 }
 
 impl Native {
+    /// The fields of a writer layout a descriptor of this connection described: (number, name,
+    /// type text), the fixed, variant-case and tail fields (`spec/native-protocol.md` 5).
+    pub fn layout_fields(&self, id: &str) -> Option<LayoutFields> {
+        self.inner.layouts.lock().unwrap().get(id).cloned()
+    }
+
     /// Connects over plain TCP (the server serves plain text on loopback only, unless
     /// configured otherwise) and authenticates with `scheme` (`token` or `bearer`) and the
     /// credential the HTTP `Authorization` header would carry.
@@ -1150,7 +1173,7 @@ impl Native {
                 return Err(Error::Decode(format!("opcode {o:#04x} in the handshake")));
             }
         }
-        let inner = Arc::new(Inner { out: Mutex::new(wr), streams: Mutex::new(HashMap::new()), next: AtomicU32::new(3) });
+        let inner = Arc::new(Inner { layouts: Mutex::new(HashMap::new()), out: Mutex::new(wr), streams: Mutex::new(HashMap::new()), next: AtomicU32::new(3) });
         let i2 = inner.clone();
         // The reader: frames to their streams, descriptors kept in arrival order.
         std::thread::spawn(move || {
@@ -1163,6 +1186,8 @@ impl Native {
                         match o {
                             op::DESCRIBE => match describe(&body) {
                                 Ok((id, d)) => {
+                                    let lf: Vec<(u32, String, String)> = d.fields.iter().map(|f| (f.number, f.name.clone(), f.type_text.clone())).collect();
+                                    i2.layouts.lock().unwrap().entry(d.layout.clone()).or_insert_with(|| Arc::new(lf));
                                     let mut m = (*descs).clone();
                                     m.insert(id, Arc::new(d));
                                     descs = Arc::new(m);
@@ -1410,7 +1435,7 @@ mod tests {
     use super::*;
 
     fn field(number: u32, ty: Type, tail: bool, offset: usize, length: usize, shown: u8) -> Field {
-        Field { number, name: format!("f{number}"), ty, tail, offset, length, scale: 0, shown, case: None }
+        Field { number, name: format!("f{number}"), type_text: String::new(), ty, tail, offset, length, scale: 0, shown, case: None }
     }
 
     /// Spec native-protocol.md section 6.3: fixed strings arrive as a length and their bytes

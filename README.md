@@ -63,6 +63,28 @@ defines (`retryable` in its problem documents):
 * a request that could not be sent (no connection) goes to the next node; a connection lost
   after sending is retried for reads only (`Error::Io` for a write: outcome unknown).
 
+## Typed models and queries
+
+`oliviadb::dsl` is the runtime of the crate `oliviadb codegen --lang rust` generates from a
+schema (the specification's `sdk-dsl.md`): the schema's types as structs, paths built from
+keys, and requests that take them, over HTTP (`Client`) or the native protocol (`Native`). An
+operation the profile does not grant does not compile.
+
+```sh
+oliviadb codegen bank.olv --lang rust --out bank --sdk path:/path/to/oliviadb-rust/oliviadb
+```
+
+```rust
+use bank::{Customer, AccountPatch, Db, Decimal, Index};
+let db = Db::new(oliviadb::Client::builder([url]).api_key(&key).build()?);
+let c: Customer = db.get(Customer::key("42")).tree().send()?;
+db.txn(|t| {
+    t.update(Customer::key("42").account("1001"), AccountPatch::new().add_balance("-10.00".parse()?))?;
+    t.update(Customer::key("42").account("1002"), AccountPatch::new().add_balance("10.00".parse()?))
+})?;
+let owner: Option<Customer> = db.lookup(Index::card_by_pan("5500000000000004")).send()?;
+```
+
 ## Generated clients
 
 ```sh
