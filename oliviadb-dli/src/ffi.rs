@@ -42,6 +42,8 @@ pub(crate) struct Api {
     pub connect: Option<unsafe extern "C" fn(*const c_char, *const c_char) -> Sys>,
     pub is_remote: Option<unsafe extern "C" fn(Sys) -> c_int>,
     pub outcome: Option<unsafe extern "C" fn(Sys) -> c_int>,
+    /// C ABI 15 (OliviaDB's own randomizing module chosen by the host); absent from older libraries.
+    pub register_olvhash1: Option<unsafe extern "C" fn(Sys, *const c_char) -> c_int>,
 }
 
 impl Api {
@@ -78,6 +80,7 @@ impl Api {
             connect: unsafe { lib.get(b"oliviadb_connect\0") }.ok().map(|f| *f),
             is_remote: unsafe { lib.get(b"oliviadb_is_remote\0") }.ok().map(|f| *f),
             outcome: unsafe { lib.get(b"oliviadb_outcome\0") }.ok().map(|f| *f),
+            register_olvhash1: unsafe { lib.get(b"oliviadb_register_olvhash1\0") }.ok().map(|f| *f),
             _lib: lib,
         })
     }

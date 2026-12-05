@@ -12,6 +12,7 @@ step build
 cargo build --locked --all-targets
 cargo build --locked --no-default-features -p oliviadb
 step "live server"
+python3 -m unittest tools/test_free_port.py  # the test server's port (tools/free_port.py)
 . tools/test-server.sh
 export OLIVIADB_REQUIRE_SERVER=1
 step "DL/I library"

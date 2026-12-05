@@ -8,6 +8,12 @@ server releases).
 ## [Unreleased]
 
 ### Added
+- `oliviadb-dli`: `System::register_olvhash1`, OliviaDB's own randomizing module for HDAM and
+  PHDAM databases whose `RMNAME=` module is not registered (the library refuses them otherwise,
+  from C ABI 15).
+- Agent state pages with the server's cursors (spec `server-limits.md` 9): `Client::state_list_page`,
+  `state_namespaces_page`, `state_search_page` return a `memory::StatePage` whose `next` is
+  passed back as `after`, to read a namespace, a prefix or a search of any size.
 - `native::Native::close`, `is_closed` and `set_keepalive`: an idle connection sends PING
   every 60 s (`native::KEEPALIVE`), as spec `native-protocol.md` section 3 asks of clients,
   so that the server's `idle_timeout` (300 s by default) does not close a shared connection.

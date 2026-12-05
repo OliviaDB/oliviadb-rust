@@ -302,3 +302,62 @@ fn change_stream_batch_and_events_with_resume() {
         }
     }
 }
+
+#[test]
+fn state_pages_read_more_than_a_page_through_cursors() {
+    // More items and namespaces than a page holds (1000, spec server-limits.md 9): every one
+    // read once by following `next` as `after`.
+    let Some(c) = client() else { return };
+    let root = uniq("rs-pages");
+    let n = 2500;
+    for i in 0..n {
+        let p = |ns: Vec<String>| StatePut {
+            namespace: ns,
+            key: format!("k{i:05}"),
+            value: json!({"i": i, "kind": "x"}),
+            index: Some(vec![]),
+            ..Default::default()
+        };
+        c.state_put(&p(vec![root.clone(), "items".into()])).unwrap();
+        c.state_put(&p(vec![root.clone(), "ns".into(), format!("n{i:05}")])).unwrap();
+    }
+    let want: Vec<String> = (0..n).map(|i| format!("k{i:05}")).collect();
+    let (mut keys, mut after) = (vec![], None::<String>);
+    loop {
+        let p = c.state_list_page(&[&root, "items"], after.as_deref(), Some(1000), false).unwrap();
+        keys.extend(p.items.iter().map(|i| i["key"].as_str().unwrap().to_string()));
+        match p.next {
+            Some(nx) => after = Some(nx),
+            None => break,
+        }
+    }
+    assert_eq!(keys, want);
+    let (mut names, mut after) = (vec![], None::<String>);
+    loop {
+        let p = c.state_namespaces_page(&[&root, "ns"], None, Some(1000), after.as_deref()).unwrap();
+        names.extend(p.items);
+        match p.next {
+            Some(nx) => after = Some(nx),
+            None => break,
+        }
+    }
+    assert_eq!(names, (0..n).map(|i| vec![root.clone(), "ns".into(), format!("n{i:05}")]).collect::<Vec<_>>());
+    let s = StateSearch { namespace_prefix: vec![root.clone(), "items".into()], limit: Some(1000), ..Default::default() };
+    let (mut hits, mut after) = (vec![], None::<String>);
+    loop {
+        let p = c.state_search_page(&s, after.as_deref()).unwrap();
+        hits.extend(p.items.iter().map(|i| i["key"].as_str().unwrap().to_string()));
+        match p.next {
+            Some(nx) => after = Some(nx),
+            None => break,
+        }
+    }
+    hits.sort();
+    assert_eq!(hits, want);
+    // The bounds hold, and a cursor of another request is refused.
+    let e = c.state_namespaces(&[&root], None, Some(100_000)).unwrap_err();
+    assert!(e.to_string().contains("422"), "{e}");
+    let first = c.state_list_page(&[&root, "items"], None, Some(10), false).unwrap().next.unwrap();
+    let e = c.state_search_page(&s, Some(&first)).unwrap_err();
+    assert!(e.to_string().contains("422"), "{e}");
+}

@@ -354,6 +354,21 @@ impl System {
         self.check(rc, "set DD")
     }
 
+    /// OliviaDB's own randomizing module, OLVHASH1, for HDAM and PHDAM databases whose DBD
+    /// names `module` in RMNAME= (`"*"`: every module not registered by its own name). IMS
+    /// places the roots with the module the DBD names; the library includes no vendor module,
+    /// so a database whose module is registered neither way is refused when first used, naming
+    /// it. Registering OLVHASH1 is the choice of OliviaDB's order of roots; the data are the
+    /// same. C ABI 15; not in client mode (the server's `randomizers` decide there).
+    pub fn register_olvhash1(&self, module: &str) -> Result<()> {
+        let Some(f) = self.api.register_olvhash1 else {
+            return Err(Error::Load(format!("the library has C ABI version {}; register_olvhash1 needs 15", unsafe { (self.api.abi_version)() })));
+        };
+        let n = cstr(module)?;
+        let rc = unsafe { f(self.ptr, n.as_ptr()) };
+        self.check(rc, &format!("register OLVHASH1 as {module}"))
+    }
+
     /// Whether the system is bound to a DL/I server (client mode).
     pub fn is_remote(&self) -> bool {
         self.api.is_remote.is_some_and(|f| unsafe { f(self.ptr) } == 1)

@@ -277,6 +277,54 @@ impl Client {
         let v: Value = self.post("/v1/state/search", body(s)?, true)?;
         items(v, "items")
     }
+
+    /// One page of [`Client::state_list`] and the cursor of the next: pass
+    /// [`StatePage::next`] as `after` until it is `None` to read a namespace of any size,
+    /// each document that stays in place once while others write (spec server-limits.md 9).
+    pub fn state_list_page(&self, namespace: &[&str], after: Option<&str>, limit: Option<u32>, reverse: bool) -> Result<StatePage<Value>> {
+        let v: Value = self.post(
+            "/v1/state/list",
+            json!({"namespace": namespace, "after": after, "limit": limit, "reverse": if reverse { Some(true) } else { None }}),
+            true,
+        )?;
+        page(v, "items")
+    }
+
+    /// One page of [`Client::state_namespaces`]; `after` is the previous page's `next`.
+    pub fn state_namespaces_page(&self, prefix: &[&str], max_depth: Option<u32>, limit: Option<u32>, after: Option<&str>) -> Result<StatePage<Vec<String>>> {
+        let v: Value = self.post("/v1/state/namespaces", json!({"prefix": prefix, "max_depth": max_depth, "limit": limit, "after": after}), true)?;
+        page(v, "namespaces")
+    }
+
+    /// One page of [`Client::state_search`]; `after` is the previous page's `next` (with
+    /// `offset` unset).
+    pub fn state_search_page(&self, s: &StateSearch, after: Option<&str>) -> Result<StatePage<Value>> {
+        let mut b = body(s)?;
+        if let Some(a) = after {
+            b["after"] = json!(a);
+        }
+        let v: Value = self.post("/v1/state/search", b, true)?;
+        page(v, "items")
+    }
+}
+
+/// One page of an agent state listing and the cursor of the next (`None` on the last page).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatePage<T> {
+    pub items: Vec<T>,
+    pub next: Option<String>,
+}
+
+/// A page with its cursor; an answer without `next` is from a server that does not page
+/// with cursors, refused here rather than read as a last page.
+fn page<T: serde::de::DeserializeOwned>(v: Value, k: &str) -> Result<StatePage<T>> {
+    let items = serde_json::from_value(v.get(k).cloned().unwrap_or(Value::Null)).map_err(|e| Error::Decode(format!("no {k} in {v}: {e}")))?;
+    let next = match v.get("next") {
+        Some(Value::String(c)) => Some(c.clone()),
+        Some(Value::Null) => None,
+        _ => return Err(Error::Decode(format!("no next in the answer: the server does not page with cursors (spec server-limits.md 9): {v}"))),
+    };
+    Ok(StatePage { items, next })
 }
 
 fn items(v: Value, k: &str) -> Result<Vec<Value>> {

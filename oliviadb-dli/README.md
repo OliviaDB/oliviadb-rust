@@ -40,6 +40,15 @@ let mut prog = sys.schedule("PARTPSB", Runtime::AsciiBigEndian)?;
 `Library::open` binds to a server too when `OLIVIADB_DLI_SERVER` is set. See
 <https://docs.olivia-db.com/> ("DL/I programs").
 
+## HDAM databases
+
+IMS places the roots of an HDAM or PHDAM database with the randomizing module its DBD names in
+`RMNAME=`. The library includes no vendor module: a database whose module is not registered is
+refused when first used (AO), and the error names the module. `system.register_olvhash1("*")`
+(or the module's name instead of `*`) chooses OliviaDB's own module, `OLVHASH1`: the data are the
+same, an unqualified `GN` visits the roots in another order than IMS. Needs C ABI 15; in client
+mode the server's `randomizers` setting decides.
+
 ## The library
 
 This crate does not contain OliviaDB's DL/I library: it loads `liboliviadb_dli` at run time
