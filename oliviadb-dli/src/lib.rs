@@ -490,6 +490,31 @@ impl Program<'_> {
         }
     }
 
+    /// A call site's layout (C ABI 16, `oliviadb_call_layout`; spec `dli-programs.md` 3.5): the
+    /// layout of the I/O area of this program's next call through database PCB `pcb` (1: the
+    /// PSB's first), as JSON of spec `schema.md` 4.1 with its `source` (`kind`, `name`, and
+    /// `text`: the copybook the I/O area was compiled from); `variant` the REDEFINES variant the
+    /// writes record (1-based; `None` for none). The layout is registered in the PCB's database
+    /// (the same layout keeps its number) and the next call's writes of its segment record it,
+    /// in process and through a DL/I server alike. Returns the layout's local number.
+    pub fn call_layout(&mut self, pcb: usize, layout: &str, variant: Option<u32>) -> Result<u32> {
+        let Some(f) = self.api.call_layout else {
+            return Err(Error::Load(format!("the library has C ABI version {}; call_layout needs 16", unsafe { (self.api.abi_version)() })));
+        };
+        let j = cstr(layout)?;
+        let v = match variant {
+            Some(v) => i32::try_from(v).map_err(|_| Error::Argument(format!("variant {v}")))?,
+            None => -1,
+        };
+        let pcb = c_int::try_from(pcb).map_err(|_| Error::Argument(format!("PCB {pcb}")))?;
+        let n = unsafe { f(self.ptr, pcb, j.as_ptr(), layout.len(), v) };
+        match n {
+            -5 => Err(Error::Lost(self.api.error("call layout").to_string())),
+            n if n < 0 => Err(self.api.error("call layout")),
+            n => Ok(n as u32),
+        }
+    }
+
     /// The abend code after a call that ended the program abnormally.
     pub fn abend_code(&self) -> String {
         let p = unsafe { (self.api.abend_code)(self.ptr) };

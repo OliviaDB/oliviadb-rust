@@ -8,6 +8,8 @@ server releases).
 ## [Unreleased]
 
 ### Added
+- `oliviadb-dli`: `Program::call_layout(pcb, layout, variant)`, a call site's layout with its
+  source text (C ABI 16, `oliviadb_call_layout`), in process and through a DL/I server.
 - `oliviadb-dli`: `System::register_olvhash1`, OliviaDB's own randomizing module for HDAM and
   PHDAM databases whose `RMNAME=` module is not registered (the library refuses them otherwise,
   from C ABI 15).

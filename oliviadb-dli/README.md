@@ -49,6 +49,23 @@ refused when first used (AO), and the error names the module. `system.register_o
 same, an unqualified `GN` visits the roots in another order than IMS. Needs C ABI 15; in client
 mode the server's `randomizers` setting decides.
 
+## Call-site layouts
+
+A host that compiled a program knows the record layout of the I/O area at each call (the
+copybook of `CALL 'CBLTDLI' USING ... IO-AREA`). It gives that layout, with the copybook's text,
+before the call:
+
+```rust,ignore
+// JSON of spec schema.md 4.1 with "source": {"kind": "copybook", "name": ..., "text": ...}
+let n = prog.call_layout(1, &layout_json, None)?;   // PCB 1; no REDEFINES variant
+prog.call(1, "ISRT", &mut io, &[&cust])?;          // the insert records layout n
+```
+
+The database's layout registry keeps the layout (the same layout keeps its number) and its
+text; the next call's inserts and replacements record it. `Some(v)` names the REDEFINES variant
+(1-based). It works the same in client mode, where the server registers it. Needs C ABI 16.
+Without it, a write records the program's layout binding or the segment's default layout.
+
 ## The library
 
 This crate does not contain OliviaDB's DL/I library: it loads `liboliviadb_dli` at run time
