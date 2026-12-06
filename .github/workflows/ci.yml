@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Every check of a pull request and of main. The check job is check.sh against the core
 # image the core repository publishes on GHCR (read with GITHUB_TOKEN once the package
-# grants this repository access; vars.OLIVIADB_IMAGE overrides).
+# grants this repository access; vars.OLIVIADB_IMAGE overrides). The DL/I tests run on
+# liboliviadb_dli of the same main, from the core's native image (vars.OLIVIADB_NATIVE_IMAGE
+# overrides): main of this repository uses the C ABI of the core's main, which a release can
+# lag behind.
 name: ci
 on:
   push:
@@ -23,6 +26,7 @@ jobs:
       packages: read
     env:
       OLIVIADB_IMAGE: ${{ vars.OLIVIADB_IMAGE || 'ghcr.io/oliviadb/oliviadb:main' }}
+      OLIVIADB_NATIVE_IMAGE: ${{ vars.OLIVIADB_NATIVE_IMAGE || 'ghcr.io/oliviadb/oliviadb:main-native' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -33,10 +37,13 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # tools/dli-lib.sh takes liboliviadb_dli from the core's latest GitHub Release.
+      - name: DL/I library from the core's native image
+        run: |
+          id=$(docker create "$OLIVIADB_NATIVE_IMAGE" /none)
+          docker cp "$id:/oliviadb" "$RUNNER_TEMP/native"
+          docker rm "$id" >/dev/null
+          echo "OLIVIADB_DLI_LIB=$RUNNER_TEMP/native/lib/liboliviadb_dli.so" >> "$GITHUB_ENV"
       - run: ./check.sh
-        env:
-          GH_TOKEN: ${{ github.token }}
 
   test:
     # Unit and stub-node tests on the other platforms (the live-server tests run in check).
