@@ -7,6 +7,10 @@ server releases).
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-07
+
+Version alignment with OliviaDB 0.2.3. No client API changes.
+
 ## [0.2.2] - 2026-12-06
 
 Version alignment with OliviaDB 0.2.2. No client API changes.
