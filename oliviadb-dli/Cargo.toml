@@ -15,4 +15,4 @@ keywords = ["oliviadb", "dli", "ims", "database", "mainframe"]
 libloading = "0.8"
 
 [dev-dependencies]
-serde_json = "1"
+serde_json = "1.0.157"
