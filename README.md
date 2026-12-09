@@ -129,3 +129,9 @@ the test schema `tests/fixtures/sdk.olv`), clippy, rustfmt and the licence check
 The contract is the network API of the specification repository (`oliviadb-spec`,
 `oliviadb-api.openapi.json`); its `COMPATIBILITY.md` lists which server versions each release
 works with.
+
+## Licence
+
+Apache-2.0 (`LICENSE`, `NOTICE`). The OliviaDB core is Apache-2.0 too; OliviaDB Enterprise is a
+separate commercial product. The Apache License does not give rights to the name or the logo
+"OliviaDB" (its section 6): see `TRADEMARKS.md` of the core repository.

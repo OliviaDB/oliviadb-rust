@@ -9,8 +9,7 @@
 //! The library itself is not part of this crate: it is loaded at run time ([`Library::load`])
 //! from the file `OLIVIADB_DLI_LIB` names, else by its platform name (`liboliviadb_dli.so`,
 //! `liboliviadb_dli.dylib`, `oliviadb_dli.dll`) from the system's library search path. It
-//! comes with the OliviaDB release archives and is licensed under AGPL-3.0-only or OliviaDB's
-//! commercial licence; this crate is Apache-2.0.
+//! comes with the OliviaDB release archives; the library and this crate are both Apache-2.0.
 //!
 //! ```no_run
 //! use oliviadb_dli::{Library, Runtime, Ssa};

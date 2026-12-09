@@ -7,6 +7,12 @@ server releases).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-09
+
+### Changed
+
+- The native `liboliviadb_dli` library is now licensed under Apache-2.0, like the Rust SDK.
+
 ## [0.2.3] - 2026-12-07
 
 Version alignment with OliviaDB 0.2.3. No client API changes.

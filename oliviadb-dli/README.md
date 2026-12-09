@@ -76,8 +76,8 @@ library is in the OliviaDB release archives (GitHub Releases of OliviaDB/oliviad
 
 ## Licence
 
-This crate is Apache-2.0. The library it loads, `liboliviadb_dli`, is not part of it and is
-licensed separately: AGPL-3.0-only, or OliviaDB's commercial licence.
+This crate is Apache-2.0. The library it loads, `liboliviadb_dli`, is not part of it; it comes
+from the OliviaDB core, which is Apache-2.0 too.
 
 ## Character sets
 

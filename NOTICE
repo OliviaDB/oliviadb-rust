@@ -1,4 +1,7 @@
-OliviaDB Rust client
-Copyright 2026 The OliviaDB Authors.
+OliviaDB Rust client - Copyright The OliviaDB Authors.
 
 Licensed under the Apache License, Version 2.0; see LICENSE.
+
+Third-party crates are not part of this repository; cargo fetches them from crates.io, each
+under its own licence (tools/licenses.py and deny.toml allow only permissive ones), and
+their notices are theirs.
