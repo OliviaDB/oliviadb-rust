@@ -277,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "oliviadb"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rcgen",
  "rustls",
@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "oliviadb-dli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libloading",
  "serde_json",

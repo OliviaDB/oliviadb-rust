@@ -236,9 +236,80 @@ impl Client {
         self.call(Req::post(&format!("/v1/search/{}", enc(aggregate)), &b, true))
     }
 
-    /// Erase a data subject of an aggregate (crypto-shredding; admin profile).
-    pub fn agg_erase_subject(&self, aggregate: &str, subject: &str) -> Result<Value> {
-        self.call(Req::post("/v1/admin/aggregates/erase", &json!({"aggregate": aggregate, "subject": subject}), false))
+    /// The numbered fields of a registered writer layout (read scope).
+    pub fn layout_get(&self, id: &str) -> Result<Value> {
+        self.call(Req::get(format!("/v1/layouts/{}", enc(id))))
+    }
+
+    /// List registered layouts, or retrieve one and its sources by id (admin).
+    pub fn admin_layouts(&self, id: Option<&str>) -> Result<Value> {
+        let path = id.map_or_else(|| "/v1/admin/layouts".into(), |id| format!("/v1/admin/layouts/{}", enc(id)));
+        self.call(Req::get(path))
+    }
+
+    /// Erase a data subject of an aggregate (crypto-shredding; admin profile). It needs the
+    /// confirmation of another principal with the admin profile: the first call (`request_state`
+    /// `None`) answers `{"input_required": {...the confirmation URL...}, "request_state": ...}`;
+    /// after that principal confirmed, call again with the `request_state`.
+    pub fn agg_erase_subject(&self, aggregate: &str, subject: &str, request_state: Option<&str>) -> Result<Value> {
+        let mut body = json!({"aggregate": aggregate, "subject": subject});
+        if let Some(state) = request_state {
+            body["request_state"] = json!(state);
+        }
+        self.call(Req::post("/v1/admin/aggregates/erase", &body, false))
+    }
+
+    /// Propose a change set (`POST /v1/proposals`, core `docs/ai-agents.md`): inserts, updates
+    /// and deletes the profile's `propose` grants allow, stored with the versions read and
+    /// applied only when a profile that approves them says so. `expires_in`: seconds or a
+    /// duration such as `2d` (default 7d, at most 30d). The answer is the pending proposal.
+    pub fn proposal_submit(&self, reason: &str, ops: &[TxnOp], expires_in: Option<&str>) -> Result<Value> {
+        let mut b = json!({"reason": reason, "ops": ops});
+        if let Some(e) = expires_in {
+            b["expires_in"] = e.into();
+        }
+        self.call(Req::post("/v1/proposals", &b, false))
+    }
+
+    /// `GET /v1/proposals`: the proposals of the caller and of the profiles it approves,
+    /// oldest first (`status`: `pending` by default, or `approved`, `rejected`, `stale`,
+    /// `expired`, `withdrawn`, `erased`, `all`); the answer has `proposals` and `next` (pass it
+    /// as `after`).
+    pub fn proposals(&self, status: Option<&str>, limit: Option<u32>, after: Option<&str>) -> Result<Value> {
+        let mut q = Query::default();
+        if let Some(s) = status {
+            q.add("status", s);
+        }
+        if let Some(l) = limit {
+            q.add("limit", &l.to_string());
+        }
+        if let Some(a) = after {
+            q.add("after", a);
+        }
+        self.call(Req::get(format!("/v1/proposals{}", q.as_str())))
+    }
+
+    /// `GET /v1/proposals/{id}`: the proposal with its operations as differences against the
+    /// records now, shown under the caller's own profile, and whether it applies now.
+    pub fn proposal(&self, id: &str) -> Result<Value> {
+        self.call(Req::get(format!("/v1/proposals/{}", enc(id))))
+    }
+
+    /// Apply a pending proposal as one transaction (a profile that approves proposals of the
+    /// author's profile). A record that changed since the proposal read it is 409
+    /// `proposal-stale`: nothing is written and the proposal is marked stale.
+    pub fn proposal_approve(&self, id: &str, reason: Option<&str>) -> Result<Value> {
+        self.call(Req::post(&format!("/v1/proposals/{}/approve", enc(id)), &json!({"reason": reason.unwrap_or("")}), false))
+    }
+
+    /// Reject a pending proposal; `reason` is required.
+    pub fn proposal_reject(&self, id: &str, reason: &str) -> Result<Value> {
+        self.call(Req::post(&format!("/v1/proposals/{}/reject", enc(id)), &json!({"reason": reason}), false))
+    }
+
+    /// The author takes a pending proposal back.
+    pub fn proposal_withdraw(&self, id: &str, reason: Option<&str>) -> Result<Value> {
+        self.call(Req::post(&format!("/v1/proposals/{}/withdraw", enc(id)), &json!({"reason": reason.unwrap_or("")}), false))
     }
 
     /// The operator reports (`stats` or `check`; admin profile).

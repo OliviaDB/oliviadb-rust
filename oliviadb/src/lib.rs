@@ -53,7 +53,7 @@ mod client;
 #[cfg(feature = "http")]
 pub mod memory;
 
-pub use error::{Error, Problem, Result};
+pub use error::{Error, ErrorKind, Members, Problem, Result};
 pub use num::{Int64, Uint64, Version};
 pub use typed::Transport;
 

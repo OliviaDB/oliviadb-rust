@@ -9,7 +9,7 @@
 
 use oliviadb::memory::{Fact, Recall, Remember, StateOp, StatePut, StateSearch};
 use oliviadb::typed::{PageOpts, Position, Twin};
-use oliviadb::{AggPath, Client, Since, TxnOp, Version};
+use oliviadb::{AggPath, Client, Error, Since, TxnOp, Version};
 use serde_json::json;
 use std::time::Duration;
 
@@ -41,6 +41,24 @@ fn uniq(tag: &str) -> String {
 }
 
 #[test]
+fn operator_routes_use_the_http_rights() {
+    let Some(c) = client() else { return };
+    let Some(key) = env("OLIVIADB_ADMIN_KEY") else {
+        assert!(env("OLIVIADB_REQUIRE_SERVER").as_deref() != Some("1"), "set OLIVIADB_ADMIN_KEY");
+        return;
+    };
+    let admin = client_with(&key);
+    assert!(admin.admin_report("stats").unwrap()["trees"].is_array());
+    assert_eq!(admin.admin_report("check").unwrap()["result"], "clean");
+    assert!(admin.admin_layouts(None).unwrap()["layouts"].is_array());
+    if env("OLIVIADB_API_KEY").as_ref() != Some(&key) {
+        for reply in [c.admin_report("stats"), c.admin_layouts(None), c.agg_erase_subject("Shelf", "S1", None), c.memory_index_purge()] {
+            assert!(matches!(reply, Err(Error::Api(p)) if p.status == 403));
+        }
+    }
+}
+
+#[test]
 fn memory_remember_recall_expand_feedback_and_paths() {
     let Some(c) = client() else { return };
     let step = uniq("rs-");
@@ -59,8 +77,24 @@ fn memory_remember_recall_expand_feedback_and_paths() {
     assert!(w["wts"].is_string() && wts.0 > (1 << 53) - 1, "{w}");
     // The same step again replays the first call's result.
     let again = c
-        .remember(&Remember { thread: "rs".into(), text: "Ann works at Acme.".into(), step_id: step, entities: vec!["Ann".into()], ..Default::default() })
+        .remember(&Remember {
+            thread: "rs".into(),
+            text: "Ann works at Acme.".into(),
+            step_id: step.clone(),
+            entities: vec!["Ann".into()],
+            facts: vec![Fact { entity: "Ann".into(), attr: "employer".into(), value: "Acme".into() }],
+            ..Default::default()
+        })
         .unwrap();
+    // The same step with another body is refused (the server keeps a hash of the first request).
+    let other = c.remember(&Remember {
+        thread: "rs".into(),
+        text: "Ann works at Acme.".into(),
+        step_id: step.clone(),
+        entities: vec!["Ann".into()],
+        ..Default::default()
+    });
+    assert!(other.is_err(), "a different body under the same step id must be refused");
     assert_eq!(again["wts"], w["wts"]);
     let r = c.recall(&Recall { query: "Where does Ann work?".into(), budget: Some(300), min_ts: Some(wts), ..Default::default() }).unwrap();
     assert!(r["text"].as_str().unwrap().contains("Acme"), "{r}");

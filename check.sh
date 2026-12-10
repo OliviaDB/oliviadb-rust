@@ -19,6 +19,8 @@ step "DL/I library"
 . tools/dli-lib.sh
 step tests
 cargo test --locked --no-fail-fast
+step "native example"
+cargo run --locked -p oliviadb --example native_shelf
 step clippy
 cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --no-default-features -p oliviadb -- -D warnings

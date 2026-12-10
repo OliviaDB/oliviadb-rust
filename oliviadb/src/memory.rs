@@ -156,7 +156,10 @@ impl Client {
 
     /// Write an episode and its facts.
     pub fn remember(&self, r: &Remember) -> Result<Value> {
-        let mut q = Req::post("/v1/memory/remember", &body(r)?, false);
+        // Idempotent per step id (the Idempotency-Key header): a request that was sent and got no
+        // answer is sent again, and the server replays the first call's result. Without a step id
+        // it would write twice, so it is not.
+        let mut q = Req::post("/v1/memory/remember", &body(r)?, !r.step_id.is_empty());
         q.headers.push(("idempotency-key", r.step_id.clone()));
         self.call(q)
     }
@@ -202,6 +205,11 @@ impl Client {
     /// person confirmed, call again with that `request_state`.
     pub fn erase_subject(&self, entity: &str, request_state: Option<&str>) -> Result<Value> {
         self.post("/v1/admin/subjects/erase", json!({"entity": entity, "request_state": request_state}), false)
+    }
+
+    /// Compact deleted recall-index entries out of the live files (admin).
+    pub fn memory_index_purge(&self) -> Result<Value> {
+        self.post("/v1/admin/memory/index/purge", json!({}), false)
     }
 
     /// A path of the path language (`ENTITY=Ann`, `CUSTDB/CUST=C001?as_of=...`).

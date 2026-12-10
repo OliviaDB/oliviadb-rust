@@ -37,3 +37,16 @@ profile sdk for service "sdk-agent" {
   search Shelf by text budget 2000 tokens
   watch  Shelf/*
 }
+
+// Proposals (core docs/proposals.md): an agent proposes, a service approves.
+profile sdk-proposer for agent "sdk-proposer" {
+  txn scope cross max 3 records
+  get Shelf/{id}
+  propose update Shelf/{id} fields(label)
+  propose insert Shelf
+}
+
+profile sdk-approver for service "sdk-approver" {
+  approve proposals of sdk-proposer
+  get Shelf/{id}/**
+}

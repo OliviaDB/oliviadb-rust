@@ -30,9 +30,9 @@ use crate::{Error, Problem, Result};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 const HEADER: usize = 10;
@@ -1169,30 +1169,171 @@ impl Drop for Handle {
 /// it is kept open through quiet periods with a PING every [`KEEPALIVE`]
 /// ([`Native::set_keepalive`]). [`Native::close`] or dropping the last handle shuts the
 /// socket down. A connection that ended (server restart, failover, network) is not
-/// reconnected: every request on it fails with [`Error::Io`] naming why, and
-/// [`Native::is_closed`] says so; connect again (to the new primary after a failover) and
-/// send the request again if it was a read, or read before you write again if it was a
-/// write whose answer you did not get.
+/// reconnected by [`Native::connect_tcp`] and the other `connect_*`: a request on it fails with
+/// [`Error::Connect`] (it was not sent, so sending it again is safe) naming why, and
+/// [`Native::is_closed`] says so. [`Native::reconnecting`] makes a connection that connects
+/// again by itself, to the next node after a failover, sends a read again and never a write that
+/// was sent and got no answer ([`Error::Io`], outcome unknown: read before you write again). A
+/// request waits [`TIMEOUT`] for its answer ([`Native::set_timeout`]).
 #[derive(Clone)]
 pub struct Native {
-    h: Arc<Handle>,
+    c: Arc<Cell>,
 }
+
+/// What the clones of a [`Native`] share: the current connection (replaced by a new one when
+/// the connection was made with a connector and ended), the timeout, and whether the caller
+/// closed it.
+struct Cell {
+    cur: RwLock<Arc<Handle>>,
+    connector: Option<Connector>,
+    timeout_ms: AtomicU64,
+    keepalive_ms: AtomicU64,
+    closed_by_client: AtomicBool,
+}
+
+type Connector = Box<dyn Fn() -> Result<Native> + Send + Sync>;
+
+/// The default time a request waits for its answer ([`Native::set_timeout`]).
+pub const TIMEOUT: Duration = Duration::from_secs(30);
 
 impl std::fmt::Debug for Native {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Native").field("closed", &self.h.inner.streams.lock().unwrap().closed).finish_non_exhaustive()
+        f.debug_struct("Native").field("closed", &self.handle().inner.streams.lock().unwrap().closed).finish_non_exhaustive()
     }
 }
 
 impl Native {
-    fn inner(&self) -> &Inner {
-        &self.h.inner
+    fn from_handle(h: Arc<Handle>) -> Native {
+        Native {
+            c: Arc::new(Cell {
+                cur: RwLock::new(h),
+                connector: None,
+                timeout_ms: AtomicU64::new(TIMEOUT.as_millis() as u64),
+                keepalive_ms: AtomicU64::new(KEEPALIVE.as_millis() as u64),
+                closed_by_client: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// The connection requests go through now.
+    fn handle(&self) -> Arc<Handle> {
+        self.c.cur.read().unwrap().clone()
+    }
+
+    fn inner_closed(h: &Handle) -> bool {
+        h.inner.streams.lock().unwrap().closed.is_some()
+    }
+
+    /// A connection that connects again: `connector` makes a connection (for instance
+    /// `|| Native::connect_tcp(addr, "token", key)`, or one that tries the nodes of an HA pair in
+    /// order) and is called for the first request and again whenever the connection has ended
+    /// (server restart, failover, network), until [`Native::close`].
+    ///
+    /// What is sent again after a connection ended is decided by what could have happened to the
+    /// request: one that was not sent (the connection had ended before) is sent on the new
+    /// connection, and so is a read that got no answer; a write that was sent and got no answer
+    /// is never sent again and fails with [`Error::Io`] ([`Error::outcome_unknown`]): read before
+    /// you write again. A refusal by the server is returned as it is.
+    pub fn reconnecting(connector: impl Fn() -> Result<Native> + Send + Sync + 'static) -> Result<Native> {
+        let first = connector()?;
+        let h = first.handle();
+        Ok(Native {
+            c: Arc::new(Cell {
+                cur: RwLock::new(h),
+                connector: Some(Box::new(connector)),
+                timeout_ms: AtomicU64::new(TIMEOUT.as_millis() as u64),
+                keepalive_ms: AtomicU64::new(KEEPALIVE.as_millis() as u64),
+                closed_by_client: AtomicBool::new(false),
+            }),
+        })
+    }
+
+    /// [`Native::reconnecting`] over plain TCP to `addrs` (`host:port` each): tried in order, the
+    /// one that answered last first.
+    pub fn reconnecting_tcp(addrs: &[&str], scheme: &str, credential: &str) -> Result<Native> {
+        let addrs: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
+        let (scheme, credential) = (scheme.to_string(), credential.to_string());
+        let good = std::sync::atomic::AtomicUsize::new(0);
+        Native::reconnecting(move || {
+            let mut last = Error::Config("no node address".into());
+            for k in 0..addrs.len() {
+                let i = (good.load(Ordering::Relaxed) + k) % addrs.len();
+                match Native::connect_tcp(&addrs[i], &scheme, &credential) {
+                    Ok(n) => {
+                        good.store(i, Ordering::Relaxed);
+                        return Ok(n);
+                    }
+                    Err(e) => last = e,
+                }
+            }
+            Err(last)
+        })
+    }
+
+    /// How long a request waits for its answer (default [`TIMEOUT`], 30 s; `None`: without a
+    /// limit). When it passes, the request is cancelled on the server as far as that is possible
+    /// and fails with [`Error::Io`]: a write may have been applied (read before you write
+    /// again), a read is simply lost. A change stream ([`Native::changes`]) waits for its records
+    /// without limit.
+    pub fn set_timeout(&self, d: Option<Duration>) {
+        self.c.timeout_ms.store(d.map_or(0, |d| d.as_millis().clamp(1, u64::MAX as u128) as u64), Ordering::Relaxed);
+    }
+
+    /// The connection of a request: the current one, or a new one when it has ended and this
+    /// connection reconnects.
+    fn live(&self) -> Result<Arc<Handle>> {
+        if self.c.closed_by_client.load(Ordering::Relaxed) {
+            return Err(Error::Io("closed by the client".into()));
+        }
+        let h = self.handle();
+        if self.c.connector.is_some() && Native::inner_closed(&h) {
+            return self.replace(&h);
+        }
+        Ok(h)
+    }
+
+    /// A new connection in place of `old`, unless another thread has replaced it already.
+    fn replace(&self, old: &Arc<Handle>) -> Result<Arc<Handle>> {
+        let mut cur = self.c.cur.write().unwrap();
+        if !Arc::ptr_eq(&cur, old) {
+            return Ok(cur.clone());
+        }
+        if self.c.closed_by_client.load(Ordering::Relaxed) {
+            return Err(Error::Io("closed by the client".into()));
+        }
+        let n = (self.c.connector.as_ref().expect("a connector"))()?;
+        let h = n.handle();
+        h.inner.keepalive_ms.store(self.c.keepalive_ms.load(Ordering::Relaxed), Ordering::Relaxed);
+        let _ = h.wake.lock().unwrap().send(());
+        *cur = h.clone();
+        Ok(h)
+    }
+
+    /// One request on the current connection, and once more on a new one when the connection
+    /// ended and the request could not have been applied (see [`Native::reconnecting`]).
+    fn request<T>(&self, mutating: bool, f: impl Fn(&Arc<Handle>) -> Result<T>) -> Result<T> {
+        let h = self.live()?;
+        match f(&h) {
+            Err(e) if self.c.connector.is_some() && !self.c.closed_by_client.load(Ordering::Relaxed) => {
+                let again = match &e {
+                    Error::Connect(_) => true,
+                    Error::Io(_) => !mutating && Native::inner_closed(&h),
+                    _ => false,
+                };
+                if !again {
+                    return Err(e);
+                }
+                let h2 = self.replace(&h)?;
+                f(&h2)
+            }
+            r => r,
+        }
     }
 
     /// The fields of a writer layout a descriptor of this connection described: (number, name,
     /// type text), the fixed, variant-case and tail fields (`spec/native-protocol.md` 5).
     pub fn layout_fields(&self, id: &str) -> Option<LayoutFields> {
-        self.inner().layouts.lock().unwrap().get(id).cloned()
+        self.handle().inner.layouts.lock().unwrap().get(id).cloned()
     }
 
     /// Connects over plain TCP (the server serves plain text on loopback only, unless
@@ -1229,7 +1370,9 @@ impl Native {
     /// Shuts the connection down: requests in flight and later ones fail with [`Error::Io`]
     /// ("closed by the client"). Other handles of the connection see it closed too.
     pub fn close(&self) {
-        let mut st = self.inner().streams.lock().unwrap();
+        self.c.closed_by_client.store(true, Ordering::Relaxed);
+        let h = self.handle();
+        let mut st = h.inner.streams.lock().unwrap();
         if st.closed.is_none() {
             st.closed = Some("closed by the client".into());
         }
@@ -1237,13 +1380,17 @@ impl Native {
             let _ = tx.send(Received::Closed("closed by the client".into()));
         }
         drop(st);
-        (self.inner().shutdown)();
+        (h.inner.shutdown)();
     }
 
     /// Whether the connection has ended ([`Native::close`], the server closed it, or the
-    /// network failed): no request on it can succeed any more.
+    /// network failed): no request on it can succeed any more. A connection made with
+    /// [`Native::reconnecting`] is closed only by [`Native::close`].
     pub fn is_closed(&self) -> bool {
-        self.inner().streams.lock().unwrap().closed.is_some()
+        if self.c.connector.is_some() {
+            return self.c.closed_by_client.load(Ordering::Relaxed);
+        }
+        Native::inner_closed(&self.handle())
     }
 
     /// The keep-alive interval: a PING is sent every `every` (`None`: never). The default,
@@ -1251,8 +1398,10 @@ impl Native {
     /// for a server configured with an `idle_timeout_ms` below 60 s.
     pub fn set_keepalive(&self, every: Option<Duration>) {
         let ms = every.map_or(0, |d| d.as_millis().clamp(1, u64::MAX as u128) as u64);
-        self.inner().keepalive_ms.store(ms, Ordering::Relaxed);
-        let _ = self.h.wake.lock().unwrap().send(());
+        self.c.keepalive_ms.store(ms, Ordering::Relaxed);
+        let h = self.handle();
+        h.inner.keepalive_ms.store(ms, Ordering::Relaxed);
+        let _ = h.wake.lock().unwrap().send(());
     }
 
     fn start(
@@ -1284,7 +1433,7 @@ impl Native {
                 .map_err(|e| fail(Error::Connect(e.to_string())))?
                 .ok_or_else(|| fail(Error::Connect("closed during the handshake".into())))?;
             if o == op::ERROR {
-                return Err(fail(Error::Api(problem(&body)?)));
+                return Err(fail(problem(&body)));
             }
             if o != want {
                 return Err(fail(Error::Decode(format!("opcode {o:#04x} in the handshake"))));
@@ -1374,16 +1523,27 @@ impl Native {
                 }
             })
             .map_err(|e| Error::Connect(e.to_string()))?;
-        Ok(Native { h: Arc::new(Handle { inner, wake: Mutex::new(wake) }) })
+        Ok(Native::from_handle(Arc::new(Handle { inner, wake: Mutex::new(wake) })))
     }
 
-    fn send(&self, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<(u32, Receiver<Received>)> {
-        let s = self.inner().next.fetch_add(2, Ordering::Relaxed);
+    /// Whether a request on this route can change data (and so may have been applied when no
+    /// answer came).
+    fn mutating(route: u8, params: &[(&str, &str)]) -> bool {
+        match route {
+            0x01 | 0x02 | 0x03 | 0x06 | 0x0A | 0x0B | 0x0D | 0x0E => false,
+            0x08 => params.iter().any(|(k, v)| *k == "method" && *v != "GET"),
+            _ => true,
+        }
+    }
+
+    fn send(h: &Arc<Handle>, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<(u32, Receiver<Received>)> {
+        let s = h.inner.next.fetch_add(2, Ordering::Relaxed);
         let (tx, rx) = channel();
         {
-            let mut st = self.inner().streams.lock().unwrap();
+            let mut st = h.inner.streams.lock().unwrap();
             if let Some(why) = &st.closed {
-                return Err(Error::Io(why.clone()));
+                // The request never left: nothing was applied.
+                return Err(Error::Connect(format!("the connection is closed: {why}")));
             }
             st.open.insert(s, tx);
         }
@@ -1396,37 +1556,55 @@ impl Native {
             put_lp(&mut b, v.as_bytes());
         }
         put_lp(&mut b, body);
-        if let Err(e) = self.inner().out.lock().unwrap().write_all(&frame(op::REQUEST, s, &b)) {
-            self.inner().streams.lock().unwrap().open.remove(&s);
+        if let Err(e) = h.inner.out.lock().unwrap().write_all(&frame(op::REQUEST, s, &b)) {
+            h.inner.streams.lock().unwrap().open.remove(&s);
+            // Part of the frame may have reached the server.
             return Err(Error::Io(e.to_string()));
         }
         Ok((s, rx))
     }
 
-    fn rows(&self, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<Rows> {
-        let (s, rx) = self.send(route, path, params, body)?;
-        let mut rows = Rows { frames: vec![], version: None, next: None, base: String::new(), applied_through: None, tokens: None };
-        let r = loop {
-            match rx.recv() {
-                Ok(Received::Frame(op::ROWS, flags, b, d)) => {
-                    let (_, _, v, n, base, a, t) = Rows::head(&b)?;
-                    if let Some(b) = base {
-                        rows.base = b;
-                    }
-                    rows.frames.push((b, d));
-                    if flags & MORE == 0 {
-                        (rows.version, rows.next, rows.applied_through, rows.tokens) = (v, n, a, t);
-                        break Ok(rows);
-                    }
-                }
-                Ok(Received::Frame(op::ERROR, _, b, _)) => break Err(Error::Api(problem(&b)?)),
-                Ok(Received::Frame(o, ..)) => break Err(Error::Decode(format!("opcode {o:#04x} in a result"))),
-                Ok(Received::Closed(why)) => break Err(Error::Io(why)),
-                Err(_) => break Err(Error::Io("the connection's reader ended".into())),
+    /// The next frame of a request's stream, waiting at most the timeout: a request that waited
+    /// too long is cancelled.
+    fn wait(&self, h: &Arc<Handle>, stream: u32, rx: &Receiver<Received>) -> Result<Received> {
+        let ms = self.c.timeout_ms.load(Ordering::Relaxed);
+        let r = if ms == 0 { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { rx.recv_timeout(Duration::from_millis(ms)) };
+        match r {
+            Ok(r) => Ok(r),
+            Err(RecvTimeoutError::Timeout) => {
+                Native::cancel_on(h, stream);
+                Err(Error::Io(format!("no answer within {ms} ms")))
             }
-        };
-        self.inner().streams.lock().unwrap().open.remove(&s);
-        r
+            Err(RecvTimeoutError::Disconnected) => Err(Error::Io("the connection's reader ended".into())),
+        }
+    }
+
+    fn rows(&self, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<Rows> {
+        self.request(Native::mutating(route, params), |h| {
+            let (s, rx) = Native::send(h, route, path, params, body)?;
+            let mut rows = Rows { frames: vec![], version: None, next: None, base: String::new(), applied_through: None, tokens: None };
+            let r = loop {
+                match self.wait(h, s, &rx) {
+                    Ok(Received::Frame(op::ROWS, flags, b, d)) => {
+                        let (_, _, v, n, base, a, t) = Rows::head(&b)?;
+                        if let Some(b) = base {
+                            rows.base = b;
+                        }
+                        rows.frames.push((b, d));
+                        if flags & MORE == 0 {
+                            (rows.version, rows.next, rows.applied_through, rows.tokens) = (v, n, a, t);
+                            break Ok(rows);
+                        }
+                    }
+                    Ok(Received::Frame(op::ERROR, _, b, _)) => break Err(problem(&b)),
+                    Ok(Received::Frame(o, ..)) => break Err(Error::Decode(format!("opcode {o:#04x} in a result"))),
+                    Ok(Received::Closed(why)) => break Err(Error::Io(why)),
+                    Err(e) => break Err(e),
+                }
+            };
+            h.inner.streams.lock().unwrap().open.remove(&s);
+            r
+        })
     }
 
     /// `GET /v1/aggregates/{path}` (a node, `tree=true` with `each`, or a listing page).
@@ -1444,44 +1622,101 @@ impl Native {
         self.rows(0x03, aggregate, &[], body.to_string().as_bytes())
     }
 
-    fn json(&self, route: u8, path: &str, params: &[(&str, &str)], body: &Value) -> Result<(u16, Value)> {
-        let (s, rx) = self.send(route, path, params, body.to_string().as_bytes())?;
-        let r = match rx.recv() {
-            Ok(Received::Frame(op::JSON, _, b, _)) => {
-                let mut r = Rd::new(&b);
-                let st = r.u16()?;
-                Ok((st, serde_json::from_slice(r.lp()?).map_err(|e| Error::Decode(e.to_string()))?))
-            }
-            Ok(Received::Frame(op::ERROR, _, b, _)) => Err(Error::Api(problem(&b)?)),
-            Ok(Received::Frame(o, ..)) => Err(Error::Decode(format!("opcode {o:#04x} for a write"))),
-            Ok(Received::Closed(why)) => Err(Error::Io(why)),
-            Err(_) => Err(Error::Io("the connection's reader ended".into())),
-        };
-        self.inner().streams.lock().unwrap().open.remove(&s);
-        r
+    /// A JSON route: an ERROR frame and a JSON frame with a failing status are both
+    /// [`Error::Api`], so a caller handles a refusal in one place.
+    fn json(&self, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<(u16, Value)> {
+        self.request(Native::mutating(route, params), |h| {
+            let (s, rx) = Native::send(h, route, path, params, body)?;
+            let r = match self.wait(h, s, &rx) {
+                Ok(Received::Frame(op::JSON, _, b, _)) => (|| {
+                    let mut r = Rd::new(&b);
+                    let st = r.u16()?;
+                    let text = r.lp()?;
+                    if !(200..300).contains(&st) {
+                        return Err(Error::Api(Problem::from_response(st, &String::from_utf8_lossy(text))));
+                    }
+                    Ok((st, serde_json::from_slice(text).map_err(|e| Error::Decode(e.to_string()))?))
+                })(),
+                Ok(Received::Frame(op::ERROR, _, b, _)) => Err(problem(&b)),
+                Ok(Received::Frame(o, ..)) => Err(Error::Decode(format!("opcode {o:#04x} for a JSON response"))),
+                Ok(Received::Closed(why)) => Err(Error::Io(why)),
+                Err(e) => Err(e),
+            };
+            h.inner.streams.lock().unwrap().open.remove(&s);
+            r
+        })
     }
 
     /// `POST /v1/txn`: the HTTP route's status and answer.
     pub fn txn(&self, body: &Value) -> Result<(u16, Value)> {
-        self.json(0x04, "", &[], body)
+        self.json(0x04, "", &[], body.to_string().as_bytes())
     }
 
     /// `POST`, `PATCH` or `DELETE /v1/aggregates/{path}`.
     pub fn write(&self, method: &str, path: &str, body: &Value) -> Result<(u16, Value)> {
-        self.json(0x05, path, &[("method", method)], body)
+        self.json(0x05, path, &[("method", method)], body.to_string().as_bytes())
+    }
+
+    /// The numbered fields of a registered writer layout (read scope).
+    pub fn layout_get(&self, id: &str) -> Result<(u16, Value)> {
+        self.json(0x0A, id, &[], b"")
+    }
+
+    /// List registered layouts, or retrieve one and its sources by id (admin).
+    pub fn admin_layouts(&self, id: Option<&str>) -> Result<(u16, Value)> {
+        self.json(0x0B, id.unwrap_or(""), &[], b"")
+    }
+
+    /// Irreversibly erase an aggregate subject (admin). It needs the confirmation of another
+    /// principal with the admin profile: the first call (`request_state` `None`) answers
+    /// `(202, {"input_required": ..., "request_state": ...})`; after that principal confirmed at
+    /// the URL in it, call again with the `request_state`.
+    pub fn agg_erase_subject(&self, aggregate: &str, subject: &str, request_state: Option<&str>) -> Result<(u16, Value)> {
+        let mut body = serde_json::json!({"aggregate": aggregate, "subject": subject});
+        if let Some(state) = request_state {
+            body["request_state"] = serde_json::json!(state);
+        }
+        self.json(0x0C, "", &[], body.to_string().as_bytes())
+    }
+
+    /// The operator report (`stats` or `check`; admin).
+    pub fn admin_report(&self, which: &str) -> Result<(u16, Value)> {
+        let route = match which {
+            "stats" => 0x0D,
+            "check" => 0x0E,
+            _ => return Err(Error::Config(format!("{which}: the reports are stats and check"))),
+        };
+        self.json(route, "", &[], b"")
+    }
+
+    /// Compact deleted recall-index entries out of the live files (admin).
+    pub fn memory_index_purge(&self) -> Result<(u16, Value)> {
+        self.json(0x0F, "", &[], b"{}")
+    }
+
+    /// A proposals route (`0x08`): `path` is what follows `/v1/proposals` (empty, `{id}` or
+    /// `{id}/approve|reject|withdraw`), `method` GET or POST, `params` the query of a listing
+    /// (`status`, `limit`, `after`). The HTTP route's status and answer.
+    pub fn proposal(&self, method: &str, path: &str, params: &[(&str, &str)], body: &Value) -> Result<(u16, Value)> {
+        let mut p = vec![("method", method)];
+        p.extend_from_slice(params);
+        self.json(0x08, path, &p, body.to_string().as_bytes())
     }
 
     /// Cancels a stream in flight (a change stream).
-    fn cancel(&self, stream: u32) {
-        let _ = self.inner().out.lock().unwrap().write_all(&frame(op::CANCEL, 0, &stream.to_be_bytes()));
+    fn cancel_on(h: &Arc<Handle>, stream: u32) {
+        let _ = h.inner.out.lock().unwrap().write_all(&frame(op::CANCEL, 0, &stream.to_be_bytes()));
+        h.inner.streams.lock().unwrap().open.remove(&stream);
     }
 
     /// The change stream of native aggregates under `paths`, from a position (`start`,
     /// `now` or a record's), until the returned [`Changes`] is dropped.
     pub fn changes(&self, paths: &[&str], from: &str) -> Result<Changes> {
         let joined = paths.join(" ");
-        let (s, rx) = self.send(0x06, "", &[("path", &joined), ("from", from)], b"")?;
-        Ok(Changes { conn: self.clone(), stream: s, rx })
+        self.request(false, |h| {
+            let (s, rx) = Native::send(h, 0x06, "", &[("path", &joined), ("from", from)], b"")?;
+            Ok(Changes { conn: h.clone(), stream: s, rx })
+        })
     }
 }
 
@@ -1489,7 +1724,7 @@ impl Native {
 /// (`Send`, not `Sync`); it shares the connection with other requests, and dropping it
 /// cancels the stream (spec section 3, CANCEL).
 pub struct Changes {
-    conn: Native,
+    conn: Arc<Handle>,
     stream: u32,
     rx: Receiver<Received>,
 }
@@ -1546,7 +1781,7 @@ impl Iterator for Changes {
         match self.rx.recv() {
             Ok(Received::Frame(op::CHANGE, _, body, descs)) => Some(Ok(Change { body, descs })),
             Ok(Received::Frame(op::END, ..)) => None,
-            Ok(Received::Frame(op::ERROR, _, b, _)) => Some(problem(&b).and_then(|p| Err(Error::Api(p)))),
+            Ok(Received::Frame(op::ERROR, _, b, _)) => Some(Err(problem(&b))),
             Ok(Received::Frame(o, ..)) => Some(Err(Error::Decode(format!("opcode {o:#04x} in a change stream")))),
             Ok(Received::Closed(why)) => Some(Err(Error::Io(why))),
             Err(_) => None,
@@ -1556,19 +1791,20 @@ impl Iterator for Changes {
 
 impl Drop for Changes {
     fn drop(&mut self) {
-        self.conn.cancel(self.stream);
-        self.conn.inner().streams.lock().unwrap().open.remove(&self.stream);
+        Native::cancel_on(&self.conn, self.stream);
     }
 }
 
-fn problem(body: &[u8]) -> Result<Problem> {
+fn problem(body: &[u8]) -> Error {
     let mut r = Rd::new(body);
-    let st = r.u16()?;
-    let mut p: Problem = serde_json::from_slice(r.lp()?).map_err(|e| Error::Decode(e.to_string()))?;
-    if p.status == 0 {
-        p.status = st;
+    let parsed = (|| {
+        let st = r.u16()?;
+        Ok::<_, Error>((st, String::from_utf8_lossy(r.lp()?).into_owned()))
+    })();
+    match parsed {
+        Ok((st, text)) => Error::Api(Problem::from_response(st, &text)),
+        Err(e) => e,
     }
-    Ok(p)
 }
 
 /// The stream id is the first four bytes of what [`read_frame`] returns.

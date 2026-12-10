@@ -71,7 +71,9 @@ jobs:
         run: |
           msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
           rustup toolchain install "$msrv" --profile minimal
+          # The published libraries, not the test-only TLS certificate generator.
           cargo +"$msrv" check --workspace --locked
+          cargo +"$msrv" check --no-default-features -p oliviadb --locked
 
   docs:
     runs-on: ubuntu-24.04

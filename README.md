@@ -68,7 +68,7 @@ defines (`retryable` in its problem documents):
 | Type | Share across threads? | How many | Closing, reconnecting |
 |---|---|---|---|
 | `Client` (HTTP) | yes: `Send + Sync`, clones share it | one per process | nothing to close; the next request after a server restart connects again; with several nodes it fails over |
-| `native::Native` | yes: `Send + Sync`, clones are the same connection; requests run at once, each on its own stream | one per process; a few when many threads issue small reads in a tight loop (the server serves one connection's small reads in turn) | `close()` or the last handle dropped; idle connections send PING every 60 s (`set_keepalive`); one that ended is not reconnected: `is_closed()` says so, connect again |
+| `native::Native` | yes: `Send + Sync`, clones are the same connection; requests run at once, each on its own stream | one per process; a few when many threads issue small reads in a tight loop (the server serves one connection's small reads in turn) | `close()` or the last handle dropped; idle connections send PING every 60 s (`set_keepalive`); one that ended is not reconnected by `connect_*` (a request fails as not sent, `is_closed()` says so); `Native::reconnecting(..)` / `reconnecting_tcp(nodes, ..)` connects again by itself, sends a read again and never a write that was sent (`Error::Io`, outcome unknown); a request waits 30 s (`set_timeout`) |
 | `dsl::Db` (typed) | yes: `Send + Sync` | one per process, over a `Client` or a `Native` | its connection's |
 | `dsl::Txn` | no: the closure of `Db::txn` gets it on its own thread | one per transaction | sent when the closure returns |
 | `native::Changes`, `EventStream` | `Send`; one thread reads it | one per watch | dropped: cancelled |

@@ -58,7 +58,9 @@ oliviadb_config() {
 {"listen": "$3", "dir": "$1", "schema": "$2",$4
  "api_keys": [
   {"sha256": "$(oliviadb_sha256 sdk-key)", "tenant": "sdk", "principal": "sdk-agent", "profiles": ["read", "memory"]},
-  {"sha256": "$(oliviadb_sha256 sdk-admin-key)", "tenant": "sdk", "principal": "sdk-admin", "profiles": ["read", "memory", "admin"]}
+  {"sha256": "$(oliviadb_sha256 sdk-admin-key)", "tenant": "sdk", "principal": "sdk-admin", "profiles": ["read", "memory", "admin"]},
+  {"sha256": "$(oliviadb_sha256 proposer-key)", "tenant": "sdk", "principal": "sdk-proposer", "profiles": ["read", "memory"]},
+  {"sha256": "$(oliviadb_sha256 approver-key)", "tenant": "sdk", "principal": "sdk-approver", "profiles": ["read", "memory"]}
  ]}
 JSON
 }
@@ -85,7 +87,7 @@ elif [ -n "${OLIVIADB_IMAGE:-}" ]; then
   _nport=$(oliviadb_free_port)
   OLIVIADB_TEST_CONTAINER=$(docker run -d --rm -p "127.0.0.1:$_port:8443" -p "127.0.0.1:$_nport:7655" -v "$OLIVIADB_TEST_DIR/conf:/conf:ro" \
     --entrypoint /usr/local/bin/oliviadb-server "$OLIVIADB_IMAGE" --config /conf/config.json)
-  export OLIVIADB_SERVER_URL="https://localhost:$_port" OLIVIADB_API_KEY=sdk-key OLIVIADB_ADMIN_KEY=sdk-admin-key
+  export OLIVIADB_SERVER_URL="https://localhost:$_port" OLIVIADB_API_KEY=sdk-key OLIVIADB_ADMIN_KEY=sdk-admin-key OLIVIADB_PROPOSER_KEY=proposer-key OLIVIADB_APPROVER_KEY=approver-key
   export OLIVIADB_CA_FILE="$OLIVIADB_TEST_DIR/conf/tls/ca.pem" OLIVIADB_WRONG_CA_FILE="$OLIVIADB_TEST_DIR/conf/tls/wrong-ca.pem"
   export OLIVIADB_NATIVE_ADDR="localhost:$_nport" OLIVIADB_NATIVE_TLS=1
   export OLIVIADB_DLI_TEST_SERVER="localhost:$_nport"
@@ -120,7 +122,7 @@ else
   (cd "$OLIVIADB_TEST_DIR" && exec "$OLIVIADB_TARGET/release/oliviadb-server" --config config.json 2>server.log) &
   OLIVIADB_TEST_PID=$!
   trap '_rc=$?; kill $OLIVIADB_TEST_PID 2>/dev/null || true; wait $OLIVIADB_TEST_PID 2>/dev/null || true; rm -rf "$OLIVIADB_TEST_DIR"; exit $_rc' EXIT
-  export OLIVIADB_SERVER_URL="https://localhost:$_port" OLIVIADB_API_KEY=sdk-key OLIVIADB_ADMIN_KEY=sdk-admin-key
+  export OLIVIADB_SERVER_URL="https://localhost:$_port" OLIVIADB_API_KEY=sdk-key OLIVIADB_ADMIN_KEY=sdk-admin-key OLIVIADB_PROPOSER_KEY=proposer-key OLIVIADB_APPROVER_KEY=approver-key
   export OLIVIADB_CA_FILE="$OLIVIADB_TEST_DIR/ca.pem" OLIVIADB_WRONG_CA_FILE="$OLIVIADB_TEST_DIR/wrong-ca.pem"
   # The native protocol over TLS, with the same certificate.
   export OLIVIADB_NATIVE_ADDR="localhost:$_nport" OLIVIADB_NATIVE_TLS=1

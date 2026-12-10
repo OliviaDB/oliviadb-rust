@@ -292,3 +292,67 @@ fn the_change_stream_resumes_with_last_event_id_on_the_other_node() {
     assert_eq!(first.header("last-event-id"), None);
     assert_eq!(b.seen().last().unwrap().header("last-event-id"), Some("agg_2"));
 }
+
+#[test]
+fn remember_with_a_step_id_is_sent_again_after_a_lost_connection_and_without_one_it_is_not() {
+    // OliviaDB/oliviadb#39: after a request was sent and no answer came, only reads and
+    // REMEMBER with a step id (the Idempotency-Key makes it replay, not write twice) are sent
+    // again; every other write ends as outcome unknown.
+    let r = Stub::start(|n, _| if n == 0 { Act::Drop } else { Act::Answer(200, vec![], r#"{"wts":"1"}"#.into()) });
+    let c = client(&[&r.url]);
+    let rem = |step: &str| oliviadb::memory::Remember { thread: "t".into(), text: "x".into(), step_id: step.into(), ..Default::default() };
+    assert_eq!(c.remember(&rem("s-1")).unwrap()["wts"], "1");
+    let seen = r.seen();
+    assert_eq!(seen.len(), 2);
+    assert!(seen.iter().all(|s| s.header("idempotency-key") == Some("s-1")));
+    let r = Stub::start(|_, _| Act::Drop);
+    let c = client(&[&r.url]);
+    let e = c.remember(&rem("")).unwrap_err();
+    assert!(e.outcome_unknown(), "{e:?}");
+    assert_eq!(r.count(), 1);
+    // The transaction and a patch are never sent again.
+    let e = c.txn(&[]).unwrap_err();
+    assert!(e.outcome_unknown() && matches!(e, Error::Io(_)), "{e:?}");
+    assert_eq!(r.count(), 2);
+}
+
+#[test]
+fn refusals_have_a_kind_and_their_problem_members() {
+    // Issue 28's neighbours in the Java client: the cases a caller handles apart, and the members
+    // the problem carries (index, existing, grant, limit, field, target).
+    use oliviadb::ErrorKind;
+    let body = |st: u16, kind: &str| {
+        format!(
+            r#"{{"type":"https://olivia-db.com/problems/{kind}","title":"t","status":{st},"detail":"d","retryable":false,"index":"by_name","existing":"Shelf/s1","grant":"g1","limit":50,"field":"label","target":"Customer/C1"}}"#
+        )
+    };
+    for (st, kind, want) in [
+        (404, "not-found", ErrorKind::NotFound),
+        (409, "conflict", ErrorKind::Conflict),
+        (412, "precondition-failed", ErrorKind::PreconditionFailed),
+        (403, "forbidden", ErrorKind::Forbidden),
+        (422, "invalid-request", ErrorKind::InvalidRequest),
+        (504, "outcome-unknown", ErrorKind::OutcomeUnknown),
+    ] {
+        let b = body(st, kind);
+        let a = Stub::start(move |_, _| Act::Answer(st, vec![], b.clone()));
+        let c = client(&[&a.url]);
+        let e = c.txn(&[]).unwrap_err();
+        assert_eq!(e.kind(), want, "{st}");
+        assert_eq!(
+            (e.index(), e.existing(), e.grant(), e.limit(), e.field(), e.target()),
+            (Some("by_name"), Some("Shelf/s1"), Some("g1"), Some(50), Some("label"), Some("Customer/C1")),
+            "{st}"
+        );
+    }
+    let a = Stub::start(|_, _| Act::Answer(404, vec![], problem(404, "not-found", false)));
+    let e = client(&[&a.url]).txn(&[]).unwrap_err();
+    assert!(e.is_not_found() && !e.is_conflict() && e.index().is_none() && e.limit().is_none());
+    // A member of another type does not make the problem unreadable.
+    let a = Stub::start(|_, _| {
+        Act::Answer(409, vec![], r#"{"type":"https://olivia-db.com/problems/conflict","status":409,"detail":"d","limit":{"x":1},"index":5}"#.into())
+    });
+    let e = client(&[&a.url]).txn(&[]).unwrap_err();
+    assert!(e.is_conflict() && e.limit().is_none() && e.index().is_none(), "{e:?}");
+    assert_eq!(e.problem().unwrap().detail, "d");
+}

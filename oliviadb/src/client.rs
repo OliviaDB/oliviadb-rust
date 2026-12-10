@@ -334,7 +334,7 @@ impl Client {
             let body =
                 resp.into_body().read_to_string().map_err(|e| if r.read { Error::Io(e.to_string()) } else { Error::Io(format!("reading the answer: {e}")) })?;
             if status >= 400 && Problem::from_response(status, &body).retryable {
-                let primary = primary.or_else(|| Problem::from_response(status, &body).primary);
+                let primary = primary.or_else(|| Problem::from_response(status, &body).primary().map(String::from));
                 return Ok(Try::Again(status, body, after, primary));
             }
             Ok(Try::Done(status, body))
@@ -366,7 +366,7 @@ impl Client {
             let body = resp.into_body().read_to_string().unwrap_or_default();
             let p = Problem::from_response(status, &body);
             if p.retryable {
-                return Ok(Try::Again(status, body, after, primary.or(p.primary)));
+                return Ok(Try::Again(status, body, after, primary.or(p.primary().map(String::from))));
             }
             Ok(Try::Done(status, Err(Error::Api(p))))
         })?;

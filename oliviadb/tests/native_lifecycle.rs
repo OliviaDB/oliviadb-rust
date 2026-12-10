@@ -23,7 +23,7 @@ const SERVER_WAIT: Duration = Duration::from_secs(30);
 /// What the server saw.
 #[derive(Debug, PartialEq)]
 enum Seen {
-    Request(u32),
+    Request(Vec<u8>),
     Ping,
     Eof,
 }
@@ -78,8 +78,8 @@ fn server(close_at_once: bool) -> (String, Receiver<Seen>) {
         }
         loop {
             match read_frame(&mut s) {
-                Some((REQUEST, stream, _)) => {
-                    let _ = tx.send(Seen::Request(stream));
+                Some((REQUEST, stream, body)) => {
+                    let _ = tx.send(Seen::Request(body));
                     let answer = br#"{"ok":true}"#;
                     let mut b = 200u16.to_be_bytes().to_vec();
                     b.push(answer.len() as u8);
@@ -102,6 +102,32 @@ fn server(close_at_once: bool) -> (String, Receiver<Seen>) {
 
 fn next(rx: &Receiver<Seen>) -> Seen {
     rx.recv_timeout(LIMIT).expect("the server saw nothing within 10 s")
+}
+
+#[test]
+fn admin_json_routes_use_the_documented_envelope() {
+    let (addr, rx) = server(false);
+    let native = Native::connect_tcp(&addr, "token", "k").unwrap();
+    native.set_keepalive(None);
+    let id = "sha256:example";
+    for (reply, route, path, body) in [
+        (native.layout_get(id), 0x0A, id, &b""[..]),
+        (native.admin_layouts(None), 0x0B, "", b""),
+        (native.admin_layouts(Some(id)), 0x0B, id, b""),
+        (native.agg_erase_subject("Shelf", "S1", None), 0x0C, "", br#"{"aggregate":"Shelf","subject":"S1"}"#),
+        (native.agg_erase_subject("Shelf", "S1", Some("ae_state")), 0x0C, "", br#"{"aggregate":"Shelf","request_state":"ae_state","subject":"S1"}"#),
+        (native.admin_report("stats"), 0x0D, "", b""),
+        (native.admin_report("check"), 0x0E, "", b""),
+        (native.memory_index_purge(), 0x0F, "", b"{}"),
+    ] {
+        assert_eq!(reply.unwrap(), (200, json!({"ok": true})));
+        let mut want = vec![route, path.len() as u8];
+        want.extend_from_slice(path.as_bytes());
+        want.extend_from_slice(&[0, body.len() as u8]);
+        want.extend_from_slice(body);
+        assert_eq!(next(&rx), Seen::Request(want));
+    }
+    assert!(matches!(native.admin_report("invalid"), Err(oliviadb::Error::Config(_))));
 }
 
 #[test]
@@ -159,5 +185,6 @@ fn a_request_on_a_connection_the_server_closed_fails() {
         let _ = tx.send(n2.write("POST", "Shelf/x", &json!({})));
     });
     let r = done.recv_timeout(LIMIT).expect("a request on a closed connection must not wait");
-    assert!(matches!(r, Err(oliviadb::Error::Io(ref m)) if m.contains("closed")), "{r:?}");
+    // The request never left the client: not sent (Connect), so sending it again is safe.
+    assert!(matches!(r, Err(oliviadb::Error::Connect(ref m)) if m.contains("closed")), "{r:?}");
 }

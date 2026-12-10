@@ -7,6 +7,32 @@ server releases).
 
 ## [Unreleased]
 
+### Breaking
+
+- `agg_erase_subject(aggregate, subject, request_state)` takes the `request_state` of the
+  confirmation flow: erasing a data subject needs another admin principal's confirmation (the first
+  call, with `None`, answers 202 with the state to send back), as `erase_subject` does.
+
+## [0.4.0] - 2026-12-10
+
+### Breaking
+
+- A JSON frame of the native protocol with an error status is `Error::Api`, as an ERROR frame is: `Native::write`, `txn` and the admin calls no longer return `Ok((409, ..))`.
+- A native request on a connection that had ended fails as `Error::Connect` (not sent: nothing was applied) instead of `Error::Io`.
+- A write that was sent and got no answer is not sent again (see Changed): match on `ErrorKind::OutcomeUnknown`.
+
+### Changed
+
+- A JSON frame of the native protocol with an error status is `Error::Api`, as an ERROR frame is: `Native::write`, `txn` and the admin calls no longer return `Ok((409, ..))`. A request on a connection that had ended fails as `Error::Connect` (not sent) instead of `Error::Io`.
+- `Client::remember` with a step id is sent again after a lost connection (its `Idempotency-Key` makes the server replay); every other write that was sent and got no answer is `Error::Io`, outcome unknown (OliviaDB/oliviadb#39).
+
+### Added
+
+- `Error::kind()` (`ErrorKind`: not found, conflict, precondition failed, forbidden, invalid request, unavailable, outcome unknown), `is_not_found`, `is_conflict`, `is_precondition_failed`, and the problem's members `index`, `existing`, `grant`, `limit`, `field`, `target` as accessors of `Error` and fields of `Problem`.
+- `Native::set_timeout` (default 30 s): a request that gets no answer fails instead of waiting for ever.
+- `Native::reconnecting` and `reconnecting_tcp`: a native connection that connects again after a restart or failover (OliviaDB/oliviadb#51).
+- Proposals (core `docs/proposals.md`): submit, list, inspect, approve, reject and withdraw an agent's proposed change set (`proposal_submit`, `proposals`, `proposal`... in the native protocol client, route `0x08`).
+
 ## [0.3.0] - 2026-12-09
 
 ### Changed

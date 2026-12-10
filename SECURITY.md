@@ -24,7 +24,7 @@ the advisory names the fixed versions. We credit reporters who want to be named.
 
 | Version | Security fixes |
 |---|---|
-| The newest release (0.1.x) | yes |
+| The newest release (0.4.x) | yes |
 | `main` | yes |
 | Any older release | no: upgrade to the newest release |
 
