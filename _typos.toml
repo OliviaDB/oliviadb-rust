@@ -1,2 +1,6 @@
 [default]
 extend-ignore-re = ["\\b[0-9a-fA-F]{8,}\\b"]
+
+[default.extend-words]
+# "fo" is the RFC 4648 test vector's input (base64url_matches_the_rfc_vectors)
+fo = "fo"

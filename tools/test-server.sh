@@ -112,6 +112,7 @@ else
   export OLIVIADB_GENERATOR="${OLIVIADB_GENERATOR:-$OLIVIADB_TARGET/release/oliviadb}"
   OLIVIADB_TEST_DIR=$(mktemp -d)
   export OLIVIADB_TEST_DIR  # tools/spawn-server.py copies its configuration
+  export OLIVIADB_REQUIRE_SPAWN=1  # the tests that start servers of their own (tests/live_server.rs) need this mode
   _port=$(oliviadb_free_port)
   _nport=$(oliviadb_free_port)
   cp "$_oliviadb_repo/tests/fixtures/sdk.olv" "$OLIVIADB_TEST_DIR/sdk.olv"

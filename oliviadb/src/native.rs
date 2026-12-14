@@ -1730,6 +1730,11 @@ impl Native {
                             }
                         }
                         Ok(None) => break "the server closed the connection".to_string(),
+                        // The handshake's read limit is cleared once `start` has returned, but this
+                        // thread may already be waiting under it (on Windows a read under way keeps
+                        // the limit it began with): a read that times out now is a wait for the
+                        // next frame, which has no limit.
+                        Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => continue,
                         Err(e) => break e.to_string(),
                     }
                 };

@@ -5,7 +5,7 @@
 //! connection goes on after the server process was killed and started again, with growing waits
 //! between the connects that fail meanwhile (#158). insert_many against the server is in
 //! tests/generated/sdk_main.rs (#117). Skipped without OLIVIADB_TEST_DIR (a failure under
-//! OLIVIADB_REQUIRE_SERVER=1).
+//! OLIVIADB_REQUIRE_SPAWN=1).
 #![cfg(feature = "tls")]
 
 use oliviadb::memory::StatePut;
@@ -34,7 +34,9 @@ struct Spawned {
 impl Spawned {
     fn start(tag: &str, max_frame: Option<u32>) -> Option<Spawned> {
         if env("OLIVIADB_TEST_DIR").is_none() || env("OLIVIADB_SERVER_BIN").is_none() {
-            assert!(env("OLIVIADB_REQUIRE_SERVER").as_deref() != Some("1"), "OLIVIADB_REQUIRE_SERVER=1 but no core build to start a server from");
+            // Only a test server started from a core build can be started again (tools/test-server.sh
+            // exports OLIVIADB_REQUIRE_SPAWN then); against an image or a URL these tests do not run.
+            assert!(env("OLIVIADB_REQUIRE_SPAWN").as_deref() != Some("1"), "OLIVIADB_REQUIRE_SPAWN=1 but no core build to start a server from");
             eprintln!("no server of the test's own (OLIVIADB_TEST_DIR): live_server tests are NOT run");
             return None;
         }
