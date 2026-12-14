@@ -27,6 +27,9 @@ enum Mode {
     Silent,
     /// Reads the request and closes the connection.
     Close,
+    /// Answers 200 after 40 ms, and answers 429 (the server's `max_streams`) when more than
+    /// the READY value are in flight.
+    Slow,
 }
 
 fn frame(op: u8, stream: u32, body: &[u8]) -> Vec<u8> {
@@ -76,15 +79,24 @@ struct Server {
     connections: Arc<AtomicUsize>,
     requests: Arc<AtomicUsize>,
     streams: Arc<std::sync::Mutex<Vec<TcpStream>>>,
+    /// The most requests that were in flight at once (`Mode::Slow`).
+    peak: Arc<AtomicUsize>,
 }
 
 impl Server {
     fn start(mode: impl Fn(usize) -> Mode + Send + Sync + 'static) -> Server {
+        Server::with_limits(1 << 20, None, mode)
+    }
+
+    /// A server whose READY gives `max_frame` and, when set, `max_streams`.
+    fn with_limits(max_frame: u32, max_streams: Option<usize>, mode: impl Fn(usize) -> Mode + Send + Sync + 'static) -> Server {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap().to_string();
         let (connections, requests) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let streams = Arc::new(std::sync::Mutex::new(vec![]));
         let (c2, r2, st2) = (connections.clone(), requests.clone(), streams.clone());
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (peak2, inflight) = (peak.clone(), Arc::new(AtomicUsize::new(0)));
         let mode = Arc::new(mode);
         std::thread::spawn(move || {
             for s in l.incoming() {
@@ -92,6 +104,7 @@ impl Server {
                 st2.lock().unwrap().push(s.try_clone().unwrap());
                 let m = mode(c2.fetch_add(1, Ordering::SeqCst));
                 let r3 = r2.clone();
+                let (peak3, inflight3) = (peak2.clone(), inflight.clone());
                 std::thread::spawn(move || {
                     s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
                     for _ in 0..2 {
@@ -101,8 +114,18 @@ impl Server {
                     }
                     let mut ready = vec![0, 1, 4];
                     ready.extend_from_slice(b"test");
-                    ready.extend_from_slice(&(1u32 << 20).to_be_bytes());
-                    ready.push(0);
+                    ready.extend_from_slice(&max_frame.to_be_bytes());
+                    match max_streams {
+                        None => ready.push(0),
+                        Some(n) => {
+                            ready.push(1);
+                            ready.extend_from_slice(&[11]);
+                            ready.extend_from_slice(b"max_streams");
+                            let v = n.to_string();
+                            ready.push(v.len() as u8);
+                            ready.extend_from_slice(v.as_bytes());
+                        }
+                    }
                     let _ = s.write_all(&frame(0x02, 1, &ready));
                     let _ = s.write_all(&frame(0x04, 1, &[1, b't', 1, b'p']));
                     while let Some((op, stream)) = read_frame(&mut s) {
@@ -118,6 +141,18 @@ impl Server {
                                 let _ = s.write_all(&frame(0x14, stream, &status_body(st)));
                             }
                             Mode::Silent => {}
+                            Mode::Slow => {
+                                let now = inflight3.fetch_add(1, Ordering::SeqCst) + 1;
+                                peak3.fetch_max(now, Ordering::SeqCst);
+                                let (mut w, inflight4) = (s.try_clone().unwrap(), inflight3.clone());
+                                let limit = max_streams.unwrap_or(usize::MAX);
+                                std::thread::spawn(move || {
+                                    std::thread::sleep(Duration::from_millis(40));
+                                    inflight4.fetch_sub(1, Ordering::SeqCst);
+                                    let st = if now > limit { 429 } else { 200 };
+                                    let _ = w.write_all(&frame(0x13, stream, &status_body(st)));
+                                });
+                            }
                             Mode::Close => {
                                 let _ = s.shutdown(std::net::Shutdown::Both);
                                 return;
@@ -127,7 +162,7 @@ impl Server {
                 });
             }
         });
-        Server { addr, connections, requests, streams }
+        Server { addr, connections, requests, streams, peak }
     }
 
     /// Ends the server's side of every connection (a restart).
@@ -214,7 +249,12 @@ fn a_connection_that_ended_is_replaced_and_what_never_left_goes_on_the_new_one()
     assert!(!n.is_closed(), "a reconnecting connection is closed only by close()");
     n.close();
     assert!(n.is_closed());
-    assert!(matches!(n.write("POST", "Shelf/z", &json!({})), Err(Error::Io(ref m)) if m.contains("closed by the client")));
+    // OliviaDB/oliviadb#153: nothing left the process, so it is not an outcome-unknown error.
+    let e = n.write("POST", "Shelf/z", &json!({})).unwrap_err();
+    assert!(matches!(e, Error::Closed), "{e}");
+    assert_eq!(e.kind(), oliviadb::ErrorKind::Unavailable);
+    assert!(!e.outcome_unknown() && e.retryable());
+    assert_eq!(s.requests.load(Ordering::SeqCst), 2, "the request after close() was not sent");
 }
 
 #[test]
@@ -273,4 +313,138 @@ fn a_plain_connection_does_not_reconnect() {
     let e = n.write("POST", "Shelf/x", &json!({})).unwrap_err();
     assert!(matches!(e, Error::Connect(_)), "{e:?}");
     assert_eq!(s.connections.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_request_larger_than_max_frame_is_refused_locally_and_the_connection_goes_on() {
+    // Issue 175: the client sent it, the server closed the connection, and the caller was told
+    // "outcome unknown" (and every other thread lost its connection).
+    let s = Server::with_limits(4096, None, |_| Mode::Json(200));
+    let n = connect(&s);
+    let e = n.write("POST", "Shelf/x", &json!({"memo": "x".repeat(10_000)})).unwrap_err();
+    assert_eq!(e.status(), Some(413), "{e:?}");
+    assert!(!e.outcome_unknown(), "{e:?}");
+    assert_eq!(s.requests.load(Ordering::SeqCst), 0, "nothing was sent");
+    assert!(!n.is_closed());
+    // The shared connection still serves the next request.
+    assert_eq!(n.write("POST", "Shelf/x", &json!({})).unwrap(), (200, json!({"ok": true})));
+}
+
+#[test]
+fn requests_in_flight_stay_within_the_max_streams_of_ready() {
+    // Issue 176: more requests than `max_streams` were sent and the server answered 429 to the
+    // excess, which reached the application.
+    let s = Server::with_limits(1 << 20, Some(2), |_| Mode::Slow);
+    let n = connect(&s);
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            let n = n.clone();
+            std::thread::spawn(move || n.write("POST", "Shelf/x", &json!({})))
+        })
+        .collect();
+    for t in threads {
+        assert_eq!(t.join().unwrap().unwrap().0, 200);
+    }
+    assert!(s.peak.load(Ordering::SeqCst) <= 2, "{} requests in flight at once", s.peak.load(Ordering::SeqCst));
+    assert_eq!(s.requests.load(Ordering::SeqCst), 8);
+}
+
+/// A node that accepts the connection and never answers the handshake (OliviaDB/oliviadb#159,
+/// #106): the connect fails at its limit instead of hanging, and a connector over an HA pair moves
+/// on to the node that answers.
+#[test]
+fn a_node_that_never_answers_the_handshake_is_given_up_at_the_connect_timeout() {
+    // Accepts and says nothing.
+    let mute = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mute_addr = mute.local_addr().unwrap().to_string();
+    let held = std::thread::spawn(move || {
+        let mut keep = vec![];
+        while let Ok((s, _)) = mute.accept() {
+            keep.push(s);
+        }
+    });
+    let t0 = Instant::now();
+    let Err(e) = Native::connect_tcp_timeout(&mute_addr, "token", "k", Duration::from_millis(400)) else { panic!("a mute node connected") };
+    assert!(matches!(e, Error::Connect(_)), "{e:?}");
+    assert!(t0.elapsed() < Duration::from_secs(5), "waited far too long: {:?}", t0.elapsed());
+    // The pair: the mute node first, a live one second.
+    let live = Server::start(|_| Mode::Json(200));
+    let t0 = Instant::now();
+    let n = Native::reconnecting_tcp_timeout(&[&mute_addr, &live.addr], "token", "k", Duration::from_millis(400)).unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    assert_eq!(n.write("POST", "Shelf/x", &json!({})).unwrap().0, 200);
+    // The connection made is not left with the handshake's read limit.
+    n.set_keepalive(None);
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(n.write("POST", "Shelf/y", &json!({})).unwrap().0, 200);
+    assert_eq!(live.connections.load(Ordering::SeqCst), 1, "no reconnect after the idle time");
+    n.close();
+    drop(held);
+}
+
+/// OliviaDB/oliviadb#108: the `std::io::Error` behind a failure to connect is the error's source,
+/// so a caller can read its kind (here a refused connection) and `anyhow`-style reports walk it.
+#[test]
+fn a_refused_connection_keeps_its_io_error_as_the_source() {
+    use std::error::Error as _;
+    let addr = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().to_string()
+    }; // closed again: nothing listens on it
+    let Err(e) = Native::connect_tcp(&addr, "token", "k") else { panic!("nothing listens there") };
+    assert!(matches!(e, Error::Connect(_)), "{e}");
+    let src = e.source().expect("a source");
+    let io = src.source().and_then(|s| s.downcast_ref::<std::io::Error>()).expect("the io::Error");
+    assert_eq!(io.kind(), std::io::ErrorKind::ConnectionRefused);
+    let Error::Connect(c) = &e else { unreachable!() };
+    assert_eq!(c.io_error().map(|x| x.kind()), Some(std::io::ErrorKind::ConnectionRefused));
+    assert!(e.to_string().starts_with("not sent: "), "{e}");
+}
+
+/// OliviaDB/oliviadb#106: a reconnecting client over TLS exists next to `reconnecting_tcp`, and
+/// gives a mute node up at its limit.
+#[cfg(feature = "tls")]
+#[test]
+fn reconnecting_tls_gives_a_mute_node_up_at_the_connect_timeout() {
+    let mute = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = mute.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        let mut keep = vec![];
+        while let Ok((s, _)) = mute.accept() {
+            keep.push(s);
+        }
+    });
+    let t0 = Instant::now();
+    let r = Native::reconnecting_tls_timeout(&[&addr], &oliviadb::native::TlsOptions::default(), "token", "k", Duration::from_millis(300));
+    assert!(matches!(r, Err(Error::Connect(_))), "{:?}", r.err());
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+}
+
+/// OliviaDB/oliviadb#106: failed reconnects are not retried at once, one after another: the wait
+/// before each grows (50 ms, 100 ms, ...), so a node that is down is not hammered.
+#[test]
+fn failed_reconnects_back_off() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    let live = Server::start(|_| Mode::Close);
+    let addr = live.addr.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c2 = calls.clone();
+    let n = Native::reconnecting(move || {
+        if c2.fetch_add(1, Ordering::SeqCst) == 0 {
+            Native::connect_tcp(&addr, "token", "k")
+        } else {
+            Err(Error::Connect("down".to_string().into()))
+        }
+    })
+    .unwrap();
+    let _ = n.admin_report("stats"); // the connection is closed on the request
+    std::thread::sleep(Duration::from_millis(100));
+    let t0 = Instant::now();
+    for _ in 0..3 {
+        assert!(matches!(n.admin_report("stats"), Err(Error::Connect(_))));
+    }
+    // no wait before the first failed connect after the connection ended, then 50 ms, then 100 ms
+    assert!(t0.elapsed() >= Duration::from_millis(145), "no back-off: {:?}", t0.elapsed());
+    assert!(calls.load(Ordering::SeqCst) >= 4);
 }

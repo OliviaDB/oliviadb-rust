@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "oliviadb-derive"
+description = "Derive macro of the oliviadb crate: `#[derive(Node)]` describes a struct as a type of an OliviaDB schema (code-first schemas)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+homepage = "https://olivia-db.com/"
+keywords = ["oliviadb", "schema", "derive"]
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", default-features = false, features = ["derive", "parsing", "printing", "proc-macro"] }

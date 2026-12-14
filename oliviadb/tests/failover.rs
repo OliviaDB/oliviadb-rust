@@ -134,7 +134,7 @@ fn ok_node() -> String {
 }
 
 fn client(nodes: &[&str]) -> Client {
-    Client::builder(nodes.iter().copied()).api_key("k").retries(2).max_retry_wait(Duration::from_millis(200)).build().unwrap()
+    Client::builder(nodes.iter().copied()).api_key("k").retries(2).retry_for(Duration::ZERO).max_retry_wait(Duration::from_millis(200)).build().unwrap()
 }
 
 /// A URL where nothing listens (a port bound and released).
@@ -355,4 +355,62 @@ fn refusals_have_a_kind_and_their_problem_members() {
     let e = client(&[&a.url]).txn(&[]).unwrap_err();
     assert!(e.is_conflict() && e.limit().is_none() && e.index().is_none(), "{e:?}");
     assert_eq!(e.problem().unwrap().detail, "d");
+}
+
+/// OliviaDB/oliviadb#158: the retry budget is a time as well as a count. A failover takes seconds
+/// (5.7 s measured with the server's defaults): the node that is promoted answers 503 until then,
+/// and a client with the default count (3 rounds) gave up before it did. Here the promotion
+/// takes 2.5 s and the first node is down.
+#[test]
+fn the_retry_budget_covers_the_time_a_failover_takes() {
+    let t0 = std::time::Instant::now();
+    let promoted = Stub::start(move |_, _| {
+        if t0.elapsed() < Duration::from_millis(2500) {
+            Act::Answer(503, vec![("retry-after", "1".into())], problem(503, "unavailable", true))
+        } else {
+            Act::Answer(200, vec![], ok_node())
+        }
+    });
+    let nodes = [dead_url(), promoted.url.clone()];
+    // The count alone (1 round of the 2 nodes) gives up first.
+    let count_only = Client::builder(nodes.iter().map(String::as_str)).api_key("k").retries(1).retry_for(Duration::ZERO).build().unwrap();
+    assert!(count_only.agg_get(&AggPath::new("Shelf").key(["s1"]), None).is_err());
+    // The default time budget goes on until the promoted node answers.
+    let c = Client::builder(nodes.iter().map(String::as_str)).api_key("k").retries(1).build().unwrap();
+    let n = c.agg_get(&AggPath::new("Shelf").key(["s1"]), None).unwrap();
+    assert_eq!(n.version, Some(Version(5)));
+    assert!(t0.elapsed() >= Duration::from_millis(2400), "{:?}", t0.elapsed());
+}
+
+// OliviaDB/oliviadb#111: `on_retry` hears each time the client sends a request again, with the
+// attempt that failed, why, and the wait; the call itself is still one `on_request` event.
+#[test]
+fn the_retry_hook_hears_each_resend_and_the_request_hook_hears_one_call() {
+    use std::sync::{Arc, Mutex};
+    let a = Stub::start(|n, _| {
+        if n < 2 {
+            Act::Answer(503, vec![("retry-after", "0".into())], problem(503, "unavailable", true))
+        } else {
+            Act::Answer(200, vec![], r#"{"results":[],"version":3,"attempts":1}"#.into())
+        }
+    });
+    type Seen = Arc<Mutex<Vec<(usize, Option<u16>, String)>>>;
+    let retries: Seen = Default::default();
+    let calls: Arc<Mutex<usize>> = Default::default();
+    let (r2, c2) = (retries.clone(), calls.clone());
+    let c = Client::builder([a.url.as_str()])
+        .api_key("k")
+        .retries(5)
+        .retry_for(Duration::ZERO)
+        .max_retry_wait(Duration::from_millis(50))
+        .on_retry(move |e| r2.lock().unwrap().push((e.attempt, e.error.status(), e.path.to_string())))
+        .on_request(move |_| *c2.lock().unwrap() += 1)
+        .build()
+        .unwrap();
+    assert_eq!(c.txn(&[]).unwrap().version, Version(3));
+    assert_eq!(a.count(), 3);
+    let r = retries.lock().unwrap().clone();
+    assert_eq!(r.iter().map(|x| (x.0, x.1)).collect::<Vec<_>>(), [(1, Some(503)), (2, Some(503))]);
+    assert!(r.iter().all(|x| x.2.contains("/v1/txn")), "{r:?}");
+    assert_eq!(*calls.lock().unwrap(), 1, "the retries of one call are one request event");
 }

@@ -14,6 +14,7 @@
 //!   failed after it may have been sent is sent again only when it is a read.
 
 use crate::error::{Error, Problem, Result};
+use crate::trace::{self, Protocol, RequestEvent, RequestHook, RetryEvent, RetryHook, Traceparent};
 use crate::typed::Transport;
 use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -45,8 +46,11 @@ struct Inner {
     cur: AtomicUsize,
     auth: String,
     retries: u32,
+    retry_for: Duration,
     max_wait: Duration,
-    traceparent: Option<String>,
+    traceparent: Option<Traceparent>,
+    on_request: Option<RequestHook>,
+    on_retry: Option<RetryHook>,
     agent: ureq::Agent,
     stream_agent: ureq::Agent,
 }
@@ -60,8 +64,11 @@ pub struct Builder {
     connect_timeout: Duration,
     stream_idle: Duration,
     retries: u32,
+    retry_for: Duration,
     max_wait: Duration,
-    traceparent: Option<String>,
+    traceparent: Option<Traceparent>,
+    on_request: Option<RequestHook>,
+    on_retry: Option<RetryHook>,
 }
 
 impl Builder {
@@ -116,6 +123,16 @@ impl Builder {
         self
     }
 
+    /// How long a request that was not done is tried again at least (default 15 s): a failover
+    /// takes about `t_fail + t_lease + margin`, 5.5 s with the server's defaults and 5.7 s
+    /// measured (`ha.md`), longer than three rounds of retries. A request is tried again while
+    /// either this time or the count of [`Builder::retries`] is not used up, whichever ends
+    /// later; `Duration::ZERO` leaves the count alone.
+    pub fn retry_for(mut self, d: Duration) -> Self {
+        self.retry_for = d;
+        self
+    }
+
     /// The longest wait between two tries (default 30 s), whatever `Retry-After` says.
     pub fn max_retry_wait(mut self, d: Duration) -> Self {
         self.max_wait = d;
@@ -124,7 +141,31 @@ impl Builder {
 
     /// A W3C `traceparent` sent with every request (the server echoes it and logs it).
     pub fn traceparent(mut self, t: &str) -> Self {
-        self.traceparent = Some(t.to_string());
+        self.traceparent = Some(Traceparent::fixed(t));
+        self
+    }
+
+    /// A `traceparent` asked for of each request: the current span's context of a tracer
+    /// (`None`: that request carries none), so that the server's spans are children of the
+    /// caller's (OliviaDB/oliviadb#111, [`crate::trace`]).
+    pub fn traceparent_with(mut self, f: impl Fn() -> Option<String> + Send + Sync + 'static) -> Self {
+        self.traceparent = Some(Traceparent::from_fn(f));
+        self
+    }
+
+    /// A hook told of each call when it ends (method, path, status, duration, the `traceparent`
+    /// sent, the error): for logs, metrics and spans. Retries inside one call are one event. Called
+    /// again it adds a listener: each hears every request, in the order added.
+    pub fn on_request(mut self, f: impl for<'a> Fn(&RequestEvent<'a>) + Send + Sync + 'static) -> Self {
+        self.on_request = Some(trace::chain(self.on_request.take(), Arc::new(f)));
+        self
+    }
+
+    /// A hook told each time the client sends a request again (a node answered `retryable`, a node
+    /// could not be reached, a read lost its connection), with the attempt, the reason and the wait
+    /// (OliviaDB/oliviadb#111). Called again it adds a listener.
+    pub fn on_retry(mut self, f: impl for<'a> Fn(&RetryEvent<'a>) + Send + Sync + 'static) -> Self {
+        self.on_retry = Some(trace::chain_retry(self.on_retry.take(), Arc::new(f)));
         self
     }
 
@@ -174,8 +215,11 @@ impl Builder {
                 cur: AtomicUsize::new(0),
                 auth,
                 retries: self.retries,
+                retry_for: self.retry_for,
                 max_wait: self.max_wait,
                 traceparent: self.traceparent,
+                on_request: self.on_request,
+                on_retry: self.on_retry,
                 agent,
                 stream_agent,
             }),
@@ -211,15 +255,18 @@ enum Try<R> {
     Again(u16, String, Option<f64>, Option<String>),
 }
 
+/// Bodies above this size are sent after the server's `100 Continue` (or its refusal).
+const EXPECT_CONTINUE_BYTES: usize = 64 * 1024;
+
 fn classify(e: ureq::Error) -> Error {
     use ureq::Error as U;
     match e {
-        U::HostNotFound | U::ConnectionFailed | U::BadUri(_) => Error::Connect(e.to_string()),
-        U::Timeout(t) if matches!(t, ureq::Timeout::Resolve | ureq::Timeout::Connect) => Error::Connect(format!("timeout: {t}")),
-        U::Io(ref io) if matches!(io.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::NotFound) => {
-            Error::Connect(e.to_string())
+        U::HostNotFound | U::ConnectionFailed | U::BadUri(_) => Error::connect(e.to_string()),
+        U::Timeout(t) if matches!(t, ureq::Timeout::Resolve | ureq::Timeout::Connect) => Error::connect(format!("timeout: {t}")),
+        U::Io(io) if matches!(io.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::NotFound) => {
+            Error::connect(io)
         }
-        other => Error::Io(other.to_string()),
+        other => Error::io(other.to_string()),
     }
 }
 
@@ -239,8 +286,11 @@ impl Client {
             connect_timeout: Duration::from_secs(5),
             stream_idle: Duration::from_secs(60),
             retries: 3,
+            retry_for: Duration::from_secs(15),
             max_wait: Duration::from_secs(30),
             traceparent: None,
+            on_request: None,
+            on_retry: None,
         }
     }
 
@@ -260,20 +310,29 @@ impl Client {
         &self.inner.nodes[self.inner.cur.load(Ordering::Relaxed) % self.inner.nodes.len()]
     }
 
-    fn request(&self, agent: &ureq::Agent, node: &str, r: &Req, extra: &[(&'static str, String)]) -> Result<ureq::http::Response<ureq::Body>> {
+    fn request(&self, agent: &ureq::Agent, node: &str, r: &Req, tp: Option<&str>) -> Result<ureq::http::Response<ureq::Body>> {
         let mut b = ureq::http::Request::builder()
             .method(r.method)
             .uri(format!("{node}{}", r.path))
             .header("authorization", &self.inner.auth)
             .header("user-agent", concat!("oliviadb-rust/", env!("CARGO_PKG_VERSION")));
-        if let Some(t) = &self.inner.traceparent {
+        if let Some(t) = tp {
             b = b.header("traceparent", t);
         }
-        for (k, v) in r.headers.iter().chain(extra) {
+        for (k, v) in &r.headers {
             b = b.header(*k, v);
         }
         let resp = match &r.body {
-            Some(body) => agent.run(b.header("content-type", "application/json").body(body.clone()).map_err(|e| Error::Config(e.to_string()))?),
+            Some(body) => {
+                // A large body waits for the server's go-ahead (RFC 9110, 10.1.1): a server that
+                // refuses it (413, a body limit) answers instead, and that answer is read. Sent
+                // blind, the server's close shows up as a reset of the send, and "the request may
+                // have been applied" would be reported for a request that was refused.
+                if body.len() > EXPECT_CONTINUE_BYTES {
+                    b = b.header("expect", "100-continue");
+                }
+                agent.run(b.header("content-type", "application/json").body(body.clone()).map_err(|e| Error::Config(e.to_string()))?)
+            }
             None => agent.run(b.body(()).map_err(|e| Error::Config(e.to_string()))?),
         };
         resp.map_err(classify)
@@ -284,41 +343,52 @@ impl Client {
     fn with_retries<R>(&self, r: &Req, mut once: impl FnMut(&str) -> Result<Try<R>>) -> Result<(u16, R)> {
         let n = self.inner.nodes.len();
         let budget = self.inner.retries as usize * n;
+        let deadline = std::time::Instant::now() + self.inner.retry_for;
         let mut attempt = 0usize;
+        // Failing over takes seconds: a count of attempts alone gave up before it was done.
+        let spent = |attempt: usize| attempt >= budget && std::time::Instant::now() >= deadline;
         loop {
             let cur = self.inner.cur.load(Ordering::Relaxed) % n;
             let node = &self.inner.nodes[cur];
             let failed = match once(node) {
                 Ok(Try::Done(status, v)) => return Ok((status, v)),
                 Ok(Try::Again(status, body, after, primary)) => {
-                    if attempt >= budget {
+                    if spent(attempt) {
                         return Err(Error::Api(Problem::from_response(status, &body)));
                     }
                     let next = primary.as_deref().map(|p| p.trim_end_matches('/')).and_then(|p| self.inner.nodes.iter().position(|x| x == p));
                     let next = next.unwrap_or((cur + 1) % n);
-                    Some((next, after.unwrap_or(1.0)))
+                    (next, after.unwrap_or(1.0), Error::Api(Problem::from_response(status, &body)))
                 }
                 Err(e @ Error::Connect(_)) => {
-                    if attempt >= budget {
+                    if spent(attempt) {
                         return Err(e);
                     }
-                    Some(((cur + 1) % n, 0.2))
+                    ((cur + 1) % n, 0.2, e)
                 }
                 Err(e @ Error::Io(_)) if r.read => {
-                    if attempt >= budget {
+                    if spent(attempt) {
                         return Err(e);
                     }
-                    Some(((cur + 1) % n, 0.2))
+                    ((cur + 1) % n, 0.2, e)
                 }
                 Err(e) => return Err(e),
             };
-            let (next, wait) = failed.unwrap();
+            let (next, wait, why) = failed;
             attempt += 1;
             // Another node is tried at once; the same node (or the first again after a
             // round of all) after the wait, longer each round.
-            if next == cur || attempt % n == 0 {
-                let secs = (wait * (attempt / n).max(1) as f64).min(self.inner.max_wait.as_secs_f64());
-                std::thread::sleep(Duration::from_secs_f64(secs.max(0.0)));
+            let pause = if next == cur || attempt.is_multiple_of(n) {
+                Duration::from_secs_f64((wait * (attempt / n).max(1) as f64).min(self.inner.max_wait.as_secs_f64()).max(0.0))
+            } else {
+                Duration::ZERO
+            };
+            if let Some(h) = &self.inner.on_retry {
+                let ev = RetryEvent { protocol: Protocol::Http, method: r.method, path: &r.path, attempt, error: &why, wait: pause };
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(&ev)));
+            }
+            if !pause.is_zero() {
+                std::thread::sleep(pause);
             }
             let _ = self.inner.cur.compare_exchange(cur, next, Ordering::Relaxed, Ordering::Relaxed);
         }
@@ -326,13 +396,30 @@ impl Client {
 
     /// Send a request with retries and failover: the final status and body.
     pub(crate) fn execute(&self, r: &Req) -> Result<(u16, String)> {
+        let tp = self.inner.traceparent.as_ref().and_then(Traceparent::get);
+        let t0 = std::time::Instant::now();
+        let out = self.execute_with(r, tp.as_deref());
+        if self.inner.on_request.is_some() {
+            let (status, error) = match &out {
+                Ok((s, _)) => (*s, None),
+                Err(e) => (e.status().unwrap_or(0), Some(e)),
+            };
+            trace::emit(
+                &self.inner.on_request,
+                &RequestEvent { protocol: Protocol::Http, method: r.method, path: &r.path, status, duration: t0.elapsed(), traceparent: tp.as_deref(), error },
+            );
+        }
+        out
+    }
+
+    fn execute_with(&self, r: &Req, tp: Option<&str>) -> Result<(u16, String)> {
         self.with_retries(r, |node| {
-            let resp = self.request(&self.inner.agent, node, r, &[])?;
+            let resp = self.request(&self.inner.agent, node, r, tp)?;
             let status = resp.status().as_u16();
             let after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<f64>().ok());
             let primary = resp.headers().get("oliviadb-primary").and_then(|v| v.to_str().ok()).map(String::from);
             let body =
-                resp.into_body().read_to_string().map_err(|e| if r.read { Error::Io(e.to_string()) } else { Error::Io(format!("reading the answer: {e}")) })?;
+                resp.into_body().read_to_string().map_err(|e| if r.read { Error::io(e.to_string()) } else { Error::io(format!("reading the answer: {e}")) })?;
             if status >= 400 && Problem::from_response(status, &body).retryable {
                 let primary = primary.or_else(|| Problem::from_response(status, &body).primary().map(String::from));
                 return Ok(Try::Again(status, body, after, primary));
@@ -354,8 +441,9 @@ impl Client {
         if let Some(id) = last_event_id {
             r.headers.push(("last-event-id", id.to_string()));
         }
+        let tp = self.inner.traceparent.as_ref().and_then(Traceparent::get);
         let (_, reader) = self.with_retries(&r, |node| {
-            let resp = self.request(&self.inner.stream_agent, node, &r, &[])?;
+            let resp = self.request(&self.inner.stream_agent, node, &r, tp.as_deref())?;
             let status = resp.status().as_u16();
             if (200..300).contains(&status) {
                 let reader: Box<dyn Read + Send> = Box::new(resp.into_body().into_reader());

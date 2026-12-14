@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# A release from a tag vX.Y.Z: the crate packages (`cargo package`: oliviadb, oliviadb-dli) with checksums and an
+# A release from a tag vX.Y.Z: the crate packages (`cargo package`: oliviadb-derive, oliviadb, oliviadb-dli) with checksums and an
 # SPDX SBOM on a GitHub Release whose notes are the CHANGELOG section, and the crates on
 # crates.io by trusted publishing (OIDC, no token) when vars.OLIVIADB_CRATES_PUBLISH=true
 # (the crates' owner configures trusted publishing on crates.io for each first).
@@ -21,7 +21,7 @@ jobs:
           persist-credentials: false
       - name: Package
         run: |
-          cargo package --locked -p oliviadb -p oliviadb-dli
+          cargo package --locked -p oliviadb-derive -p oliviadb -p oliviadb-dli
           mkdir -p dist && cp target/package/*.crate dist/
       - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
@@ -50,5 +50,8 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
+          # oliviadb-derive first: oliviadb depends on it (default feature `derive`), and
+          # crates.io resolves that dependency from its index when oliviadb is published.
+          cargo publish --locked -p oliviadb-derive
           cargo publish --locked -p oliviadb
           cargo publish --locked -p oliviadb-dli

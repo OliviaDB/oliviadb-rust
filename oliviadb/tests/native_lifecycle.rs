@@ -154,7 +154,9 @@ fn close_ends_the_connection_for_every_handle() {
     assert_eq!(next(&rx), Seen::Eof);
     assert!(a.is_closed());
     let e = a.write("POST", "Shelf/x", &json!({})).unwrap_err();
-    assert!(matches!(e, oliviadb::Error::Io(ref m) if m.contains("closed by the client")), "{e}");
+    // OliviaDB/oliviadb#153: not sent, so not "outcome unknown".
+    assert!(matches!(e, oliviadb::Error::Closed), "{e}");
+    assert!(!e.outcome_unknown());
 }
 
 #[test]
@@ -187,4 +189,35 @@ fn a_request_on_a_connection_the_server_closed_fails() {
     let r = done.recv_timeout(LIMIT).expect("a request on a closed connection must not wait");
     // The request never left the client: not sent (Connect), so sending it again is safe.
     assert!(matches!(r, Err(oliviadb::Error::Connect(ref m)) if m.contains("closed")), "{r:?}");
+}
+
+/// OliviaDB/oliviadb#106, part 2: a connector that is slow (a node that takes its time to
+/// answer) must not stop other callers of the same client that do not need a new connection:
+/// the current connection is replaced after the connect, not locked while it runs.
+#[test]
+fn a_slow_reconnect_does_not_hold_the_lock_of_the_connection() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let (first, _rx1) = server(true);
+    let (second, _rx2) = server(false);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c2 = calls.clone();
+    let native = Native::reconnecting(move || {
+        if c2.fetch_add(1, Ordering::SeqCst) == 0 {
+            Native::connect_tcp(&first, "token", "k")
+        } else {
+            std::thread::sleep(Duration::from_millis(1500));
+            Native::connect_tcp(&second, "token", "k")
+        }
+    })
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(300)); // the first connection has ended
+    let n2 = native.clone();
+    let t = std::thread::spawn(move || n2.admin_report("stats"));
+    std::thread::sleep(Duration::from_millis(300)); // the reconnect is under way
+    let t0 = Instant::now();
+    let _ = native.layout_fields("sha256:none");
+    assert!(t0.elapsed() < Duration::from_millis(500), "a caller waited {:?} for another's connect", t0.elapsed());
+    assert_eq!(t.join().unwrap().unwrap().0, 200);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }

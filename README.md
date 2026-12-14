@@ -8,7 +8,7 @@
   <a href="https://github.com/OliviaDB/oliviadb-rust/releases"><img alt="Release" src="https://img.shields.io/github/v/release/OliviaDB/oliviadb-rust?include_prereleases&sort=semver"></a>
   <a href="LICENSE"><img alt="Licence: Apache-2.0" src="https://img.shields.io/badge/licence-Apache--2.0-blue"></a>
   <a href="https://docs.olivia-db.com/"><img alt="Docs" src="https://img.shields.io/badge/docs-docs.olivia--db.com-informational"></a>
-  <img alt="MSRV 1.85" src="https://img.shields.io/badge/MSRV-1.85-orange">
+  <img alt="MSRV 1.88" src="https://img.shields.io/badge/MSRV-1.88-orange">
 </p>
 
 <p align="center">
@@ -112,6 +112,43 @@ oliviadb schema client bank.olv --lang rust --profile teller --out bank-teller-c
 The crate depends on `oliviadb` (this SDK) with `serde`/`serde_json`; `Client::connect(url,
 token)`, or `Client::new(oliviadb_client)` for several nodes and other settings. Any
 `Transport` of your own works too (`default-features = false` drops `ureq`).
+
+## Testing
+
+With the feature `testing`, `oliviadb::testing::OliviaDbContainer` runs the server with your schema and keys in
+a Docker container (the `docker` command, no other crate): `http`, `connect`, `restart_with`, `cli`,
+restart-free `fresh_tenant` and NDJSON fixtures. Three ways to a server in a test (the core's
+[testing page](https://olivia-db.com/testing/) has the details):
+
+```rust
+use oliviadb::testing::OliviaDbContainer;
+
+// 1. A container: data survives restart_with(...), for tests of a schema's evolution.
+let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.5.0").schema("ledger.olv");
+db.add_key("teller")?;
+db.start()?;
+
+// 2. An ephemeral container (server 0.5.0 or newer): the store is a temporary directory, no syncs,
+//    thrown away when the server ends. restart_with is refused.
+let mut fast = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.5.0").schema("ledger.olv").ephemeral();
+fast.add_key("teller")?;
+fast.start()?;
+```
+
+3. **In process:** the crate `oliviadb-embedded` runs the server's handlers for a schema in the test's own
+   process (no Docker, no socket; its own tenant per test, NDJSON fixtures):
+
+   ```toml
+   [dev-dependencies]
+   oliviadb-embedded = "0.5"
+   ```
+
+   ```rust
+   let e = oliviadb_embedded::Embedded::open(include_str!("ledger.olv"))?;
+   let s = e.fresh_tenant("svc");
+   s.load_ndjson(include_str!("fixtures/accounts.ndjson"))?;
+   let a = s.get("/v1/aggregates/Account/A1")?;
+   ```
 
 ## Checks
 

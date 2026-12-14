@@ -109,7 +109,7 @@ impl Iterator for EventStream {
             if self.reader.is_none() {
                 if self.max_reconnects.is_some_and(|m| self.reconnects > m) {
                     self.reconnects = 0;
-                    return Some(Err(Error::Io(format!("{}: the stream ended {} times without an event", self.path, self.max_reconnects.unwrap_or(0) + 1))));
+                    return Some(Err(Error::io(format!("{}: the stream ended {} times without an event", self.path, self.max_reconnects.unwrap_or(0) + 1))));
                 }
                 // A fresh connection: what was buffered of the old one is not an event.
                 self.lines = Lines::default();

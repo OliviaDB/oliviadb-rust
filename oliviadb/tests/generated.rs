@@ -61,19 +61,25 @@ fn generated_client_on_this_sdk() {
     std::fs::write(
         dir.join("runner/Cargo.toml"),
         format!(
-            "[package]\nname = \"runner\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[workspace]\n\n[dependencies]\nsdk-sdk = {{ path = \"../client\" }}\noliviadb = {{ path = {:?} }}\n",
+            "[package]\nname = \"runner\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[workspace]\n\n[dependencies]\nsdk-sdk = {{ path = \"../client\" }}\noliviadb = {{ path = {:?}, features = [\"async-tls\"] }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"time\", \"sync\", \"net\", \"io-util\"] }}\n",
             sdk.display().to_string()
         ),
     )
     .unwrap();
     std::fs::copy(here.join("tests/generated/sdk_main.rs"), dir.join("runner/src/main.rs")).unwrap();
+    std::fs::copy(here.join("tests/generated/async_load.rs"), dir.join("runner/src/bin/async_load.rs")).unwrap();
     std::fs::copy(here.join("tests/generated/bad_patch.rs"), dir.join("runner/src/bin/bad.rs")).unwrap();
+    std::fs::copy(here.join("tests/generated/bad_put.rs"), dir.join("runner/src/bin/bad_put.rs")).unwrap();
     let target = here.join("../target/generated-clients");
     let r = dir.join("runner");
     ok(&cargo(&r, &target, &["clippy", "--bin", "runner", "--", "-D", "warnings"]), "cargo clippy (generated client)");
+    ok(&cargo(&r, &target, &["clippy", "--bin", "async_load", "--", "-D", "warnings"]), "cargo clippy (generated client, async)");
     let o = cargo(&r, &target, &["check", "--bin", "bad"]);
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(!o.status.success() && err.contains("set_title"), "bad_patch.rs must not compile:\n{err}");
+    let o = cargo(&r, &target, &["check", "--bin", "bad_put"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && err.contains("CanPut"), "bad_put.rs must not compile:\n{err}");
     ok(&cargo(&r, &target, &["build", "--bin", "runner"]), "cargo build (generated client)");
     let o = Command::new(target.join("debug/runner"))
         .env("OLIVIADB_URL", url)
@@ -83,5 +89,21 @@ fn generated_client_on_this_sdk() {
         .output()
         .unwrap();
     ok(&o, "the generated client's program");
+    // OliviaDB/oliviadb#105: 1000 concurrent typed async calls, two workers, a dead blocking pool.
+    ok(&cargo(&r, &target, &["build", "--bin", "async_load"]), "cargo build (generated client, async)");
+    if let Some(addr) = env("OLIVIADB_NATIVE_ADDR") {
+        let o = Command::new(target.join("debug/async_load"))
+            .env("OLIVIADB_NATIVE_ADDR", addr)
+            .env("OLIVIADB_NATIVE_TLS", env("OLIVIADB_NATIVE_TLS").unwrap_or_default())
+            .env("OLIVIADB_KEY", env("OLIVIADB_API_KEY").unwrap())
+            .env("OLIVIADB_CA_FILE", env("OLIVIADB_CA_FILE").unwrap_or_default())
+            .env("OLIVIADB_TAG", &tag)
+            .output()
+            .unwrap();
+        ok(&o, "the async load program");
+    } else {
+        assert!(env("OLIVIADB_REQUIRE_SERVER").as_deref() != Some("1"), "OLIVIADB_REQUIRE_SERVER=1 without OLIVIADB_NATIVE_ADDR");
+        eprintln!("OLIVIADB_NATIVE_ADDR not set: the async load test is NOT run");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

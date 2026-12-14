@@ -63,6 +63,32 @@ fn tls_handshake_checks_the_chain_and_the_name() {
 }
 
 #[test]
+fn a_tree_read_that_each_cuts_carries_its_next() {
+    // Core issue 84: the last ROWS frame sets flag bit 5 and carries the cut listings (spec
+    // native-protocol.md section 6); a client that did not read it failed with P13.
+    let Some((n, c)) = clients() else { return };
+    let shelf = AggPath::new("Shelf").key([format!("c{}", std::process::id())]);
+    c.agg_insert(&shelf, json!({"label": "Cut shelf", "count": 1}), None).unwrap();
+    for i in 1..=3 {
+        c.agg_insert(&shelf.clone().child("Log"), json!({"note": format!("note {i}")}), None).unwrap();
+    }
+    c.agg_insert(&shelf.clone().child("Book").key(["1"]), json!({"title": "Book", "price": "1.00"}), None).unwrap();
+    let listing = format!("{}/Log", shelf.as_str());
+    let rows = n.get(shelf.as_str(), &[("tree", "true"), ("each", "2")]).unwrap();
+    assert_eq!(rows.cuts.keys().collect::<Vec<_>>(), [&listing]);
+    let v = rows.to_json(false).unwrap();
+    assert_eq!(v["children"]["Log"].as_array().unwrap().len(), 2, "{v}");
+    assert_eq!(v["next"], json!({ listing.clone(): rows.cuts[&listing] }));
+    // The next continues the listing: the third note.
+    let rest = n.get(&listing, &[("limit", "10"), ("after", &rows.cuts[&listing])]).unwrap();
+    let notes: Vec<String> = rest.nodes().map(|x| x.unwrap().segment().unwrap().to_string()).collect();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    // No cut: the bit is clear and there is no next.
+    let whole = n.get(shelf.as_str(), &[("tree", "true"), ("each", "3")]).unwrap();
+    assert!(whole.cuts.is_empty() && whole.to_json(false).unwrap().get("next").is_none());
+}
+
+#[test]
 fn rows_are_the_http_answer_and_fields_read_without_json() {
     let Some((n, c)) = clients() else { return };
     let s = format!("n{}", std::process::id());
@@ -74,7 +100,11 @@ fn rows_are_the_http_answer_and_fields_read_without_json() {
     c.agg_insert(&shelf.clone().child("Log"), json!({"note": "first note"}), None).unwrap();
     // A tree read: the rows are the HTTP answer.
     let rows = n.get(shelf.as_str(), &[("tree", "true")]).unwrap();
-    assert_eq!(rows.to_json(false).unwrap(), c.agg_tree(&shelf, None).unwrap());
+    let native = rows.to_json(false).unwrap();
+    // Read the HTTP answer at the same version: other tests write to the server in parallel,
+    // and a later read would carry a newer version.
+    let at: oliviadb::Version = serde_json::from_value(native["version"].clone()).unwrap();
+    assert_eq!(native, c.agg_tree(&shelf, Some(at)).unwrap());
     // Typed accessors, from the frame's bytes.
     let mut prices = vec![];
     for node in rows.nodes() {

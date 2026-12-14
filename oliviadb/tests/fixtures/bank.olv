@@ -1,0 +1,30 @@
+schema bank version 1
+
+aggregate Customer {
+  key id: string(12)
+  1 name: string(80) pii(name) "Full name"
+  2 email: string(120)
+  3 joined: date
+  child Account [number: string(20)] unique {
+    1 currency: string(3)
+    2 balance: decimal(18,2)
+    3 status: enum { open = "O", closed = "C" }
+    child Txn [posted: timestamp desc, seq: int32] duplicate {
+      1 amount: decimal(18,2)
+    }
+  }
+  child Note ordered {
+    1 text: text
+  }
+}
+
+index customer_by_email on Customer(email) unique
+
+profile app for service "bank-app" {
+  consistency strong
+  txn scope cross max 4 records
+  get Customer/{id}/**
+  list Customer limit 100
+  insert Customer
+  lookup customer_by_email -> Customer
+}

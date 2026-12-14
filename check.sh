@@ -17,12 +17,24 @@ python3 -m unittest tools/test_free_port.py  # the test server's port (tools/fre
 export OLIVIADB_REQUIRE_SERVER=1
 step "DL/I library"
 . tools/dli-lib.sh
+step "conformance copy"
+echo "a5f3a98c3e850844ebdcadcb2f57cc93e31169f68e330550d53745d89b77b8b8  oliviadb/tests/conformance/value-text.json" | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
 step tests
 cargo test --locked --no-fail-fast
+cargo test --locked -p oliviadb --features async --test async_db
+cargo test --locked -p oliviadb --features async --doc
+cargo test --locked -p oliviadb --features async-tls --test native_async --test native_async_live
+cargo test --locked -p oliviadb --features testing --lib testing
+cargo test --locked -p oliviadb --features async-tls,tracing --test tracing_hook
+cargo test --locked -p oliviadb --features testing --test testing_container  # needs OLIVIADB_IMAGE and docker, else skips
 step "native example"
 cargo run --locked -p oliviadb --example native_shelf
 step clippy
 cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --all-targets -p oliviadb --features async -- -D warnings
+cargo clippy --locked --all-targets -p oliviadb --features async-tls -- -D warnings
+cargo clippy --locked --all-targets -p oliviadb --features testing -- -D warnings
+cargo clippy --locked --all-targets -p oliviadb --features async-tls,tracing -- -D warnings
 cargo clippy --locked --no-default-features -p oliviadb -- -D warnings
 step rustfmt
 cargo fmt --check

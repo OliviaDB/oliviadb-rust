@@ -7,11 +7,116 @@ server releases).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-14
+
 ### Breaking
 
-- `agg_erase_subject(aggregate, subject, request_state)` takes the `request_state` of the
-  confirmation flow: erasing a data subject needs another admin principal's confirmation (the first
-  call, with `None`, answers 202 with the state to send back), as `erase_subject` does.
+- `Error::Connect` and `Error::Io` hold a `Cause` instead of a `String`: its `Display` and `Deref<Target = str>`
+  are the same text, and `Error::source()` returns the underlying `std::io::Error` (`Cause::io_error()`).
+  Migration: update pattern matches that bind the `String` to bind a `Cause` (`&*cause`, `cause.to_string()`);
+  `Error::connect(..)` and `Error::io(..)` accept a string or `io::Error`. Refs OliviaDB/oliviadb#108.
+- A unique `lookup` returns `Option<LookupHit<R>>` (path, record, root) instead of `Option<R>`. Migration: read
+  `hit.root` (or `hit.record`) where the root was used. Refs OliviaDB/oliviadb#150.
+- `agg_erase_subject(aggregate, subject, request_state)` requires a second admin principal's confirmation (the
+  first call with `None` answers 202 with the `request_state` to send back), matching `erase_subject`. Migration:
+  pass `None` first, then pass the returned `request_state` after another admin confirms.
+- `Error`, `ErrorKind`, and `dsl::Op` are `#[non_exhaustive]`. Migration: add a wildcard arm (`_ =>`) to
+  exhaustive matches. `Op::Unknown` represents an operation sent by a newer server instead of failing decode,
+  `Error::source()` returns the server's `Problem` for `Error::Api` (now `Display` and `std::error::Error`),
+  and poisoned native connection locks recover via `PoisonError::into_inner`. Refs OliviaDB/oliviadb#108.
+- Regenerate typed code with the 0.5.0 generator (`oliviadb codegen --lang rust`).
+
+### Added
+
+- Async native protocol and thread-free typed futures (feature `async`; TLS via `async-tls` with `tokio-rustls`;
+  Refs OliviaDB/oliviadb#105): `native::AsyncNative` (`async fn` requests returning `Rows`, `AsyncChanges`
+  `futures_core::Stream`, `CANCEL` on future/stream drop, reconnecting with `tokio::time::sleep` back-off,
+  `AsyncNative::layout_fields`), `AsyncDb::native(AsyncNative)` / `dsl::AsyncConn`, and `send_async()` on every
+  `Db` request builder plus `Db::update_async`, `Db::txn_async` (with `t.get_async(..)`), `Watch::stream_async` /
+  `ChangeStream::next_async`, and `List::stream_async` running directly on the tokio runtime without holding a
+  blocking-pool thread (`AsyncDb::run` remains available for HTTP on tokio's blocking pool; Refs
+  OliviaDB/oliviadb#104, #105).
+- Observability, lifecycle hooks, OpenTelemetry, and `tracing` (module `trace`; Refs OliviaDB/oliviadb#111):
+  - `Builder::traceparent_with` (per-request W3C `traceparent` callback), `new_traceparent(sampled)`,
+    `Builder::on_request` (chaining multiple listeners via `trace::chain`), `Native::observe` / `add_listener`,
+    `AsyncNative::observe` / `add_listener`, `RequestEvent::path_template()` / `trace::path_template(path)`, and
+    `RequestEvent::outcome_unknown()`.
+  - `Builder::on_retry` (`RetryEvent`) and `Native::on_reconnect` / `AsyncNative::on_reconnect`
+    (`ReconnectEvent`).
+  - Feature `opentelemetry`: `trace::otel_traceparent()` reading the active OpenTelemetry span context.
+  - Feature `tracing`: `trace::tracing_hook()`, `tracing_retry_hook()`, and `tracing_reconnect_hook()` emitting
+    `tracing` events on target `oliviadb` with key-free path templates.
+- `oliviadb::testing::OliviaDbContainer` (feature `testing`): Docker-backed test server with per-principal keys,
+  TLS certificates, `restart_with(schema)` preserving ports/keys/data, `cli(...)`, and automatic cleanup on drop
+  (skips when no image is available unless `OLIVIADB_REQUIRE_IMAGE=1`). Refs OliviaDB/oliviadb#119.
+- Client-side constraint validation on writes: generated `New*` and `*Patch` types carry schema field limits
+  (`string(n)` UTF-8 bytes, `decimal(p,s)`, integer ranges, `bytes(n)`), checked by `NewNode::validate()` before
+  sending and returning `ErrorKind::InvalidRequest` with `Error::field()`. Refs OliviaDB/oliviadb#120.
+- Optional fields: native protocol descriptor `presence` section (absent fields decode as `null`), generated
+  `Option<T>` models and `New` types, and `clear_x()` on patches. Refs OliviaDB/oliviadb#148.
+- Code-first schemas: `#[derive(oliviadb::Node)]` (new crate `oliviadb-derive`, feature `derive`) and
+  `oliviadb::schema` emit `.olv` text; `schema::cli::run` and `schema::build::emit` write and plan it with
+  `oliviadb schema plan`; `Schema::deploy_dev` provides opt-in (`OLIVIADB_DEV_AUTO_DEPLOY=1`) dev-only deploy
+  refusing incompatible changes.
+- Typed queries beyond keys (`native-protocol.md` 4.5, 4.6): `List::where_` and `List::count` with generated
+  `…Where` (`CanFilter`), and `Lookup::from/to/prefix/after/limit/page/count` on non-unique indexes
+  (`Index::name_range(..)`, `LookupPage`). Refs OliviaDB/oliviadb#114.
+- `Db::get_many(paths).send()` (`POST /v1/aggregates:batchGet`, native `BATCH_GET`, returning `Batch` /
+  `BatchItem` in one snapshot with per-path errors) and `db.list(coll).include(|a| &a.customer, Customer::of).send()`
+  (`Included { page, targets, failed }`, `included.get(&ref)`, compile-time `CanGet` check via generated
+  `of(&ref)`). Refs OliviaDB/oliviadb#116.
+- `db.insert_many(coll, items).chunk(n).concurrency(n).send()`: chunked inserts (one transaction per chunk) with
+  per-node outcomes (`InsertedMany`, `ItemOutcome`). Refs OliviaDB/oliviadb#117.
+- `Db::put(coll, new).send()` and `Txn::put`: upsert in one transaction gated by `CanPut`, with `Written::op()`
+  and `Written::ops` reporting `insert` or `update`. Refs OliviaDB/oliviadb#115.
+- Paging and resumable backfills: `db.list(coll).iter()` and `List::continue_after(&page)` at one snapshot (Refs
+  OliviaDB/oliviadb#104); `List::pages()`, `List::resume(token)`, and `AsyncDb::pages(c, limit, resume)` for
+  unpinned resumable backfills (Refs OliviaDB/oliviadb#118).
+- `Written::results_omitted` for committed writes whose native reply exceeded `max_frame` (`ops` and `values`
+  empty; must not be retried). Refs OliviaDB/oliviadb#171.
+- Typed tree reads: `Get::send_cuts()` returning cut listings (`Cut`), `Raw::cuts()`, `Raw::children_page::<M>`,
+  and `Cursor::next("")` sending no `after`. Refs OliviaDB/oliviadb#15.
+- Typed DSL parity and conformance: model `path` and `node()`, profile `CanList::LIMIT` checked before sending
+  (`Error::Config`), `Txn::check`, `Txn::update_as` / `Txn::insert_bound` (`$name` keys), `Written::value`, and
+  the specification's cross-language conformance cases (`conformance/value-text.json`). Refs
+  OliviaDB/oliviadb#150.
+- `Native::reconnecting_tls` / `reconnecting_tls_timeout`, exponential reconnect back-off (50 ms doubling to
+  2 s) without holding the connection lock, and write timeouts inherited from `connect_tcp_timeout` /
+  `connect_tls_timeout` (closing the socket on timeout to avoid partial frames). Refs OliviaDB/oliviadb#106.
+- `Error::Closed`: requests after `Native::close()` return `Error::Closed` (kind `Unavailable`, not
+  `outcome_unknown()`) instead of `Error::Io`. Refs OliviaDB/oliviadb#108, #153.
+- `List::sum`, `min` and `max` of a field over a listing (`db.list(Note::all()).sum(NoteFields::amount())`) with
+  `sum_async`, `min_async` and `max_async`: `Field` handles generated for each field the profile shows as stored,
+  `Summable` for integers (`i128`) and `Decimal`, `None` for no value, pages combined exactly at one `as_of`
+  version, an overflow is an error. Needs code generated by the 0.5.0 generator. Refs OliviaDB/oliviadb#114.
+- `testing::OliviaDbContainer::fresh_tenant` (a tenant of its own per test with no restart or new key;
+  `TenantSession::{http, connect, load_ndjson}`), `jwt_attr_claims`, and an NDJSON fixture loader
+  (`testing::load_ndjson`, `OliviaDbContainer::load_ndjson`). Refs OliviaDB/oliviadb#119.
+
+### Changed
+
+- `#[must_use]` on every request builder (`Get`, `List`, `Lookup`, `Search`, `Insert`, `Delete`, `Watch`,
+  `UntypedGet`, `UntypedList`) so unsent requests produce a compiler warning. Refs OliviaDB/oliviadb#107.
+- `SchemaMismatch` on a node read with older generated code names the node (`node Customer/C1/Account/A2: ...`),
+  not only the type. Refs OliviaDB/oliviadb#85.
+- Minimum supported Rust version raised from 1.85 to 1.88 (required by `libloading` 0.9). Dependencies: `rustls`
+  0.23.47 (retaining the TLS 1.3 `EndOfEarlyData` security fix).
+
+### Fixed
+
+- Oversized HTTP requests (bodies over 64 KiB sent with `Expect: 100-continue`) return HTTP 413 instead of
+  `Error::Io` "outcome unknown". Refs OliviaDB/oliviadb#175.
+- Native tree reads cut by `each` or tree limit no longer fail with protocol error P13 (`Rows::cuts` reads flag
+  bit 5 and populates tree JSON `next`). Refs OliviaDB/oliviadb#15, #84.
+- Code generated before an enum was widened reads nodes with known members and fails with `SchemaMismatch`
+  (naming node, field, member, and layout) only on nodes holding a new member. Refs OliviaDB/oliviadb#85.
+- `Native` reads `max_frame` and `max_streams` from `READY`: oversize requests fail locally with 413 without
+  closing the shared connection, and concurrent requests queue up to `max_streams` instead of receiving 429.
+  Refs OliviaDB/oliviadb#175, #176.
+- `Native::connect_tcp` and `connect_tls` time out silent handshakes after `CONNECT_TIMEOUT` (30 s), with
+  `*_timeout` variants allowing failover to the next node. Refs OliviaDB/oliviadb#106, #159.
+- `Client` retries unfinished requests for `retry_for` (default 15 s, `Builder::retry_for`) as well as `retries`
+  rounds, whichever ends later, to cover failovers. Refs OliviaDB/oliviadb#158.
 
 ## [0.4.0] - 2026-12-10
 

@@ -1,0 +1,736 @@
+// SPDX-License-Identifier: Apache-2.0
+//! An OliviaDB server in a Docker container for tests (feature `testing`), with the standard
+//! library and the `docker` command only: the same calls as the Java, Python and JavaScript
+//! test libraries (OliviaDB/oliviadb#119).
+//!
+//! ```no_run
+//! use oliviadb::testing::OliviaDbContainer;
+//!
+//! # fn main() -> oliviadb::Result<()> {
+//! let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.5.0").schema("ledger.olv");
+//! db.add_key("teller")?;
+//! db.add_key_with("support", &[("branch", "B1")], &["read", "memory"])?;
+//! db.start()?;
+//! let http = db.http("teller")?; // oliviadb::Client, trusts the container's certificate
+//! let native = db.connect("teller")?; // oliviadb::native::Native over TLS
+//! db.restart_with("ledger-v2.olv")?; // same ports, keys and data
+//! let out = db.cli(&["schema", "check", "/data/schema.olv"])?;
+//! assert!(out.success);
+//! # let _ = (http, native); Ok(()) }
+//! ```
+//!
+//! Keys are configuration: give them before [`start`](OliviaDbContainer::start). The server is the
+//! image's `oliviadb-server` with a certificate made at the first start; the network API and the
+//! native protocol keep their ports across a restart. The container is removed when the value
+//! is dropped.
+
+use crate::{Error, Result};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const JWT_ISSUER: &str = "oliviadb-test";
+const JWT_AUDIENCE: &str = "oliviadb-test";
+const JWT_TENANT_CLAIM: &str = "oliviadb_tenant";
+const JWT_KID: &str = "test-1";
+/// Operations per transaction of [`load_ndjson`] (the server's default `txn scope cross` bound).
+pub const DEFAULT_BATCH_SIZE: usize = 16;
+
+const HTTP_PORT: u16 = 8443;
+const NATIVE_PORT: u16 = 7655;
+
+const START: &str = "set -e; umask 077; if [ ! -s /data/tls/server.pem ]; then mkdir -p /data/tls; \
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 -subj /CN=localhost \
+-addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' -addext 'basicConstraints=critical,CA:FALSE' \
+-keyout /data/tls/server.key -out /data/tls/server.pem 2>/dev/null; fi; \
+if [ ! -s /data/jwks.json ]; then \
+openssl ecparam -name prime256v1 -genkey -noout -out /data/jwt.pem 2>/dev/null; \
+openssl ec -in /data/jwt.pem -pubout -outform DER 2>/dev/null | tail -c 64 > /tmp/xy; \
+x=$(head -c 32 /tmp/xy | openssl base64 -A | tr '+/' '-_' | tr -d =); \
+y=$(tail -c 32 /tmp/xy | openssl base64 -A | tr '+/' '-_' | tr -d =); \
+printf '{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"alg\":\"ES256\",\"use\":\"sig\",\"kid\":\"test-1\",\"x\":\"%s\",\"y\":\"%s\"}]}' \"$x\" \"$y\" > /data/jwks.json; fi; \
+exec oliviadb-server --config /data/config.json";
+
+struct Key {
+    tenant: String,
+    principal: String,
+    attrs: Vec<(String, String)>,
+    profiles: Vec<String>,
+    secret: String,
+}
+
+/// The result of [`OliviaDbContainer::cli`].
+#[derive(Debug, Clone)]
+pub struct CliOutput {
+    pub success: bool,
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// A started or not yet started container.
+pub struct OliviaDbContainer {
+    image: String,
+    tenant: String,
+    schema: Option<PathBuf>,
+    keys: Vec<Key>,
+    startup_timeout: Duration,
+    http_port: u16,
+    native_port: u16,
+    id: Option<String>,
+    dir: Option<PathBuf>,
+    jwt_attr_claims: Vec<String>,
+    fresh: std::sync::atomic::AtomicU32,
+    ephemeral: bool,
+}
+
+fn io(what: &str, e: impl std::fmt::Display) -> Error {
+    Error::Config(format!("OliviaDbContainer: {what}: {e}"))
+}
+
+fn docker(args: &[&str]) -> Result<std::process::Output> {
+    Command::new("docker").args(args).stdin(Stdio::null()).output().map_err(|e| io("the docker command", e))
+}
+
+fn docker_ok(args: &[&str]) -> Result<String> {
+    let o = docker(args)?;
+    if !o.status.success() {
+        return Err(io(&format!("docker {}", args.first().copied().unwrap_or("")), String::from_utf8_lossy(&o.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// Random hexadecimal text from the operating system's source, falling back on the process's
+/// randomly seeded hasher.
+fn random_hex(bytes: usize) -> String {
+    use std::io::Read;
+    let mut buf = vec![0u8; bytes];
+    let ok = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut buf)).is_ok();
+    if !ok {
+        use std::hash::{BuildHasher, Hasher};
+        for chunk in buf.chunks_mut(8) {
+            let r = std::collections::hash_map::RandomState::new().build_hasher().finish().to_le_bytes();
+            chunk.copy_from_slice(&r[..chunk.len()]);
+        }
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A port below the system's ephemeral range, free on 127.0.0.1.
+fn free_port() -> Result<u16> {
+    for _ in 0..200 {
+        let p = 20000 + u16::from_str_radix(&random_hex(2), 16).unwrap_or(0) % 10000;
+        if std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() {
+            return Ok(p);
+        }
+    }
+    Err(io("ports", "no free port in 20000-29999"))
+}
+
+/// SHA-256 (FIPS 180-4), for the digests of the configuration's API keys.
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+        0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+        0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+    for block in msg.chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([block[4 * i], block[4 * i + 1], block[4 * i + 2], block[4 * i + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let mut v = h;
+        for i in 0..64 {
+            let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
+            let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
+            let t1 = v[7].wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
+            let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+            let t2 = s0.wrapping_add(maj);
+            v = [t1.wrapping_add(t2), v[0], v[1], v[2], v[3].wrapping_add(t1), v[4], v[5], v[6]];
+        }
+        for i in 0..8 {
+            h[i] = h[i].wrapping_add(v[i]);
+        }
+    }
+    h.iter().map(|x| format!("{x:08x}")).collect()
+}
+
+impl OliviaDbContainer {
+    /// A container of `image` (not started). The tenant of its keys is `test`.
+    pub fn new(image: &str) -> Self {
+        OliviaDbContainer {
+            image: image.to_string(),
+            tenant: "test".into(),
+            schema: None,
+            keys: vec![],
+            startup_timeout: Duration::from_secs(120),
+            http_port: 0,
+            native_port: 0,
+            id: None,
+            dir: None,
+            jwt_attr_claims: vec![],
+            fresh: std::sync::atomic::AtomicU32::new(0),
+            ephemeral: false,
+        }
+    }
+
+    /// Runs the server in its ephemeral mode for faster tests: the store is a temporary directory
+    /// inside the container, not synced to disk and thrown away when the server ends. Needs
+    /// OliviaDB 0.5.0 or newer ([`start`](Self::start) fails with the server's log otherwise).
+    /// Data does not survive a restart, so [`restart_with`](Self::restart_with) is refused; use a
+    /// normal container for tests of a schema's evolution.
+    pub fn ephemeral(mut self) -> Self {
+        self.ephemeral = true;
+        self
+    }
+
+    /// Attribute names the test JWT issuer forwards to the server's row predicates for
+    /// [`fresh_tenant`](Self::fresh_tenant) sessions (the attributes of `add_key_with` are
+    /// included). Configuration: give them before `start`.
+    pub fn jwt_attr_claims(&mut self, names: &[&str]) -> Result<()> {
+        if self.id.is_some() {
+            return Err(io("jwt_attr_claims", "the container is started; it is configuration"));
+        }
+        for n in names {
+            if !self.jwt_attr_claims.iter().any(|a| a == n) {
+                self.jwt_attr_claims.push(n.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// The schema (`.olv`) the server starts with.
+    pub fn schema(mut self, path: impl AsRef<Path>) -> Self {
+        self.schema = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    /// The tenant of the keys given afterwards (default `test`).
+    pub fn tenant(mut self, tenant: &str) -> Self {
+        self.tenant = tenant.to_string();
+        self
+    }
+
+    /// How long [`start`](Self::start) waits for the server (default 120 s).
+    pub fn startup_timeout(mut self, d: Duration) -> Self {
+        self.startup_timeout = d;
+        self
+    }
+
+    /// A random key (profiles `read` and `memory`, no attributes) for a principal; returns it.
+    pub fn add_key(&mut self, principal: &str) -> Result<String> {
+        self.add_key_with(principal, &[], &["read", "memory"])
+    }
+
+    /// A random key for a principal with attributes and profiles; returns it. Keys are part of
+    /// the configuration: give them before `start`.
+    pub fn add_key_with(&mut self, principal: &str, attrs: &[(&str, &str)], profiles: &[&str]) -> Result<String> {
+        if self.id.is_some() {
+            return Err(io("add_key", "the container is started; keys are configuration"));
+        }
+        if self.keys.iter().any(|k| k.tenant == self.tenant && k.principal == principal) {
+            return Err(io("add_key", format!("key for {}/{principal} given twice", self.tenant)));
+        }
+        let secret = format!("olv-test-{}", random_hex(18));
+        self.jwt_attr_claims(&attrs.iter().map(|(k, _)| *k).collect::<Vec<_>>())?;
+        self.keys.push(Key {
+            tenant: self.tenant.clone(),
+            principal: principal.to_string(),
+            attrs: attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            profiles: profiles.iter().map(|p| p.to_string()).collect(),
+            secret: secret.clone(),
+        });
+        Ok(secret)
+    }
+
+    /// The key of a principal.
+    pub fn key(&self, principal: &str) -> Result<&str> {
+        self.keys.iter().find(|k| k.principal == principal).map(|k| k.secret.as_str()).ok_or_else(|| io("key", format!("no key for principal {principal}")))
+    }
+
+    /// The configuration file: the keys' digests, never the keys.
+    pub fn config_json(&self) -> serde_json::Value {
+        let mut cfg = serde_json::json!({
+            "listen": format!("0.0.0.0:{HTTP_PORT}"),
+            "dir": if self.ephemeral { ":memory:" } else { "store" },
+            "native_listen": format!("0.0.0.0:{NATIVE_PORT}"),
+            "tls": {"cert": "tls/server.pem", "key": "tls/server.key"},
+            "jwt": {
+                "issuer": JWT_ISSUER,
+                "audience": JWT_AUDIENCE,
+                "jwks_file": "jwks.json",
+                "tenant_claim": JWT_TENANT_CLAIM,
+                "attr_claims": self.jwt_attr_claims.iter().map(|a| (a.clone(), serde_json::json!(a))).collect::<serde_json::Map<_, _>>(),
+            },
+            "api_keys": self.keys.iter().map(|k| serde_json::json!({
+                "sha256": sha256_hex(k.secret.as_bytes()),
+                "tenant": k.tenant,
+                "principal": k.principal,
+                "profiles": k.profiles,
+                "attrs": k.attrs.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
+            })).collect::<Vec<_>>(),
+        });
+        if self.ephemeral {
+            cfg["ephemeral"] = serde_json::json!(true);
+        }
+        if self.schema.is_some() {
+            cfg["schema"] = serde_json::json!("schema.olv");
+        }
+        cfg
+    }
+
+    fn put_files(&self) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let id = self.id.as_deref().ok_or_else(|| io("copy", "not started"))?;
+        let tmp = std::env::temp_dir().join(format!("oliviadb-test-files-{}", random_hex(6)));
+        std::fs::create_dir_all(&tmp).map_err(|e| io("temporary directory", e))?;
+        let r = (|| -> Result<()> {
+            std::fs::write(tmp.join("config.json"), self.config_json().to_string()).map_err(|e| io("config", e))?;
+            if let Some(s) = &self.schema {
+                std::fs::copy(s, tmp.join("schema.olv")).map_err(|e| io(&format!("schema {}", s.display()), e))?;
+            }
+            for e in std::fs::read_dir(&tmp).map_err(|e| io("copy", e))?.flatten() {
+                std::fs::set_permissions(e.path(), std::fs::Permissions::from_mode(0o644)).map_err(|e| io("copy", e))?;
+            }
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).map_err(|e| io("copy", e))?;
+            docker_ok(&["cp", &format!("{}/.", tmp.display()), &format!("{id}:/data")]).map(|_| ())
+        })();
+        let _ = std::fs::remove_dir_all(&tmp);
+        r
+    }
+
+    /// Starts the container and waits until the server is ready.
+    pub fn start(&mut self) -> Result<()> {
+        if self.keys.is_empty() {
+            return Err(io("start", "give at least one key with add_key"));
+        }
+        if self.id.is_some() {
+            return Ok(());
+        }
+        self.http_port = free_port()?;
+        self.native_port = loop {
+            let p = free_port()?;
+            if p != self.http_port {
+                break p;
+            }
+        };
+        let id = docker_ok(&[
+            "create",
+            "--entrypoint",
+            "/usr/bin/tini",
+            "--no-healthcheck",
+            "-p",
+            &format!("127.0.0.1:{}:{HTTP_PORT}", self.http_port),
+            "-p",
+            &format!("127.0.0.1:{}:{NATIVE_PORT}", self.native_port),
+            &self.image,
+            "--",
+            "sh",
+            "-c",
+            START,
+        ])?;
+        self.id = Some(id.clone());
+        let r = (|| -> Result<()> {
+            self.put_files()?;
+            docker_ok(&["start", &id])?;
+            self.wait()?;
+            if self.ephemeral && !self.logs().contains("EPHEMERAL mode") {
+                return Err(io("ephemeral", format!("the server did not start in its ephemeral mode (it needs OliviaDB 0.5.0 or newer):\n{}", self.logs())));
+            }
+            let dir = std::env::temp_dir().join(format!("oliviadb-test-{}", random_hex(6)));
+            std::fs::create_dir_all(&dir).map_err(|e| io("temporary directory", e))?;
+            self.dir = Some(dir.clone());
+            docker_ok(&["cp", &format!("{id}:/data/tls/server.pem"), &dir.join("ca.pem").to_string_lossy()])?;
+            Ok(())
+        })();
+        if r.is_err() {
+            self.stop();
+        }
+        r
+    }
+
+    fn wait(&self) -> Result<()> {
+        let id = self.id.as_deref().ok_or_else(|| io("wait", "not started"))?;
+        let deadline = Instant::now() + self.startup_timeout;
+        // The server's own probe (GET /readyz over TLS on the container's loopback; the core image holds
+        // no curl). An image of an earlier release has no `--health` (the server then exits 2 on the
+        // missing `--config`) and has curl: the second command asks the same endpoint.
+        let probe = format!("oliviadb-server --health 127.0.0.1:{HTTP_PORT} || curl -fsk https://127.0.0.1:{HTTP_PORT}/readyz");
+        while Instant::now() < deadline {
+            if docker(&["exec", id, "sh", "-c", &probe]).map(|o| o.status.success()).unwrap_or(false) {
+                return Ok(());
+            }
+            let state = docker(&["inspect", "-f", "{{.State.Running}}", id])?;
+            if String::from_utf8_lossy(&state.stdout).trim() != "true" {
+                return Err(io("start", format!("OliviaDB exited at start:\n{}", self.logs())));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Err(io("start", format!("OliviaDB not ready after {:?}:\n{}", self.startup_timeout, self.logs())))
+    }
+
+    /// Stops the server, replaces the schema (`path`; a different file) and starts it on the same
+    /// data directory, ports and keys; returns when it is ready.
+    pub fn restart_with(&mut self, schema: impl AsRef<Path>) -> Result<()> {
+        if self.ephemeral {
+            return Err(io(
+                "restart_with",
+                "an ephemeral container forgets its data at a restart; use a container without ephemeral() to test a schema's evolution",
+            ));
+        }
+        let id = self.id.clone().ok_or_else(|| io("restart_with", "the container is not started"))?;
+        self.schema = Some(schema.as_ref().to_path_buf());
+        docker_ok(&["stop", "-t", "10", &id])?;
+        self.put_files()?;
+        docker_ok(&["start", &id])?;
+        self.wait()
+    }
+
+    /// Removes the container and the temporary files. Also done when the value is dropped.
+    pub fn stop(&mut self) {
+        if let Some(id) = self.id.take() {
+            let _ = docker(&["rm", "-f", "-v", &id]);
+        }
+        if let Some(d) = self.dir.take() {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// The server's certificate (PEM): the trust anchor of [`http`](Self::http) and
+    /// [`connect`](Self::connect).
+    pub fn ca_file(&self) -> Result<PathBuf> {
+        self.dir.as_ref().map(|d| d.join("ca.pem")).ok_or_else(|| io("ca_file", "the container is not started"))
+    }
+
+    /// The network API's base URL.
+    pub fn http_url(&self) -> String {
+        format!("https://localhost:{}", self.http_port)
+    }
+
+    /// The native protocol's port on this host.
+    pub fn native_port(&self) -> u16 {
+        self.native_port
+    }
+
+    /// An HTTP client of a principal, trusting the container's certificate.
+    #[cfg(feature = "http")]
+    pub fn http(&self, principal: &str) -> Result<crate::Client> {
+        crate::Client::builder([self.http_url()]).api_key(self.key(principal)?).ca_file(self.ca_file()?)?.build()
+    }
+
+    /// A native connection of a principal over TLS, trusting the container's certificate.
+    #[cfg(feature = "tls")]
+    pub fn connect(&self, principal: &str) -> Result<crate::native::Native> {
+        let tls = crate::native::TlsOptions { ca_file: Some(self.ca_file()?), server_name: Some("localhost".into()) };
+        crate::native::Native::connect_tls(&format!("localhost:{}", self.native_port), &tls, "token", self.key(principal)?)
+    }
+
+    /// Seeds an NDJSON fixture (a file) as `principal`; see [`load_ndjson`]. Returns the operations applied.
+    #[cfg(feature = "http")]
+    pub fn load_ndjson(&self, principal: &str, fixture: impl AsRef<Path>, batch_size: usize) -> Result<usize> {
+        load_ndjson(&self.http(principal)?, &read_fixture(fixture.as_ref())?, batch_size)
+    }
+
+    /// A session of a brand-new tenant (`test-1`, `test-2`, ...) for one test, without a new key
+    /// in the configuration or a restart: a bearer JWT signed by the container's own test key
+    /// (the server trusts it through its `jwt` configuration). Attribute names beyond those of
+    /// `add_key_with` must be declared with [`jwt_attr_claims`](Self::jwt_attr_claims) before `start`.
+    pub fn fresh_tenant(&self, principal: &str, attrs: &[(&str, &str)], profiles: &[&str]) -> Result<TenantSession<'_>> {
+        let n = self.fresh.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        self.tenant_session(&format!("test-{n}"), principal, attrs, profiles)
+    }
+
+    /// A session of a named tenant (a bearer JWT; see [`fresh_tenant`](Self::fresh_tenant)).
+    pub fn tenant_session(&self, tenant: &str, principal: &str, attrs: &[(&str, &str)], profiles: &[&str]) -> Result<TenantSession<'_>> {
+        let token = self.mint(tenant, principal, attrs, profiles)?;
+        Ok(TenantSession { container: self, tenant: tenant.to_string(), principal: principal.to_string(), token })
+    }
+
+    fn mint(&self, tenant: &str, principal: &str, attrs: &[(&str, &str)], profiles: &[&str]) -> Result<String> {
+        use std::io::Write;
+        let id = self.id.as_deref().ok_or_else(|| io("fresh_tenant", "the container is not started"))?;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let scope: Vec<String> = profiles.iter().map(|p| if p.starts_with("oliviadb.") { p.to_string() } else { format!("oliviadb.{p}") }).collect();
+        let mut claims = serde_json::json!({
+            "iss": JWT_ISSUER, "aud": JWT_AUDIENCE, "sub": principal, JWT_TENANT_CLAIM: tenant,
+            "iat": now, "exp": now + 3600, "scope": scope.join(" "),
+        });
+        for (k, v) in attrs {
+            if claims.get(*k).is_none() {
+                claims[*k] = serde_json::json!(v);
+            }
+        }
+        let header = serde_json::json!({"alg": "ES256", "typ": "JWT", "kid": JWT_KID});
+        let signing = format!("{}.{}", base64url(header.to_string().as_bytes()), base64url(claims.to_string().as_bytes()));
+        // The key never leaves the container: it signs there (a DER ECDSA signature).
+        let mut child = Command::new("docker")
+            .args(["exec", "-i", id, "openssl", "dgst", "-sha256", "-sign", "/data/jwt.pem"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| io("the docker command", e))?;
+        child.stdin.take().ok_or_else(|| io("sign", "no stdin"))?.write_all(signing.as_bytes()).map_err(|e| io("sign", e))?;
+        let out = child.wait_with_output().map_err(|e| io("sign", e))?;
+        if !out.status.success() {
+            return Err(io("sign", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        let raw = der_to_p1363(&out.stdout).ok_or_else(|| io("sign", "not a DER ECDSA signature"))?;
+        Ok(format!("{signing}.{}", base64url(&raw)))
+    }
+
+    /// Runs `oliviadb ARGS...` in the container.
+    pub fn cli(&self, args: &[&str]) -> Result<CliOutput> {
+        let id = self.id.as_deref().ok_or_else(|| io("cli", "the container is not started"))?;
+        let mut a = vec!["exec", id, "oliviadb"];
+        a.extend_from_slice(args);
+        let o = docker(&a)?;
+        Ok(CliOutput {
+            success: o.status.success(),
+            code: o.status.code(),
+            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+        })
+    }
+
+    /// The Docker container's id once started (for `docker` commands of your own).
+    pub fn container_id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
+    /// The last 50 lines of the server's log.
+    pub fn logs(&self) -> String {
+        let Some(id) = self.id.as_deref() else { return String::new() };
+        docker(&["logs", "--tail", "50", id])
+            .map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+            .unwrap_or_default()
+    }
+}
+
+/// A tenant of its own, authenticated by a bearer JWT of the container's test issuer.
+pub struct TenantSession<'a> {
+    container: &'a OliviaDbContainer,
+    tenant: String,
+    principal: String,
+    token: String,
+}
+
+impl TenantSession<'_> {
+    pub fn tenant(&self) -> &str {
+        &self.tenant
+    }
+
+    pub fn principal(&self) -> &str {
+        &self.principal
+    }
+
+    /// The bearer JWT.
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// An HTTP client of this tenant, trusting the container's certificate.
+    #[cfg(feature = "http")]
+    pub fn http(&self) -> Result<crate::Client> {
+        crate::Client::builder([self.container.http_url()]).token(&self.token).ca_file(self.container.ca_file()?)?.build()
+    }
+
+    /// A native connection of this tenant over TLS.
+    #[cfg(feature = "tls")]
+    pub fn connect(&self) -> Result<crate::native::Native> {
+        let tls = crate::native::TlsOptions { ca_file: Some(self.container.ca_file()?), server_name: Some("localhost".into()) };
+        crate::native::Native::connect_tls(&format!("localhost:{}", self.container.native_port), &tls, "bearer", &self.token)
+    }
+
+    /// Seeds an NDJSON fixture (a file) into this tenant; see [`load_ndjson`].
+    #[cfg(feature = "http")]
+    pub fn load_ndjson(&self, fixture: impl AsRef<Path>, batch_size: usize) -> Result<usize> {
+        load_ndjson(&self.http()?, &read_fixture(fixture.as_ref())?, batch_size)
+    }
+}
+
+fn read_fixture(path: &Path) -> Result<String> {
+    std::fs::read_to_string(path).map_err(|e| io(&format!("fixture {}", path.display()), e))
+}
+
+/// Base64 without padding, URL-safe alphabet (RFC 4648 section 5), as a JWT writes its parts.
+fn base64url(data: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for c in data.chunks(3) {
+        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..=c.len() {
+            out.push(A[((n >> (18 - 6 * i)) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+/// An ECDSA signature as DER (a SEQUENCE of two INTEGERs, what `openssl dgst -sign` writes) in
+/// the fixed 64-byte r || s form a JWT carries (RFC 7518 section 3.4).
+fn der_to_p1363(der: &[u8]) -> Option<Vec<u8>> {
+    fn len(d: &[u8], at: usize) -> Option<(usize, usize)> {
+        let n = *d.get(at)?;
+        if n < 0x80 {
+            return Some((n as usize, at + 1));
+        }
+        let k = (n & 0x7f) as usize;
+        let mut v = 0usize;
+        for b in d.get(at + 1..at + 1 + k)? {
+            v = (v << 8) | *b as usize;
+        }
+        Some((v, at + 1 + k))
+    }
+    if *der.first()? != 0x30 {
+        return None;
+    }
+    let (_, mut at) = len(der, 1)?;
+    let mut out = Vec::with_capacity(64);
+    for _ in 0..2 {
+        if *der.get(at)? != 0x02 {
+            return None;
+        }
+        let (n, start) = len(der, at + 1)?;
+        let mut int = der.get(start..start + n)?;
+        while int.len() > 32 && int[0] == 0 {
+            int = &int[1..];
+        }
+        if int.len() > 32 {
+            return None;
+        }
+        out.extend(std::iter::repeat_n(0u8, 32 - int.len()));
+        out.extend_from_slice(int);
+        at = start + n;
+    }
+    Some(out)
+}
+
+/// The operations of an NDJSON fixture with their line numbers: one JSON object per line; blank
+/// lines and lines that start with `#` are skipped.
+pub fn ndjson_operations(text: &str) -> Result<Vec<(usize, serde_json::Value)>> {
+    let mut ops = vec![];
+    for (i, raw) in text.lines().enumerate() {
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let op: serde_json::Value = serde_json::from_str(t).map_err(|e| io(&format!("fixture line {}", i + 1), e))?;
+        if !op.is_object() {
+            return Err(io(&format!("fixture line {}", i + 1), "an operation must be a JSON object"));
+        }
+        ops.push((i + 1, op));
+    }
+    Ok(ops)
+}
+
+/// Seeds NDJSON text through `POST /v1/txn`, one atomic transaction per `batch_size` operations
+/// ([`DEFAULT_BATCH_SIZE`] is the server's default `txn scope cross` bound), so the data passes
+/// the schema's checks and the profile's grants as production writes do. A refused batch applies
+/// none of its operations and the error names its first line. Returns the operations applied.
+#[cfg(feature = "http")]
+pub fn load_ndjson(client: &crate::Client, ndjson: &str, batch_size: usize) -> Result<usize> {
+    if batch_size < 1 {
+        return Err(io("load_ndjson", "batch_size must be at least 1"));
+    }
+    let ops = ndjson_operations(ndjson)?;
+    for batch in ops.chunks(batch_size) {
+        let body = serde_json::json!({"ops": batch.iter().map(|(_, o)| o).collect::<Vec<_>>()});
+        crate::typed::call::<_, serde_json::Value>(client, "POST", "/v1/txn", Some(body)).map_err(|e| io(&format!("fixture lines from {}", batch[0].0), e))?;
+    }
+    Ok(ops.len())
+}
+
+impl Drop for OliviaDbContainer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // FIPS 180-4 / NIST CSRC examples: SHA-256("abc"), SHA-256("") and the 448-bit message.
+    #[test]
+    fn sha256_matches_the_standard() {
+        assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    }
+
+    // RFC 4648 section 10 test vectors, with the URL-safe alphabet and no padding (section 5).
+    #[test]
+    fn base64url_matches_the_rfc_vectors() {
+        assert_eq!(base64url(b""), "");
+        assert_eq!(base64url(b"f"), "Zg");
+        assert_eq!(base64url(b"fo"), "Zm8");
+        assert_eq!(base64url(b"foo"), "Zm9v");
+        assert_eq!(base64url(b"foob"), "Zm9vYg");
+        assert_eq!(base64url(&[0xfb, 0xff]), "-_8");
+    }
+
+    // RFC 7518 section 3.4: r and s are 32 octets each; DER's INTEGER has a sign byte for r >= 2^255.
+    #[test]
+    fn a_der_signature_becomes_the_fixed_form_of_a_jwt() {
+        let mut r = vec![0u8, 0x80];
+        r.extend([0u8; 31]);
+        let mut der = vec![0x30, (2 + r.len() + 3) as u8, 0x02, r.len() as u8];
+        der.extend(&r);
+        der.extend([0x02, 0x01, 0x01]);
+        let raw = der_to_p1363(&der).unwrap();
+        let mut want = vec![0x80u8];
+        want.extend([0u8; 62]);
+        want.push(1);
+        assert_eq!(raw, want);
+        assert!(der_to_p1363(&[0x31, 0]).is_none());
+    }
+
+    #[test]
+    fn ndjson_skips_blank_and_comment_lines_and_names_a_bad_line() {
+        let t = "# seed\n\n{\"op\":\"insert\",\"path\":\"Shelf/a\"}\n  \n{\"op\":\"insert\",\"path\":\"Shelf/b\"}\n";
+        assert_eq!(ndjson_operations(t).unwrap().iter().map(|o| o.0).collect::<Vec<_>>(), vec![3, 5]);
+        assert!(ndjson_operations("{\"a\":1}\n{oops\n").unwrap_err().to_string().contains("line 2"));
+        assert!(ndjson_operations("[1]\n").unwrap_err().to_string().contains("object"));
+    }
+
+    #[test]
+    fn the_configuration_trusts_the_test_issuer_and_forwards_the_attributes() {
+        let mut db = OliviaDbContainer::new("img");
+        db.add_key_with("support", &[("branch", "B1")], &["read"]).unwrap();
+        db.jwt_attr_claims(&["region"]).unwrap();
+        let jwt = &db.config_json()["jwt"];
+        assert_eq!(jwt["issuer"], "oliviadb-test");
+        assert_eq!(jwt["jwks_file"], "jwks.json");
+        assert_eq!(jwt["attr_claims"], serde_json::json!({"branch": "branch", "region": "region"}));
+    }
+
+    #[test]
+    fn a_key_is_needed_not_given_twice_and_the_configuration_has_digests() {
+        let mut db = OliviaDbContainer::new("img").schema("x.olv");
+        assert!(db.start().is_err(), "no key");
+        let k = db.add_key("teller").unwrap();
+        assert!(db.add_key("teller").is_err());
+        db.add_key_with("support", &[("branch", "B1")], &["read"]).unwrap();
+        let cfg = db.config_json().to_string();
+        assert!(!cfg.contains(&k), "the configuration holds digests, not keys");
+        assert!(cfg.contains(&sha256_hex(k.as_bytes())) && cfg.contains("B1") && cfg.contains("schema.olv"));
+        assert_eq!(db.key("support").unwrap().len(), k.len());
+        assert!(db.key("nobody").is_err());
+    }
+}

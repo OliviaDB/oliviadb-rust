@@ -78,6 +78,7 @@ pub struct Members {
 
 /// What kind of refusal or failure a call ended in: the cases a caller handles apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ErrorKind {
     /// 404: no such node, index entry or route.
     NotFound,
@@ -171,17 +172,82 @@ impl Problem {
     }
 }
 
-/// Everything a call can fail with.
+/// Why a connection failed: the text of the failure, and the `std::io::Error` behind it when there
+/// was one (`Error::source()` of [`Error::Connect`] and [`Error::Io`] gives it, so that a caller can
+/// read its [`std::io::ErrorKind`]).
 #[derive(Debug)]
+pub struct Cause {
+    text: String,
+    io: Option<std::io::Error>,
+}
+
+impl Cause {
+    /// An I/O failure, with `context` in front of its text (`"host:port"`, `"TLS handshake"`).
+    pub fn io_in(context: impl fmt::Display, e: std::io::Error) -> Cause {
+        Cause { text: format!("{context}: {e}"), io: Some(e) }
+    }
+    /// The `std::io::Error` behind this failure, when it was one.
+    pub fn io_error(&self) -> Option<&std::io::Error> {
+        self.io.as_ref()
+    }
+}
+
+/// The text of the failure, so that code that read the string of `Connect(String)` and `Io(String)`
+/// (`m.contains(..)`) still reads it.
+impl std::ops::Deref for Cause {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl fmt::Display for Cause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for Cause {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.io.as_ref().map(|e| e as &(dyn std::error::Error + 'static))
+    }
+}
+
+impl From<String> for Cause {
+    fn from(text: String) -> Cause {
+        Cause { text, io: None }
+    }
+}
+
+impl From<&str> for Cause {
+    fn from(text: &str) -> Cause {
+        Cause { text: text.into(), io: None }
+    }
+}
+
+impl From<std::io::Error> for Cause {
+    fn from(e: std::io::Error) -> Cause {
+        Cause { text: e.to_string(), io: Some(e) }
+    }
+}
+
+/// Everything a call can fail with. New variants are not a breaking change (`#[non_exhaustive]`):
+/// match with a `_` arm, or on [`Error::kind`].
+#[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// The server answered with an error status (after the retries the contract allows).
     Api(Problem),
     /// No node could be reached: the request was **not sent** (no connection, name not
     /// resolved, connect timeout). Safe to send again.
-    Connect(String),
+    Connect(Cause),
+    /// The client was closed by the program ([`Native::close`](crate::native::Native::close)): the
+    /// request was **not sent**, nothing happened. It is not an outcome-unknown error; send the
+    /// request again on a new connection.
+    Closed,
     /// The connection failed after the request may have been sent (reset, timeout waiting
     /// for the answer). For a write the outcome is unknown: read before sending it again.
-    Io(String),
+    Io(Cause),
     /// The response did not have the expected shape.
     Decode(String),
     /// The client was set up wrongly (no node, an unreadable CA file, ...).
@@ -192,6 +258,15 @@ pub enum Error {
 }
 
 impl Error {
+    /// A failure to connect (nothing was sent).
+    pub fn connect(c: impl Into<Cause>) -> Error {
+        Error::Connect(c.into())
+    }
+    /// A failure after the request may have been sent.
+    pub fn io(c: impl Into<Cause>) -> Error {
+        Error::Io(c.into())
+    }
+
     /// The HTTP status of a refusal.
     pub fn status(&self) -> Option<u16> {
         match self {
@@ -215,7 +290,7 @@ impl Error {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Error::Api(p) => p.error_kind(),
-            Error::Connect(_) => ErrorKind::Unavailable,
+            Error::Connect(_) | Error::Closed => ErrorKind::Unavailable,
             Error::Io(_) => ErrorKind::OutcomeUnknown,
             _ => ErrorKind::Other,
         }
@@ -271,7 +346,7 @@ impl Error {
     pub fn retryable(&self) -> bool {
         match self {
             Error::Api(p) => p.retryable,
-            Error::Connect(_) => true,
+            Error::Connect(_) | Error::Closed => true,
             Error::Io(_) | Error::Decode(_) | Error::Config(_) | Error::SchemaMismatch(_) => false,
         }
     }
@@ -292,6 +367,7 @@ impl fmt::Display for Error {
         match self {
             Error::Api(p) => write!(f, "{} {}: {}", p.status, p.short_kind(), p.detail),
             Error::Connect(e) => write!(f, "not sent: {e}"),
+            Error::Closed => f.write_str("not sent: the client was closed"),
             Error::Io(e) => write!(f, "connection failed after sending: {e}"),
             Error::Decode(e) => write!(f, "decode: {e}"),
             Error::Config(e) => write!(f, "configuration: {e}"),
@@ -300,6 +376,41 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}: {}", self.status, self.short_kind(), self.detail)
+    }
+}
+
+impl std::error::Error for Problem {}
+
+impl std::error::Error for Error {
+    /// The server's problem document of an [`Error::Api`], so that `anyhow` and `eyre` reports
+    /// show the chain. The variants of a failure on the way give their [`Cause`], whose source is the
+    /// `std::io::Error` behind it when there was one.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Api(p) => Some(p as &(dyn std::error::Error + 'static)),
+            Error::Connect(c) | Error::Io(c) => Some(c as &(dyn std::error::Error + 'static)),
+            _ => None,
+        }
+    }
+}
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error as _;
+
+    #[test]
+    fn an_api_error_has_the_problem_as_its_source() {
+        // OliviaDB/oliviadb#108: an error report (anyhow, eyre) walks `source()`.
+        let p = Problem::from_response(409, r#"{"type":"https://olivia-db.com/problems/conflict","detail":"exists"}"#);
+        let e = Error::Api(p);
+        let src = e.source().expect("a source");
+        assert_eq!(src.to_string(), "409 conflict: exists");
+        assert!(Error::Closed.source().is_none());
+    }
+}

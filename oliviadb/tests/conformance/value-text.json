@@ -1,0 +1,204 @@
+{
+ "$comment": "Cross-language conformance of the text forms a native-protocol client gives decimals, dates and timestamps (native-protocol.md, row values). The expected texts were computed with Python's decimal and datetime, not by any OliviaDB client. Each client's CI runs these through its public decimalText/dateText/timestampText (or the Rust and Python equivalents); see conformance/README.md.",
+ "version": 1,
+ "decimal": [
+  {
+   "unscaled": "0",
+   "scale": 0,
+   "text": "0"
+  },
+  {
+   "unscaled": "0",
+   "scale": 2,
+   "text": "0.00"
+  },
+  {
+   "unscaled": "5",
+   "scale": 2,
+   "text": "0.05"
+  },
+  {
+   "unscaled": "-5",
+   "scale": 2,
+   "text": "-0.05"
+  },
+  {
+   "unscaled": "12345",
+   "scale": 0,
+   "text": "12345"
+  },
+  {
+   "unscaled": "-12345",
+   "scale": 0,
+   "text": "-12345"
+  },
+  {
+   "unscaled": "123456789",
+   "scale": 4,
+   "text": "12345.6789"
+  },
+  {
+   "unscaled": "-123456789",
+   "scale": 4,
+   "text": "-12345.6789"
+  },
+  {
+   "unscaled": "1",
+   "scale": 6,
+   "text": "0.000001"
+  },
+  {
+   "unscaled": "-1",
+   "scale": 6,
+   "text": "-0.000001"
+  },
+  {
+   "unscaled": "1000000000000000000",
+   "scale": 18,
+   "text": "1.000000000000000000"
+  },
+  {
+   "unscaled": "-1000000000000000007",
+   "scale": 3,
+   "text": "-1000000000000000.007"
+  },
+  {
+   "unscaled": "99999999999999999999",
+   "scale": 10,
+   "text": "9999999999.9999999999"
+  },
+  {
+   "unscaled": "0",
+   "scale": 18,
+   "text": "0.000000000000000000"
+  }
+ ],
+ "date": [
+  {
+   "days": 0,
+   "text": "1970-01-01"
+  },
+  {
+   "days": 1,
+   "text": "1970-01-02"
+  },
+  {
+   "days": -1,
+   "text": "1969-12-31"
+  },
+  {
+   "days": 59,
+   "text": "1970-03-01"
+  },
+  {
+   "days": 60,
+   "text": "1970-03-02"
+  },
+  {
+   "days": 365,
+   "text": "1971-01-01"
+  },
+  {
+   "days": 366,
+   "text": "1971-01-02"
+  },
+  {
+   "days": 10957,
+   "text": "2000-01-01"
+  },
+  {
+   "days": 11016,
+   "text": "2000-02-29"
+  },
+  {
+   "days": -25567,
+   "text": "1900-01-01"
+  },
+  {
+   "days": -719162,
+   "text": "0001-01-01"
+  },
+  {
+   "days": 2932896,
+   "text": "9999-12-31"
+  },
+  {
+   "days": 19782,
+   "text": "2024-02-29"
+  },
+  {
+   "days": 20000,
+   "text": "2024-10-04"
+  },
+  {
+   "days": 47482,
+   "text": "2100-01-01"
+  },
+  {
+   "days": -1000,
+   "text": "1967-04-07"
+  },
+  {
+   "days": 19416,
+   "text": "2023-02-28"
+  }
+ ],
+ "timestamp": [
+  {
+   "micros": "0",
+   "text": "1970-01-01T00:00:00.000000Z"
+  },
+  {
+   "micros": "1",
+   "text": "1970-01-01T00:00:00.000001Z"
+  },
+  {
+   "micros": "-1",
+   "text": "1969-12-31T23:59:59.999999Z"
+  },
+  {
+   "micros": "999999",
+   "text": "1970-01-01T00:00:00.999999Z"
+  },
+  {
+   "micros": "1000000",
+   "text": "1970-01-01T00:00:01.000000Z"
+  },
+  {
+   "micros": "86399999999",
+   "text": "1970-01-01T23:59:59.999999Z"
+  },
+  {
+   "micros": "86400000000",
+   "text": "1970-01-02T00:00:00.000000Z"
+  },
+  {
+   "micros": "-86400000000",
+   "text": "1969-12-31T00:00:00.000000Z"
+  },
+  {
+   "micros": "1700000000123456",
+   "text": "2023-11-14T22:13:20.123456Z"
+  },
+  {
+   "micros": "-1700000000123456",
+   "text": "1916-02-18T01:46:39.876544Z"
+  },
+  {
+   "micros": "951782400000000",
+   "text": "2000-02-29T00:00:00.000000Z"
+  },
+  {
+   "micros": "1709164799999999",
+   "text": "2024-02-28T23:59:59.999999Z"
+  },
+  {
+   "micros": "253402300799999999",
+   "text": "9999-12-31T23:59:59.999999Z"
+  },
+  {
+   "micros": "-62135596800000000",
+   "text": "0001-01-01T00:00:00.000000Z"
+  }
+ ]
+}

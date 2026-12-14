@@ -12,7 +12,7 @@ readme = "README.md"
 keywords = ["oliviadb", "database", "agent-memory", "cdc"]
 
 [features]
-default = ["http", "tls"]
+default = ["http", "tls", "derive"]
 # The HTTP(S) client (`Client`) on ureq with rustls. Without it the crate has the types and
 # the `Transport` trait only (for generated clients over a transport of your own).
 http = ["dep:ureq"]
@@ -20,7 +20,34 @@ http = ["dep:ureq"]
 # root certificates or a CA file, ALPN oliviadb/1.
 tls = ["dep:rustls", "dep:rustls-native-certs", "dep:rustls-pki-types"]
 
+# `#[derive(oliviadb::Node)]`: code-first schemas (`schema` module; the module itself needs no feature).
+derive = ["dep:oliviadb-derive"]
+
+# `aio::AsyncDb`: the typed `Db` for tokio (`async fn`, `futures_core::Stream`); the requests run on
+# tokio's blocking pool over the blocking client. `native::AsyncNative`: the native protocol on
+# tokio's own sockets (no thread per request, CANCEL when a future is dropped).
+async = ["dep:tokio", "dep:futures-core"]
+# `native::AsyncNative` over TLS: tokio-rustls (ring), as `native::Native::connect_tls`.
+async-tls = ["async", "tls", "dep:tokio-rustls"]
+
+# `trace::tracing_hook` and the retry and reconnect hooks that write `tracing` events (target
+# `oliviadb`).
+tracing = ["dep:tracing"]
+
+# `trace::otel_traceparent`: the current OpenTelemetry span's context as a `traceparent` source.
+opentelemetry = ["dep:opentelemetry"]
+
+# `testing::OliviaDbContainer`: a server in a Docker container for tests (the `docker` command; no
+# dependency is added).
+testing = []
+
 [dependencies]
+oliviadb-derive = { version = "0.5.0", path = "../oliviadb-derive", optional = true }
+tokio = { version = "1", optional = true, default-features = false, features = ["rt", "sync", "net", "io-util", "time", "macros"] }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
+opentelemetry = { version = "0.33", optional = true, default-features = false, features = ["trace"] }
+tracing = { version = "0.1", optional = true, default-features = false, features = ["std"] }
+futures-core = { version = "0.3", optional = true, default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
 ureq = { version = "3", optional = true, default-features = false, features = ["rustls"] }
@@ -29,7 +56,21 @@ rustls-native-certs = { version = "0.8", optional = true }
 rustls-pki-types = { version = "1", optional = true, features = ["std"] }
 
 [dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
 # tests/native_tls.rs: a certificate for an in-process TLS server.
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
+
+[[test]]
+name = "tracing_hook"
+required-features = ["tracing"]
+
+[[test]]
+name = "otel_context"
+required-features = ["opentelemetry"]
+
+[[test]]
+name = "testing_container"
+required-features = ["testing", "http", "tls"]

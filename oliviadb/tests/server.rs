@@ -174,6 +174,19 @@ fn errors_are_problem_documents() {
     }
     // An erasure needs a person's confirmation: the first answer asks for it, a second
     // call before it is confirmed is refused.
+    // The subject must be one the store holds: an unknown one is a 404 at this first step, before
+    // another administrator is asked (core issue 161; spec/memory-index.md, Erasure, Answer).
+    assert_eq!(admin.erase_subject("Nobody", None).unwrap_err().status(), Some(404));
+    client()
+        .unwrap()
+        .remember(&Remember {
+            thread: "rs".into(),
+            text: "Nobody was here.".into(),
+            step_id: uniq("rs-erase-"),
+            entities: vec!["Nobody".into()],
+            ..Default::default()
+        })
+        .unwrap();
     let r = admin.erase_subject("Nobody", None).unwrap();
     assert!(r["input_required"]["confirm"]["params"]["url"].is_string(), "{r}");
     let e = admin.erase_subject("Nobody", r["request_state"].as_str()).unwrap_err();

@@ -14,9 +14,21 @@ aggregate Shelf {
   }
 
   child Log ordered { 1 note: text }
+
+  child Entry [seq: int64] unique { 1 memo: string(40) }
+}
+
+// A masked field (the profile redacts it): a sum, min or max of it is refused (403).
+aggregate Vault {
+  key id: string(16)
+  1 amount: decimal(9,2)
+  2 qty: int32
+  3 secret: decimal(9,2)
 }
 
 index book_by_isbn on Shelf/Book(isbn) unique
+index book_by_title_price on Shelf/Book(title, price)
+index entry_by_memo on Shelf/Entry(memo)
 
 profile sdk for service "sdk-agent" {
   consistency strong, as_of allowed
@@ -26,14 +38,21 @@ profile sdk for service "sdk-agent" {
   list   Shelf limit 100
   list   Shelf/{id}/Book
   list   Shelf/{id}/Log
+  list   Shelf/{id}/Entry
+  list   Vault limit 100
+  insert Vault
+  mask   Vault.secret redact
   insert Shelf
   insert Shelf/{id}/Book
   insert Shelf/{id}/Log
+  insert Shelf/{id}/Entry
   update Shelf/{id}           fields(label, count)
   update Shelf/{id}/Book/{n}  fields(price)
   delete Shelf/{id}
   delete Shelf/{id}/Book/{n}
   lookup book_by_isbn -> Shelf
+  lookup book_by_title_price -> Shelf
+  lookup entry_by_memo -> Shelf
   search Shelf by text budget 2000 tokens
   watch  Shelf/*
 }

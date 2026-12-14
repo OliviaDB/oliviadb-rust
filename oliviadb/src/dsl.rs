@@ -10,7 +10,11 @@
 //! than the one the generated code was made for (an older version of the schema) is read by field
 //! number from that layout's fields (the connection's descriptors, or `GET /v1/layouts/{id}` over
 //! HTTP), fields it lacks with their declared defaults ([`Raw::adapt`]); a field whose type
-//! conflicts is [`Error::SchemaMismatch`] naming it, never decoded by guess.
+//! conflicts is [`Error::SchemaMismatch`] naming it, never decoded by guess. A field masked where
+//! it is not text (a number, decimal or date shows as `****`) is an error naming it; a masked text
+//! field is text like any other (`********lace`: the answer has no marker for it), so the client
+//! cannot tell it: generate the code with the profile of the key that reads. A node read has
+//! empty child lists (`Raw::children`) and [`Raw::is_tree`] false; a tree read fills them.
 
 use crate::error::{Error, Problem, Result};
 use crate::native::Native;
@@ -43,6 +47,13 @@ impl PartialEq for Decimal {
     fn eq(&self, o: &Decimal) -> bool {
         let s = self.scale.max(o.scale);
         self.at(s) == o.at(s)
+    }
+}
+
+impl PartialOrd for Decimal {
+    fn partial_cmp(&self, o: &Decimal) -> Option<std::cmp::Ordering> {
+        let s = self.scale.max(o.scale);
+        Some(self.at(s)?.cmp(&o.at(s)?))
     }
 }
 
@@ -332,15 +343,19 @@ pub fn default_of(ty: &str) -> Value {
 }
 
 /// Whether a value written as type `written` reads as type `model` under the same field number:
-/// the same type, an enum the model's widens (every member, name and stored value, still there),
-/// or a reference (its value is the target's path either way).
+/// the same type, an enum one of the two widens (every member of the narrower, name and stored
+/// value, is in the wider: the model's widens the written one when new code reads an older node,
+/// the written one widens the model's when code a version behind reads a newer node), or a
+/// reference (its value is the target's path either way). A node of the second kind is read only
+/// if it holds none of the members the model lacks (`Raw::adapt`).
 pub fn compatible(written: &str, model: &str) -> bool {
     if written == model {
         return true;
     }
     let (Ok(w), Ok(m)) = (serde_json::from_str::<Value>(written), serde_json::from_str::<Value>(model)) else { return false };
     if let (Some(we), Some(me)) = (w.get("enum").and_then(|x| x.as_array()), m.get("enum").and_then(|x| x.as_array())) {
-        return we.iter().all(|a| me.iter().any(|b| a["name"] == b["name"] && a["value"] == b["value"]));
+        let within = |a: &[Value], b: &[Value]| a.iter().all(|x| b.iter().any(|y| x["name"] == y["name"] && x["value"] == y["value"]));
+        return within(we, me) || within(me, we);
     }
     w.get("ref").is_some() && m.get("ref").is_some()
 }
@@ -381,7 +396,20 @@ impl<'a> Raw<'a> {
     /// it or its declared default, a field the model lacks is left out, a field under another
     /// name is renamed. A field whose written type conflicts with the model's is a
     /// [`Error::SchemaMismatch`] naming it and both types.
+    ///
+    /// A mismatch names the node (`Customer/C1/Account/A2: ...`) when the node carries its path,
+    /// not only the type's (OliviaDB/oliviadb#85: a listing that fails says which node).
     pub fn adapt(&self, type_path: &str, layout: &str, fields: &[(u32, &str, &str)]) -> Result<Option<Value>> {
+        match self.adapt_node(type_path, layout, fields) {
+            Err(Error::SchemaMismatch(m)) => match self.v["path"].as_str() {
+                Some(p) => Err(Error::SchemaMismatch(format!("node {p}: {m}"))),
+                None => Err(Error::SchemaMismatch(m)),
+            },
+            r => r,
+        }
+    }
+
+    fn adapt_node(&self, type_path: &str, layout: &str, fields: &[(u32, &str, &str)]) -> Result<Option<Value>> {
         self.check_type(type_path)?;
         let got = self.v["layout"].as_str().unwrap_or("");
         if got == layout {
@@ -407,6 +435,18 @@ impl<'a> Raw<'a> {
                         )));
                     }
                     if let Some(x) = had.and_then(|h| h.get(wname)) {
+                        // The written enum widens the model's (the code is a version behind): a
+                        // member the code lacks is refused, not guessed (spec/sdk-dsl.md 1).
+                        let model_enum = serde_json::from_str::<Value>(ty).ok().and_then(|me| me.get("enum").and_then(|e| e.as_array().cloned()));
+                        let unknown = match (x.as_str(), model_enum) {
+                            (Some(v), Some(ms)) if !ms.iter().any(|y| y["name"] == v) => Some(v),
+                            _ => None,
+                        };
+                        if let Some(v) = unknown {
+                            return Err(Error::SchemaMismatch(format!(
+                                "{type_path}.{name} (field {no}): the node, written with layout {got}, holds the enum member {v}, which the generated code (layout {layout}) does not have; regenerate it"
+                            )));
+                        }
                         out.insert(name.to_string(), x.clone());
                     }
                 }
@@ -458,6 +498,11 @@ impl<'a> Raw<'a> {
         self.v["key"].get("~").and_then(|o| o.as_str()).map(String::from)
     }
 
+    /// The path the server named for the node (a node read or listed; not one a program built).
+    pub fn path(&self) -> Option<Path> {
+        self.v["path"].as_str().map(Path::from_text)
+    }
+
     /// A text field's raw value (a variant's discriminator).
     pub fn text(&self, name: &str) -> Result<String> {
         self.field(name)
@@ -468,6 +513,26 @@ impl<'a> Raw<'a> {
         self.v.get("children").is_some()
     }
 
+    /// The listings a tree read cut (by `each`, or by the 1000 nodes of a tree) and where each
+    /// goes on: the listing's path with the `next` to give to `after` (docs/network-api.md,
+    /// Reads). An empty `next` is a listing the limit stopped before its first child: list it
+    /// from its start. Empty when nothing was cut and in a node read.
+    pub fn cuts(&self) -> Vec<Cut> {
+        self.v["next"]
+            .as_object()
+            .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|n| Cut { listing: k.clone(), next: n.to_string() })).collect())
+            .unwrap_or_default()
+    }
+
+    /// The children of one type as a page of their listing: `next` is set when the tree read cut
+    /// the listing (give it to `after` of the listing, as [`Cursor::next`]), `None` when the
+    /// listing was read to its end.
+    pub fn children_page<M: Model>(&self, type_name: &str) -> Result<Page<M>> {
+        let at = format!("{}/{type_name}", self.v["path"].as_str().unwrap_or(""));
+        let next = self.cuts().into_iter().find(|c| c.listing == at).map(|c| c.next);
+        Ok(Page { nodes: self.children(type_name)?, next, version: version_of(self.v)? })
+    }
+
     /// The children of one type, decoded: empty in a node read.
     pub fn children<M: Model>(&self, type_name: &str) -> Result<Vec<M>> {
         match self.v.get("children").and_then(|c| c.get(type_name)).and_then(|c| c.as_array()) {
@@ -475,6 +540,16 @@ impl<'a> Raw<'a> {
             Some(a) => a.iter().map(|v| M::from_raw(&self.sub(v))).collect(),
         }
     }
+}
+
+/// A listing that a tree read cut and where it goes on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cut {
+    /// The listing's path (`Customer/C9/Note`).
+    pub listing: String,
+    /// What a plain listing gives after the same last child; pass it as [`Cursor::next`] to
+    /// `after`. Empty: the listing was not started, read it from its start.
+    pub next: String,
 }
 
 /// A generated model of a node type.
@@ -545,6 +620,10 @@ impl Path {
         self.0.push_str(encoded);
         self
     }
+    /// A path as the server names it (the `path` of a node or a write's answer).
+    pub fn from_text(text: &str) -> Path {
+        Path(text.to_string())
+    }
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -579,6 +658,12 @@ pub trait CollPath {
 pub trait Patch {
     /// `fields` (values set) and `add` (numbers added).
     fn body(&self) -> (Map<String, Value>, Map<String, Value>);
+    /// The constraints of the fields it can set, as type descriptors (`("name", "string(20)")`);
+    /// generated code lists them, and an update is refused before it is sent when a value
+    /// breaks one ([`check_limits`]).
+    fn limits(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
 }
 
 /// A new node: its level (key parts) and its fields.
@@ -586,6 +671,87 @@ pub trait NewNode {
     /// The new node's level, encoded; `None` for an unkeyed type (the server adds a twin).
     fn level(&self) -> Option<String>;
     fn fields(&self) -> Map<String, Value>;
+    /// The constraints of its fields, as type descriptors (`("name", "string(20)")`).
+    fn limits(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
+    /// Checks the fields against their constraints, as the server does on a write: the UTF-8
+    /// bytes of a `string(n)`, the digits and fraction digits of a `decimal(p,s)`, the range of an
+    /// integer, the length of `bytes(n)`. Every write calls it before anything is sent; call it
+    /// yourself to validate input early. A required field cannot be missing: its Rust type is
+    /// not an `Option`. The failure is the 422 the server would answer
+    /// ([`ErrorKind::InvalidRequest`](crate::error::ErrorKind::InvalidRequest), whose
+    /// [`Error::field`] names the field).
+    fn validate(&self) -> Result<()> {
+        check_limits(self.limits(), &self.fields())
+    }
+}
+
+/// Refuses a value that breaks its field's constraint (OliviaDB/oliviadb#120): `fields` are the
+/// values as the network API writes them, `limits` the descriptors of the generated code.
+/// The server enforces the same on every write; this fails first, with the same 422.
+pub fn check_limits(limits: &[(&str, &str)], fields: &Map<String, Value>) -> Result<()> {
+    for (name, limit) in limits {
+        let Some(v) = fields.get(*name) else { continue };
+        if let Some(why) = limit_violation(limit, v) {
+            return Err(Error::Api(crate::error::Problem {
+                kind: "https://olivia-db.com/problems/invalid-request".into(),
+                title: "invalid request".into(),
+                status: 422,
+                detail: format!("{name}: {why}"),
+                retryable: false,
+                version: None,
+                members: Some(Box::new(crate::error::Members { field: Some((*name).to_string()), ..Default::default() })),
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// Why `v` breaks `limit` (a type descriptor), or `None`.
+fn limit_violation(limit: &str, v: &Value) -> Option<String> {
+    let args = |s: &str| -> Option<Vec<u32>> { s.split(',').map(|x| x.trim().parse().ok()).collect() };
+    if let Some(n) = limit.strip_prefix("string(").and_then(|r| r.strip_suffix(')')) {
+        let n: usize = n.split(',').next()?.trim().parse().ok()?;
+        let s = v.as_str()?;
+        return (s.len() > n).then(|| format!("{} bytes of UTF-8, at most {n}", s.len()));
+    }
+    if let Some(n) = limit.strip_prefix("bytes(").and_then(|r| r.strip_suffix(')')) {
+        let n: usize = n.trim().parse().ok()?;
+        let s = v.as_str()?;
+        return (s.len() != 2 * n).then(|| format!("{} bytes, bytes({n}) wants {n}", s.len() / 2));
+    }
+    if let Some(a) = limit.strip_prefix("decimal(").and_then(|r| r.strip_suffix(')')) {
+        let a = args(a)?;
+        let (prec, scale) = (*a.first()? as usize, *a.get(1)? as usize);
+        let text = match v {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            _ => return None,
+        };
+        let body = text.trim_start_matches(['+', '-']);
+        let (ip, fp) = body.split_once('.').unwrap_or((body, ""));
+        if fp.len() > scale {
+            return Some(format!("\"{text}\" has more than {scale} fraction digits"));
+        }
+        let digits = format!("{ip}{fp:0<scale$}");
+        if digits.trim_start_matches('0').len() > prec {
+            return Some(format!("\"{text}\" has more than {prec} digits"));
+        }
+        return None;
+    }
+    let (unsigned, bits) = match limit.strip_prefix("uint") {
+        Some(b) => (true, b),
+        None => (false, limit.strip_prefix("int")?),
+    };
+    let bits: u32 = bits.parse().ok()?;
+    let x: i128 = match v {
+        Value::Number(n) => n.as_i64().map(i128::from).or_else(|| n.as_u64().map(i128::from))?,
+        Value::String(s) => s.parse().ok()?,
+        _ => return None,
+    };
+    let (lo, hi) = if unsigned { (0, (1i128 << bits) - 1) } else { (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1) };
+    (x < lo || x > hi).then(|| format!("{x} is outside {lo}..={hi}"))
 }
 
 /// Grants: the generated code implements these on a path only when the profile it was
@@ -597,8 +763,138 @@ pub trait CanUpdate: NodePath {
     type Patch: Patch;
 }
 pub trait CanDelete: NodePath {}
-pub trait CanList: CollPath {}
+/// A comparison of a transaction's `check` (`spec`: network API, "Writes").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cmp {
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+}
+
+impl Cmp {
+    fn wire(self) -> &'static str {
+        match self {
+            Cmp::Eq => "eq",
+            Cmp::Ne => "ne",
+            Cmp::Gt => "gt",
+            Cmp::Ge => "ge",
+            Cmp::Lt => "lt",
+            Cmp::Le => "le",
+        }
+    }
+}
+
+/// The conditions of a `check`: the field values a node must hold (generated per node type:
+/// one builder method per field the profile shows and does not mask).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Where(Map<String, Value>);
+
+impl Where {
+    /// `field cmp value`; `Cmp::Eq` is written as the plain value.
+    pub fn with<T: Val>(mut self, field: &str, cmp: Cmp, v: &T) -> Where {
+        let j = v.to_json();
+        let c = if cmp == Cmp::Eq { j } else { json!({ cmp.wire(): j }) };
+        self.0.insert(field.to_string(), c);
+        self
+    }
+
+    /// The `where` parameter's text.
+    pub fn text(&self) -> String {
+        Value::Object(self.0.clone()).to_string()
+    }
+}
+
+/// A listing a filter may be put on (generated where the profile grants `list` and shows at
+/// least one field): the builder of its conditions, as a `check`'s.
+pub trait CanFilter: CanList {
+    type Where: From<Where> + Into<Where>;
+}
+
+/// A node on which a transaction may `check` field values (generated where the profile grants
+/// `get` and shows at least one field).
+pub trait CanCheck: NodePath {
+    /// The generated builder of this type's conditions.
+    type Where: From<Where> + Into<Where>;
+}
+
+/// A value an update of a transaction bound with `as` (`t.update_as`): a number the server
+/// computed (`add`), usable as a key part of a later operation of the same transaction
+/// (`t.insert_bound`) and read from the answer ([`Written::value`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bound {
+    name: String,
+    op: usize,
+    field: String,
+}
+
+pub trait CanList: CollPath {
+    /// The profile's limit for a listing (`list <type> limit N`): what a listing without
+    /// `.limit(n)` asks for, and the most `.limit(n)` may ask for. `None`: the server's default.
+    const LIMIT: Option<u32> = None;
+}
 pub trait CanInsert: CollPath {}
+/// Generated where the profile grants both `insert` and `update` of every field a new node sets
+/// and the type has a unique key: `put` updates the node when it exists and inserts it when it
+/// does not.
+pub trait CanPut: CollPath {}
+
+/// Types for the doctests that show the compiler warning on a request that is never sent.
+#[doc(hidden)]
+pub mod doc_fixture {
+    use super::*;
+    pub struct Note;
+    impl Model for Note {
+        const TYPE: &'static str = "Note";
+        const LAYOUT: &'static str = "sha256:00";
+        const FIELDS: &'static [(u32, &'static str, &'static str)] = &[];
+        fn decode(_: &Raw) -> Result<Self> {
+            Ok(Note)
+        }
+        fn to_fields(&self) -> Map<String, Value> {
+            Map::new()
+        }
+    }
+    pub struct NewNote;
+    impl NewNode for NewNote {
+        fn level(&self) -> Option<String> {
+            None
+        }
+        fn fields(&self) -> Map<String, Value> {
+            Map::new()
+        }
+    }
+    pub struct Notes;
+    impl CollPath for Notes {
+        type Model = Note;
+        type New = NewNote;
+        fn path(&self) -> Path {
+            Path::root("Note")
+        }
+    }
+    impl CanInsert for Notes {}
+    impl CanList for Notes {}
+    pub struct NotePath;
+    impl NodePath for NotePath {
+        type Model = Note;
+        fn path(&self) -> Path {
+            Path::root("Note").key(["1"])
+        }
+    }
+    impl CanDelete for NotePath {}
+    impl CanGet for NotePath {}
+    pub struct Refuse;
+    impl crate::Transport for Refuse {
+        fn send(&self, _: &str, _: &str, _: Option<&str>) -> Result<(u16, String)> {
+            Err(Error::connect("fixture"))
+        }
+    }
+    pub fn db() -> Db {
+        Db::new(Conn::Http(Box::new(Refuse)))
+    }
+}
 
 // ---- the connection ----
 
@@ -607,6 +903,110 @@ pub trait CanInsert: CollPath {}
 pub enum Conn {
     Http(Box<dyn Transport + Send + Sync>),
     Native(Native),
+    /// A native connection on tokio ([`crate::native::AsyncNative`]); see [`AsyncConn`].
+    #[cfg(feature = "async")]
+    Async(AsyncConn),
+}
+
+/// A [`crate::native::AsyncNative`] as the connection of a typed [`Db`] (feature `async`,
+/// OliviaDB/oliviadb#105). The typed builders are blocking calls, so a request is made from a
+/// thread that is not a runtime worker (the blocking pool, as [`crate::aio::AsyncDb`] does) and
+/// its transport work is done on the runtime the connection was made on: no thread per
+/// connection, and when [`crate::aio::AsyncDb::run`]'s future is dropped the request in flight is
+/// cancelled on the server (CANCEL), not just abandoned. Calling a builder's `send()` from a
+/// runtime worker thread panics, as tokio's `block_on` does.
+#[cfg(feature = "async")]
+#[derive(Clone)]
+pub struct AsyncConn {
+    n: crate::native::AsyncNative,
+    rt: tokio::runtime::Handle,
+}
+
+#[cfg(feature = "async")]
+impl AsyncConn {
+    /// `n`, with the current tokio runtime for its transport work (call it inside the runtime).
+    pub fn new(n: crate::native::AsyncNative) -> AsyncConn {
+        AsyncConn { n, rt: tokio::runtime::Handle::current() }
+    }
+
+    /// The connection.
+    pub fn native(&self) -> &crate::native::AsyncNative {
+        &self.n
+    }
+
+    /// `f` on the runtime, for a stream's next item (`None` at its end); not cancellable by [`Cancel`].
+    fn block_opt<T>(&self, f: impl std::future::Future<Output = Option<T>>) -> Option<T> {
+        self.rt.block_on(f)
+    }
+
+    /// Waits for `f` on the runtime, unless the current request was cancelled ([`Cancel`]).
+    fn block<T>(&self, f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+        let cancel = CANCEL.with(|c| c.borrow().clone());
+        self.rt.block_on(async move {
+            match cancel {
+                None => f.await,
+                Some(c) => tokio::select! {
+                    r = f => r,
+                    () = c.cancelled() => Err(Error::io("the request was cancelled (its future was dropped)")),
+                },
+            }
+        })
+    }
+}
+
+#[cfg(feature = "async")]
+impl From<AsyncConn> for Conn {
+    fn from(a: AsyncConn) -> Conn {
+        Conn::Async(a)
+    }
+}
+
+/// A flag a request's owner sets when it no longer waits for the answer; the requests a thread
+/// makes while it is installed ([`Cancel::install`]) stop at once with an error and cancel on the
+/// server.
+#[cfg(feature = "async")]
+#[derive(Default)]
+pub struct Cancel {
+    flag: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+#[cfg(feature = "async")]
+std::thread_local! {
+    static CANCEL: std::cell::RefCell<Option<std::sync::Arc<Cancel>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "async")]
+impl Cancel {
+    pub fn cancel(&self) {
+        self.flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+    async fn cancelled(&self) {
+        loop {
+            let n = self.notify.notified();
+            if self.flag.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            n.await;
+        }
+    }
+    /// Makes this thread's requests cancellable by `c` until the guard is dropped.
+    pub fn install(c: &std::sync::Arc<Cancel>) -> CancelGuard {
+        CANCEL.with(|x| *x.borrow_mut() = Some(c.clone()));
+        CancelGuard
+    }
+}
+
+/// See [`Cancel::install`].
+#[cfg(feature = "async")]
+pub struct CancelGuard;
+
+#[cfg(feature = "async")]
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        CANCEL.with(|x| *x.borrow_mut() = None);
+    }
 }
 
 #[cfg(feature = "http")]
@@ -619,6 +1019,17 @@ impl From<crate::Client> for Conn {
 impl From<Native> for Conn {
     fn from(n: Native) -> Conn {
         Conn::Native(n)
+    }
+}
+
+/// Polls a future that never waits (the `async` primitives over a blocking connection) to its
+/// end. A future that is not ready after one poll is a bug of this crate, reported as an error.
+fn poll_ready<T>(f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    let mut f = std::pin::pin!(f);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match f.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(r) => r,
+        std::task::Poll::Pending => Err(Error::Config("internal error: a blocking connection's request did not finish at once".into())),
     }
 }
 
@@ -642,43 +1053,125 @@ impl Conn {
         crate::typed::decode(method, path, st, &text)
     }
 
+    /// Runs a request made of this connection's `async` primitives to its end on the calling
+    /// thread: over HTTP and the blocking native client the primitives never wait, so one poll
+    /// finishes them; over [`AsyncConn`] the runtime drives the future (and a [`Cancel`] stops it).
+    fn drive<T>(&self, f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+        match self {
+            #[cfg(feature = "async")]
+            Conn::Async(a) => a.block(f),
+            _ => poll_ready(f),
+        }
+    }
+
+    /// Whether `send_async` and the other `*_async` methods can run: only over a native
+    /// connection on tokio, where a request is socket work on the runtime and holds no thread.
+    #[cfg(feature = "async")]
+    fn require_async(&self) -> Result<()> {
+        match self {
+            Conn::Async(_) => Ok(()),
+            _ => Err(Error::Config(
+                "an async request needs a Db over a native connection on tokio (AsyncDb::native); over HTTP or the blocking native client use AsyncDb::run, which runs the blocking request on tokio's blocking pool".into(),
+            )),
+        }
+    }
+
     /// A node, tree or listing as the network API's JSON (rows given in that form).
-    fn read(&self, path: &Path, params: &[(&str, String)], listing: bool) -> Result<Value> {
+    async fn read(&self, path: &Path, params: &[(&str, String)], listing: bool) -> Result<Value> {
         match self {
             Conn::Http(_) => self.http("GET", &format!("/v1/aggregates/{path}{}", query(params)), None),
             Conn::Native(n) => {
                 let p: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
                 n.get(path.as_str(), &p)?.to_json(listing)
             }
+            #[cfg(feature = "async")]
+            Conn::Async(a) => {
+                let p: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                a.n.get(path.as_str(), &p).await?.to_json(listing)
+            }
         }
     }
 
-    fn write(&self, method: &str, path: &Path, body: &Value) -> Result<Value> {
+    /// `POST /v1/aggregates:batchGet`.
+    async fn batch_get(&self, body: &Value) -> Result<Value> {
+        match self {
+            Conn::Http(_) => self.http("POST", "/v1/aggregates:batchGet", Some(body)),
+            Conn::Native(n) => match n.batch_get(body)? {
+                (st, v) if (200..300).contains(&st) => Ok(v),
+                (st, v) => Err(api(st, &v)),
+            },
+            #[cfg(feature = "async")]
+            Conn::Async(a) => match a.n.batch_get(body).await? {
+                (st, v) if (200..300).contains(&st) => Ok(v),
+                (st, v) => Err(api(st, &v)),
+            },
+        }
+    }
+
+    async fn write(&self, method: &str, path: &Path, body: &Value) -> Result<Value> {
         match self {
             Conn::Http(_) => self.http(method, &format!("/v1/aggregates/{path}"), Some(body)),
             Conn::Native(n) => match n.write(method, path.as_str(), body)? {
                 (st, v) if (200..300).contains(&st) => Ok(v),
                 (st, v) => Err(api(st, &v)),
             },
-        }
-    }
-
-    fn txn(&self, body: &Value) -> Result<Value> {
-        match self {
-            Conn::Http(_) => self.http("POST", "/v1/txn", Some(body)),
-            Conn::Native(n) => match n.txn(body)? {
+            #[cfg(feature = "async")]
+            Conn::Async(a) => match a.n.write(method, path.as_str(), body).await? {
                 (st, v) if (200..300).contains(&st) => Ok(v),
                 (st, v) => Err(api(st, &v)),
             },
         }
     }
 
-    /// A lookup's results as (indexed path, record path, root node in JSON form).
-    fn lookup(&self, index: &str, key: &str) -> Result<Vec<(String, String, Option<Value>)>> {
+    async fn txn(&self, body: &Value) -> Result<Value> {
+        match self {
+            Conn::Http(_) => self.http("POST", "/v1/txn", Some(body)),
+            Conn::Native(n) => match n.txn(body)? {
+                (st, v) if (200..300).contains(&st) => Ok(v),
+                (st, v) => Err(api(st, &v)),
+            },
+            #[cfg(feature = "async")]
+            Conn::Async(a) => match a.n.txn(body).await? {
+                (st, v) if (200..300).contains(&st) => Ok(v),
+                (st, v) => Err(api(st, &v)),
+            },
+        }
+    }
+
+    /// The JSON answer of a `count=true` read of a listing (`lookup`: false) or an index.
+    async fn count_read(&self, lookup: bool, path: &str, params: &[(&str, String)]) -> Result<Value> {
+        let mut params = params.to_vec();
+        params.push(("count", "true".to_string()));
         match self {
             Conn::Http(_) => {
-                let v = self.http("GET", &format!("/v1/lookup/{}{}", enc(index), query(&[("key", key.to_string())])), None)?;
-                Ok(v["results"]
+                let head = if lookup { format!("/v1/lookup/{}", enc(path)) } else { format!("/v1/aggregates/{path}") };
+                self.http("GET", &format!("{head}{}", query(&params)), None)
+            }
+            Conn::Native(n) => {
+                let p: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                n.count(lookup, path, &p)
+            }
+            #[cfg(feature = "async")]
+            Conn::Async(a) => {
+                let p: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                a.n.count(lookup, path, &p).await
+            }
+        }
+    }
+
+    /// A lookup's results as (indexed path, record path, root node in JSON form).
+    async fn lookup(&self, index: &str, key: &str) -> Result<Vec<(String, String, Option<Value>)>> {
+        let p = if key.is_empty() { vec![] } else { vec![("key", key.to_string())] };
+        Ok(self.lookup_page(index, &p).await?.0)
+    }
+
+    /// A page of an index: the hits, the `next` cursor and the version.
+    #[allow(clippy::type_complexity)]
+    async fn lookup_page(&self, index: &str, params: &[(&str, String)]) -> Result<(Vec<(String, String, Option<Value>)>, Option<String>, u64)> {
+        match self {
+            Conn::Http(_) => {
+                let v = self.http("GET", &format!("/v1/lookup/{}{}", enc(index), query(params)), None)?;
+                let hits: Vec<(String, String, Option<Value>)> = v["results"]
                     .as_array()
                     .map(|a| {
                         a.iter()
@@ -691,43 +1184,59 @@ impl Conn {
                             })
                             .collect()
                     })
-                    .unwrap_or_default())
+                    .unwrap_or_default();
+                Ok((hits, v["next"].as_str().map(String::from), v["version"].as_u64().unwrap_or(0)))
             }
             Conn::Native(n) => {
-                let rows = n.lookup(index, &[("key", key)])?;
-                let mut out = vec![];
-                for e in rows.entries() {
-                    match e? {
-                        crate::native::Entry::Node(node) => {
-                            let root = Value::Object(node.to_json("", true)?);
-                            let record = root["path"].as_str().unwrap_or("").to_string();
-                            out.push((node.hit.map(String::from).unwrap_or_else(|| record.clone()), record, Some(root)));
-                        }
-                        crate::native::Entry::Paths(record, hit) => out.push((hit.to_string(), record.to_string(), None)),
-                    }
-                }
-                Ok(out)
+                let p: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                let rows = n.lookup(index, &p)?;
+                Conn::lookup_rows(&rows)
+            }
+            #[cfg(feature = "async")]
+            Conn::Async(a) => {
+                let p: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                let rows = a.n.lookup(index, &p).await?;
+                Conn::lookup_rows(&rows)
             }
         }
     }
 
-    fn search(&self, aggregate: &str, body: &Value) -> Result<Vec<(Value, f64)>> {
+    #[allow(clippy::type_complexity)]
+    fn lookup_rows(rows: &crate::native::Rows) -> Result<(Vec<(String, String, Option<Value>)>, Option<String>, u64)> {
+        let mut out = vec![];
+        for e in rows.entries() {
+            match e? {
+                crate::native::Entry::Node(node) => {
+                    let root = Value::Object(node.to_json("", true)?);
+                    let record = root["path"].as_str().unwrap_or("").to_string();
+                    out.push((node.hit.map(String::from).unwrap_or_else(|| record.clone()), record, Some(root)));
+                }
+                crate::native::Entry::Paths(record, hit) => out.push((hit.to_string(), record.to_string(), None)),
+            }
+        }
+        Ok((out, rows.next.clone(), rows.version.unwrap_or(0)))
+    }
+
+    async fn search(&self, aggregate: &str, body: &Value) -> Result<Vec<(Value, f64)>> {
         match self {
             Conn::Http(_) => {
                 let v = self.http("POST", &format!("/v1/search/{}", enc(aggregate)), Some(body))?;
                 Ok(v["results"].as_array().map(|a| a.iter().map(|h| (h.clone(), h["score"].as_f64().unwrap_or(0.0))).collect()).unwrap_or_default())
             }
-            Conn::Native(n) => {
-                let rows = n.search(aggregate, body)?;
-                let mut out = vec![];
-                for node in rows.nodes() {
-                    let node = node?;
-                    let parent = node.parent.unwrap_or("").to_string();
-                    out.push((Value::Object(node.to_json(&parent, true)?), node.score.unwrap_or(0.0) as f64));
-                }
-                Ok(out)
-            }
+            Conn::Native(n) => Conn::search_rows(&n.search(aggregate, body)?),
+            #[cfg(feature = "async")]
+            Conn::Async(a) => Conn::search_rows(&a.n.search(aggregate, body).await?),
         }
+    }
+
+    fn search_rows(rows: &crate::native::Rows) -> Result<Vec<(Value, f64)>> {
+        let mut out = vec![];
+        for node in rows.nodes() {
+            let node = node?;
+            let parent = node.parent.unwrap_or("").to_string();
+            out.push((Value::Object(node.to_json(&parent, true)?), node.score.unwrap_or(0.0) as f64));
+        }
+        Ok(out)
     }
 }
 
@@ -750,6 +1259,8 @@ impl LayoutSource for Db {
     fn layout_fields(&self, id: &str) -> Result<Option<crate::native::LayoutFields>> {
         match &self.conn {
             Conn::Native(n) => Ok(n.layout_fields(id)),
+            #[cfg(feature = "async")]
+            Conn::Async(a) => Ok(a.n.layout_fields(id)),
             Conn::Http(_) => {
                 if let Some(f) = self.layouts.read().unwrap().get(id) {
                     return Ok(Some(f.clone()));
@@ -795,6 +1306,27 @@ impl Db {
         Get { db: self, p, tree: false, each: None, as_of: None }
     }
 
+    /// Several nodes in one request and one snapshot (`POST /v1/aggregates:batchGet`): the
+    /// answer has an outcome per path, in the order given, so a node the profile does not grant
+    /// or that is not there fails alone ([`BatchItem::node`]). At most 100 paths (10 with
+    /// `.tree()`).
+    ///
+    /// ```no_run
+    /// # use oliviadb::dsl::doc_fixture::*;
+    /// # let db = db();
+    /// let batch = db.get_many([NotePath, NotePath]).send()?;
+    /// for item in &batch.items {
+    ///     match &item.node {
+    ///         Ok(note) => { let _ = note; }
+    ///         Err(e) => eprintln!("{}: {e}", item.path),
+    ///     }
+    /// }
+    /// # Ok::<(), oliviadb::Error>(())
+    /// ```
+    pub fn get_many<P: CanGet>(&self, paths: impl IntoIterator<Item = P>) -> GetMany<'_, P> {
+        GetMany { db: self, paths: paths.into_iter().collect(), tree: false, each: None, as_of: None }
+    }
+
     /// A page of a listing.
     pub fn list<C: CanList>(&self, c: C) -> List<'_, C> {
         List { db: self, c, params: vec![] }
@@ -802,7 +1334,7 @@ impl Db {
 
     /// The records an index finds.
     pub fn lookup<K: LookupKey>(&self, k: K) -> Lookup<'_, K> {
-        Lookup { db: self, k }
+        Lookup { db: self, k, params: vec![] }
     }
 
     /// Ranked text search over an aggregate.
@@ -810,16 +1342,78 @@ impl Db {
         Search { db: self, s, text: text.to_string(), budget: None, limit: None }
     }
 
+    /// Insert a node. Nothing is written until `.send()`: the builder is `#[must_use]`, so a
+    /// call without it is a compiler warning.
+    ///
+    /// ```
+    /// # #![deny(unused_must_use)]
+    /// # use oliviadb::dsl::doc_fixture::*;
+    /// # use oliviadb::dsl::*;
+    /// # let db = db();
+    /// let _ = db.insert(Notes, NewNote).send();
+    /// ```
+    ///
+    /// ```compile_fail
+    /// # #![deny(unused_must_use)]
+    /// # use oliviadb::dsl::doc_fixture::*;
+    /// # let db = db();
+    /// db.insert(Notes, NewNote); // warning: unused `Insert` that must be used
+    /// ```
     pub fn insert<C: CanInsert>(&self, c: C, new: C::New) -> Insert<'_, C> {
         Insert { db: self, c, new, position: None }
     }
 
+    /// Insert many nodes: they are cut into chunks (default 100) and each chunk is one transaction
+    /// (`POST /v1/txn`), all or none, so a failed chunk fails its nodes together. A chunk must
+    /// fit the profile's bound on a transaction (`txn scope ... max N records`): a larger one is
+    /// refused (413, `txn-too-large`) and its nodes are failed, so set `.chunk(n)` to the bound. `.send()` gives
+    /// the outcome of every node. By default the chunks go one after another and the first failed
+    /// chunk stops the rest ([`ItemOutcome::NotSent`]); `.concurrency(n)` (`n` > 1) sends up to `n`
+    /// chunks at once, every chunk is attempted, and the nodes are inserted in no fixed order.
+    /// A write that was sent and got no answer is not sent again: its chunk is failed with
+    /// [`Error::outcome_unknown`], read before you write again. A server that is busy (429, 503)
+    /// is waited for by the client's own retry rules; nothing else is retried here, so a bulk
+    /// load slows itself by lowering `concurrency`.
+    pub fn insert_many<C: CanInsert, I: IntoIterator<Item = C::New>>(&self, c: C, items: I) -> InsertMany<'_, C> {
+        InsertMany { db: self, c, items: items.into_iter().collect(), chunk: 100, concurrency: 1 }
+    }
+
+    /// An update of the node when it exists and an insert when it does not, in one transaction
+    /// (`POST /v1/txn`, op `put`): [`Written::op`] says which. The node is named by the key in
+    /// `new`. Nothing is written until `.send()` (`#[must_use]`). A write that was sent and got
+    /// no answer is not sent again ([`Error::outcome_unknown`]): read the node before writing it
+    /// again.
+    pub fn put<C: CanPut>(&self, c: C, new: C::New) -> Put<'_, C> {
+        Put { db: self, c, new }
+    }
+
     pub fn update<P: CanUpdate>(&self, p: P, patch: P::Patch) -> Result<Written> {
+        self.conn.drive(self.update_a(p, patch))
+    }
+
+    async fn update_a<P: CanUpdate>(&self, p: P, patch: P::Patch) -> Result<Written> {
         let (f, a) = patch.body();
-        let v = self.conn.write("PATCH", &p.path(), &write_body(f, a))?;
+        check_limits(patch.limits(), &f)?;
+        let v = self.conn.write("PATCH", &p.path(), &write_body(f, a)).await?;
         Written::of(&v)
     }
 
+    /// [`Db::update`] as a future: socket work on the runtime, no thread held (needs a `Db` over
+    /// [`crate::native::AsyncNative`]; dropping the future cancels the request on the server).
+    #[cfg(feature = "async")]
+    pub async fn update_async<P: CanUpdate>(&self, p: P, patch: P::Patch) -> Result<Written> {
+        self.conn.require_async()?;
+        self.update_a(p, patch).await
+    }
+
+    /// Delete a node. Nothing is deleted until `.send()` (`#[must_use]`).
+    ///
+    /// ```compile_fail
+    /// # #![deny(unused_must_use)]
+    /// # use oliviadb::dsl::doc_fixture::*;
+    /// # let db = db();
+    /// db.delete(NotePath); // unused `Delete` that must be used
+    /// ```
     pub fn delete<P: CanDelete>(&self, p: P) -> Delete<'_, P> {
         Delete { db: self, p, if_exists: false }
     }
@@ -847,11 +1441,47 @@ impl Db {
     {
         let mut last = None;
         for _ in 0..=TXN_RETRIES {
-            let mut t = Txn { db: self, ops: vec![] };
+            let mut t = Txn { db: self, ops: vec![], bound: vec![] };
             f(&mut t)?;
-            match self.conn.txn(&json!({"ops": t.ops})) {
+            match self.conn.drive(self.conn.txn(&json!({"ops": t.ops}))) {
                 Ok(v) => return Written::of(&v),
-                Err(e) if e.status() == Some(412) => last = Some(e),
+                // A failed `check` fails again in the same way: only `unchanged` is run again.
+                Err(Error::Api(p)) if p.status == 412 && p.field().is_none() => last = Some(Error::Api(p)),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last.unwrap())
+    }
+}
+
+#[cfg(feature = "async")]
+impl Db {
+    /// [`Db::txn`] for async code: `f` collects the operations and may read (`t.get_async(..).await`,
+    /// `t.update_checked_async(..).await`), then they are sent as one `POST /v1/txn`; a 412 runs
+    /// `f` again, at most [`TXN_RETRIES`] times. Needs a `Db` over [`crate::native::AsyncNative`];
+    /// no thread is held. The closure returns a boxed future, as sqlx's does:
+    ///
+    /// ```ignore
+    /// db.txn_async(|t| Box::pin(async move {
+    ///     let (note, v) = t.get_async(NotePath).await?;
+    ///     t.unchanged_since(&NotePath, v)?;
+    ///     t.update(NotePath, NoteChange::default().title("x"))?;
+    ///     Ok(())
+    /// })).await?;
+    /// ```
+    pub async fn txn_async<F>(&self, mut f: F) -> Result<Written>
+    where
+        F: for<'t> FnMut(&'t mut Txn<'_>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 't>>,
+    {
+        self.conn.require_async()?;
+        let mut last = None;
+        for _ in 0..=TXN_RETRIES {
+            let mut t = Txn { db: self, ops: vec![], bound: vec![] };
+            f(&mut t).await?;
+            let body = json!({"ops": t.ops});
+            match self.conn.txn(&body).await {
+                Ok(v) => return Written::of(&v),
+                Err(Error::Api(p)) if p.status == 412 && p.field().is_none() => last = Some(Error::Api(p)),
                 Err(e) => return Err(e),
             }
         }
@@ -880,18 +1510,51 @@ fn version_of(v: &Value) -> Result<Version> {
 /// A write's answer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Written {
+    /// The `values` each operation answered (`add` results), by operation.
+    pub values: Vec<Map<String, Value>>,
     pub version: Version,
     /// The written node's path, when the answer names it (an insert: a twin's path carries
     /// the ordinal the server gave it).
     pub path: Option<String>,
+    /// What each operation did, as the server answered: `"insert"` or `"update"` (a `put` says
+    /// which), `"delete"`, `"unchanged"`, `"check"`.
+    pub ops: Vec<String>,
+    /// The write committed but its answer did not fit a frame of the native protocol, so the
+    /// server left the per-operation results out (`results_omitted`; spec native-protocol.md 4):
+    /// `values`, `ops` and `path` are then empty. It is applied: do not send it again, read the
+    /// data back.
+    pub results_omitted: bool,
 }
 
 impl Written {
     fn of(v: &Value) -> Result<Written> {
-        Ok(Written { version: version_of(v)?, path: v["path"].as_str().map(String::from) })
+        let values = v["results"].as_array().map(|a| a.iter().map(|r| r["values"].as_object().cloned().unwrap_or_default()).collect()).unwrap_or_default();
+        let ops = v["results"].as_array().map(|a| a.iter().map(|r| r["op"].as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
+        Ok(Written {
+            values,
+            version: version_of(v)?,
+            path: v["path"].as_str().map(String::from),
+            ops,
+            results_omitted: v["results_omitted"].as_bool().unwrap_or(false),
+        })
+    }
+
+    /// What the one operation of this write did (`ops[0]`); `None` when it had several.
+    pub fn op(&self) -> Option<&str> {
+        match self.ops.as_slice() {
+            [o] if !o.is_empty() => Some(o),
+            _ => None,
+        }
+    }
+
+    /// The value a bound `update_as` answered, as the server computed it (a number, or a decimal's
+    /// text). `None` when the answer holds no value for it.
+    pub fn value(&self, b: &Bound) -> Option<&Value> {
+        self.values.get(b.op)?.get(&b.field)
     }
 }
 
+#[must_use = "a request does nothing until .send() is called"]
 pub struct Get<'a, P> {
     db: &'a Db,
     p: P,
@@ -924,15 +1587,50 @@ impl<P: CanGet> Get<'_, P> {
     }
     /// The model and the version it was read at.
     pub fn send_versioned(self) -> Result<(P::Model, Version)> {
-        let v = self.db.conn.read(&self.p.path(), &self.params(), false)?;
+        self.db.conn.drive(self.versioned())
+    }
+    async fn versioned(self) -> Result<(P::Model, Version)> {
+        let v = self.db.conn.read(&self.p.path(), &self.params(), false).await?;
         Ok((P::Model::from_raw(&Raw { v: &v, layouts: Some(self.db) })?, version_of(&v)?))
+    }
+    async fn cuts(self) -> Result<(P::Model, Version, Vec<Cut>)> {
+        let v = self.db.conn.read(&self.p.path(), &self.params(), false).await?;
+        let raw = Raw { v: &v, layouts: Some(self.db) };
+        Ok((P::Model::from_raw(&raw)?, version_of(&v)?, raw.cuts()))
+    }
+    /// [`Get::send`] as a future (see [`Db::update_async`]: needs a `Db` over `AsyncNative`).
+    #[cfg(feature = "async")]
+    pub async fn send_async(self) -> Result<P::Model> {
+        Ok(self.send_versioned_async().await?.0)
+    }
+    /// [`Get::send_versioned`] as a future.
+    #[cfg(feature = "async")]
+    pub async fn send_versioned_async(self) -> Result<(P::Model, Version)> {
+        self.db.conn.require_async()?;
+        self.versioned().await
+    }
+    /// [`Get::send_cuts`] as a future.
+    #[cfg(feature = "async")]
+    pub async fn send_cuts_async(self) -> Result<(P::Model, Version, Vec<Cut>)> {
+        self.db.conn.require_async()?;
+        self.cuts().await
+    }
+    /// The model, the version and the listings the read cut: `each` cuts a listing with more
+    /// than `n` children, and a tree is cut at 1000 nodes. Continue a cut listing with `list`
+    /// and `after(Cursor::next(&cut.next))`, as of the version.
+    pub fn send_cuts(self) -> Result<(P::Model, Version, Vec<Cut>)> {
+        self.db.conn.drive(self.cuts())
     }
     /// The answer's rows, undecoded (native protocol only).
     pub fn rows(self) -> Result<crate::native::Rows> {
-        let Conn::Native(n) = &self.db.conn else { return Err(Error::Config("rows: the database is not connected over the native protocol".into())) };
         let q = self.params();
         let p: Vec<(&str, &str)> = q.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        n.get(self.p.path().as_str(), &p)
+        match &self.db.conn {
+            Conn::Native(n) => n.get(self.p.path().as_str(), &p),
+            #[cfg(feature = "async")]
+            Conn::Async(a) => a.block(a.n.get(self.p.path().as_str(), &p)),
+            Conn::Http(_) => Err(Error::Config("rows: the database is not connected over the native protocol".into())),
+        }
     }
 }
 
@@ -946,6 +1644,173 @@ impl<P: CanTree> Get<'_, P> {
     pub fn each(mut self, n: u32) -> Self {
         self.each = Some(n);
         self
+    }
+}
+
+/// Several nodes read in one request ([`Db::get_many`]).
+#[must_use = "a request does nothing until .send() is called"]
+pub struct GetMany<'a, P> {
+    db: &'a Db,
+    paths: Vec<P>,
+    tree: bool,
+    each: Option<u32>,
+    as_of: Option<Version>,
+}
+
+/// One path of a [`Batch`]: the node, or why that path alone failed.
+#[derive(Debug)]
+pub struct BatchItem<M> {
+    pub path: String,
+    /// The model, or the problem of that path's own read ([`Error::Api`] with its status: 403
+    /// not granted, 404 missing or hidden, ...).
+    pub node: Result<M>,
+}
+
+/// The answer of [`Db::get_many`]: one item per path asked, in that order, all read at `version`.
+#[derive(Debug)]
+pub struct Batch<M> {
+    pub items: Vec<BatchItem<M>>,
+    pub version: Version,
+}
+
+impl<M> Batch<M> {
+    /// The nodes that were read, in order; the paths that failed are left out.
+    pub fn found(self) -> Vec<M> {
+        self.items.into_iter().filter_map(|i| i.node.ok()).collect()
+    }
+}
+
+impl<P: CanGet> GetMany<'_, P> {
+    pub fn as_of(mut self, v: Version) -> Self {
+        self.as_of = Some(v);
+        self
+    }
+    pub fn send(self) -> Result<Batch<P::Model>> {
+        self.db.conn.drive(self.run())
+    }
+    /// [`GetMany::send`] as a future (needs a `Db` over `AsyncNative`).
+    #[cfg(feature = "async")]
+    pub async fn send_async(self) -> Result<Batch<P::Model>> {
+        self.db.conn.require_async()?;
+        self.run().await
+    }
+    async fn run(self) -> Result<Batch<P::Model>> {
+        let mut body = serde_json::json!({"paths": self.paths.iter().map(|p| p.path().as_str().to_string()).collect::<Vec<_>>()});
+        if self.tree {
+            body["tree"] = true.into();
+        }
+        if let Some(n) = self.each {
+            body["each"] = n.into();
+        }
+        if let Some(v) = self.as_of {
+            body["as_of"] = v.0.to_string().into();
+        }
+        let v = self.db.conn.batch_get(&body).await?;
+        let results = v["results"].as_array().ok_or_else(|| Error::Decode("batchGet: no results".into()))?;
+        if results.len() != self.paths.len() {
+            return Err(Error::Decode(format!("batchGet: {} results for {} paths", results.len(), self.paths.len())));
+        }
+        let items = results
+            .iter()
+            .map(|r| {
+                let path = r["path"].as_str().unwrap_or("").to_string();
+                let node = match r["status"].as_u64() {
+                    Some(200) => P::Model::from_raw(&Raw { v: &r["node"], layouts: Some(self.db) }),
+                    st => Err(Error::Api(Problem::from_response(st.unwrap_or(0) as u16, &r["error"].to_string()))),
+                };
+                BatchItem { path, node }
+            })
+            .collect();
+        Ok(Batch { items, version: version_of(&v)? })
+    }
+}
+
+impl<P: CanTree> GetMany<'_, P> {
+    /// Each node with its subtree (at most 10 paths).
+    pub fn tree(mut self) -> Self {
+        self.tree = true;
+        self
+    }
+    pub fn each(mut self, n: u32) -> Self {
+        self.each = Some(n);
+        self
+    }
+}
+
+/// A field of the model `M`, of the type `T`, that a listing's [`List::sum`], [`List::min`] and
+/// [`List::max`] take. The generated code has one per field the profile shows as stored
+/// (`NoteFields::amount()`); a masked or hidden field has none. Build one by hand only to send
+/// what the generated code does not offer (the server then answers 403 for a masked field).
+pub struct Field<M, T> {
+    name: &'static str,
+    _t: PhantomData<fn() -> (M, T)>,
+}
+
+impl<M, T> Field<M, T> {
+    pub const fn new(name: &'static str) -> Field<M, T> {
+        Field { name, _t: PhantomData }
+    }
+    /// The field's name in the schema.
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+}
+
+impl<M, T> Clone for Field<M, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<M, T> Copy for Field<M, T> {}
+impl<M, T> fmt::Debug for Field<M, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Field({})", self.name)
+    }
+}
+
+/// Field types that have an order, so a listing has their `min` and `max`: integers, floats,
+/// strings, [`Decimal`], [`Date`] and [`Timestamp`] (`spec/native-protocol.md` 4.7).
+pub trait Ordered: Val + PartialOrd {}
+macro_rules! ordered {
+    ($($t:ty),*) => {$(impl Ordered for $t {})*};
+}
+ordered!(i8, i16, i32, i64, u8, u16, u32, u64, f32, f64, String, Decimal, Date, Timestamp);
+
+/// Field types that have a `sum`: integers (the sum is an `i128`) and [`Decimal`] (exact). A
+/// float has none: its sum would depend on the order of the additions.
+pub trait Summable: Val {
+    type Sum: Copy + fmt::Debug;
+    #[doc(hidden)]
+    fn sum_from_json(v: &Value) -> Option<Self::Sum>;
+    #[doc(hidden)]
+    fn sum_add(a: Self::Sum, b: Self::Sum) -> Option<Self::Sum>;
+}
+macro_rules! summable_ints {
+    ($($t:ty),*) => {$(
+        impl Summable for $t {
+            type Sum = i128;
+            fn sum_from_json(v: &Value) -> Option<i128> {
+                match v {
+                    Value::String(s) => s.parse().ok(),
+                    Value::Number(n) => n.as_i64().map(i128::from).or_else(|| n.as_u64().map(i128::from)),
+                    _ => None,
+                }
+            }
+            fn sum_add(a: i128, b: i128) -> Option<i128> {
+                a.checked_add(b)
+            }
+        }
+    )*};
+}
+summable_ints!(i8, i16, i32, i64, u8, u16, u32, u64);
+impl Summable for Decimal {
+    type Sum = Decimal;
+    fn sum_from_json(v: &Value) -> Option<Decimal> {
+        <Decimal as Val>::from_json(v)
+    }
+    fn sum_add(a: Decimal, b: Decimal) -> Option<Decimal> {
+        let s = a.scale.max(b.scale);
+        Some(Decimal { unscaled: a.at(s)?.checked_add(b.at(s)?)?, scale: s })
     }
 }
 
@@ -984,15 +1849,20 @@ impl From<&String> for Cursor {
     }
 }
 
+#[must_use = "a request does nothing until .send() is called"]
 pub struct List<'a, C> {
     db: &'a Db,
     c: C,
     params: Vec<(&'static str, String)>,
 }
 
-impl<C: CanList> List<'_, C> {
+impl<'a, C: CanList> List<'a, C> {
     pub fn after(mut self, k: impl Into<Cursor>) -> Self {
-        self.params.push(("after", k.into().0));
+        let k = k.into().0;
+        // The empty `next` of a listing a cut tree never started: no `after`.
+        if !k.is_empty() {
+            self.params.push(("after", k));
+        }
         self
     }
     pub fn to(mut self, k: impl Into<Cursor>) -> Self {
@@ -1011,14 +1881,476 @@ impl<C: CanList> List<'_, C> {
         self.params.push(("as_of", v.0.to_string()));
         self
     }
+    /// Also read the nodes a reference field of the listed nodes names (OliviaDB/oliviadb#116):
+    /// one listing and one batch read of the distinct targets at the listing's version, not a
+    /// `get` per node. `target` is the generated `of` of the target type (`Customer::of`), which
+    /// gives a path that implements [`CanGet`] only where the profile grants a read of it, so a
+    /// profile that does not grant it does not compile. A target that cannot be read (not
+    /// granted, gone) is in [`Included::failed`] and does not fail the page.
+    ///
+    /// ```no_run
+    /// # use oliviadb::dsl::doc_fixture::*;
+    /// # let db = db();
+    /// // let got = db.list(Account::all()).include(|a| &a.customer, Customer::of).send()?;
+    /// // got.get(&got.page.nodes[0].customer)
+    /// ```
+    pub fn include<P: CanGet>(self, field: fn(&C::Model) -> &Ref<P::Model>, target: fn(&Ref<P::Model>) -> P) -> Include<'a, C, P> {
+        Include { list: self, field, target }
+    }
+
+    /// How many nodes of the listing the profile shows (matching a `where_`): the sum of the
+    /// pages, each `limit` nodes examined (the profile's limit when there is none), read at one
+    /// `as_of` version (`native-protocol.md` 4.6).
+    pub fn count(self) -> Result<u64> {
+        self.db.conn.drive(self.count_a())
+    }
+    /// [`List::count`] as a future (needs a `Db` over `AsyncNative`).
+    #[cfg(feature = "async")]
+    pub async fn count_async(self) -> Result<u64> {
+        self.db.conn.require_async()?;
+        self.count_a().await
+    }
+    async fn count_a(self) -> Result<u64> {
+        let mut p = self.params;
+        p.retain(|(k, _)| *k != "after");
+        match (C::LIMIT, p.iter().any(|(k, _)| *k == "limit")) {
+            (Some(max), false) => p.push(("limit", max.to_string())),
+            (Some(max), true) => {
+                let n = p.iter().find(|(k, _)| *k == "limit").and_then(|(_, v)| v.parse::<u32>().ok()).unwrap_or(0);
+                if n > max {
+                    return Err(Error::Config(format!("limit {n} is above the profile's limit {max} for this listing; nothing was sent")));
+                }
+            }
+            _ => {}
+        }
+        let path = self.c.path();
+        let mut total = 0u64;
+        loop {
+            let v = self.db.conn.count_read(false, path.as_str(), &p).await?;
+            total += v["count"].as_u64().ok_or_else(|| Error::Decode("count: no count in the answer".into()))?;
+            match v["next"].as_str() {
+                None => return Ok(total),
+                Some(n) => {
+                    if !p.iter().any(|(k, _)| *k == "as_of") {
+                        p.push(("as_of", v["version"].as_u64().unwrap_or(0).to_string()));
+                    }
+                    p.retain(|(k, _)| *k != "after");
+                    p.push(("after", n.to_string()));
+                }
+            }
+        }
+    }
+    /// The sum of a field over the listing (`native-protocol.md` 4.7): `None` when no node has a
+    /// value of it (an empty range, nothing matching), else the exact total, an `i128` for an
+    /// integer field and a [`Decimal`] for a decimal one. As [`List::count`], it is the sum of the
+    /// pages, each `limit` nodes examined, read at one `as_of` version. A total that does not
+    /// fit is an error (the server's 422 `aggregate overflow`, or [`Error::Decode`] when the
+    /// pages' sums do not fit together), never a wrapped number.
+    pub fn sum<T: Summable>(self, field: Field<C::Model, T>) -> Result<Option<T::Sum>> {
+        self.db.conn.drive(self.sum_a(field))
+    }
+    /// [`List::sum`] as a future (needs a `Db` over `AsyncNative`).
+    #[cfg(feature = "async")]
+    pub async fn sum_async<T: Summable>(self, field: Field<C::Model, T>) -> Result<Option<T::Sum>> {
+        self.db.conn.require_async()?;
+        self.sum_a(field).await
+    }
+    async fn sum_a<T: Summable>(self, field: Field<C::Model, T>) -> Result<Option<T::Sum>> {
+        let vals = self.agg_a("sum", field.name).await?;
+        let mut total: Option<T::Sum> = None;
+        for v in &vals {
+            let x = T::sum_from_json(v).ok_or_else(|| Error::Decode(format!("sum of {}: bad value {v}", field.name)))?;
+            total = Some(match total {
+                None => x,
+                Some(t) => T::sum_add(t, x).ok_or_else(|| Error::Decode(format!("sum of {}: aggregate overflow", field.name)))?,
+            });
+        }
+        Ok(total)
+    }
+    /// The least value of a field over the listing, `None` for no value (see [`List::sum`]).
+    pub fn min<T: Ordered>(self, field: Field<C::Model, T>) -> Result<Option<T>> {
+        self.db.conn.drive(self.extreme_a("min", field.name, std::cmp::Ordering::Less))
+    }
+    /// The greatest value of a field over the listing, `None` for no value (see [`List::sum`]).
+    pub fn max<T: Ordered>(self, field: Field<C::Model, T>) -> Result<Option<T>> {
+        self.db.conn.drive(self.extreme_a("max", field.name, std::cmp::Ordering::Greater))
+    }
+    /// [`List::min`] as a future (needs a `Db` over `AsyncNative`).
+    #[cfg(feature = "async")]
+    pub async fn min_async<T: Ordered>(self, field: Field<C::Model, T>) -> Result<Option<T>> {
+        self.db.conn.require_async()?;
+        self.extreme_a("min", field.name, std::cmp::Ordering::Less).await
+    }
+    /// [`List::max`] as a future (needs a `Db` over `AsyncNative`).
+    #[cfg(feature = "async")]
+    pub async fn max_async<T: Ordered>(self, field: Field<C::Model, T>) -> Result<Option<T>> {
+        self.db.conn.require_async()?;
+        self.extreme_a("max", field.name, std::cmp::Ordering::Greater).await
+    }
+    async fn extreme_a<T: Ordered>(self, op: &str, field: &str, keep: std::cmp::Ordering) -> Result<Option<T>> {
+        let vals = self.agg_a(op, field).await?;
+        let mut best: Option<T> = None;
+        for v in &vals {
+            let x = T::from_json(v).ok_or_else(|| Error::Decode(format!("{op} of {field}: bad value {v}")))?;
+            best = match best {
+                Some(b) if x.partial_cmp(&b) != Some(keep) => Some(b),
+                _ => Some(x),
+            };
+        }
+        Ok(best)
+    }
+    /// The non-null `value` of each page's aggregate, the pages read at one `as_of` version.
+    async fn agg_a(self, op: &str, field: &str) -> Result<Vec<Value>> {
+        let mut p = self.params;
+        match (C::LIMIT, p.iter().any(|(k, _)| *k == "limit")) {
+            (Some(max), false) => p.push(("limit", max.to_string())),
+            (Some(max), true) => {
+                let n = p.iter().find(|(k, _)| *k == "limit").and_then(|(_, v)| v.parse::<u32>().ok()).unwrap_or(0);
+                if n > max {
+                    return Err(Error::Config(format!("limit {n} is above the profile's limit {max} for this listing; nothing was sent")));
+                }
+            }
+            _ => {}
+        }
+        p.push(("aggregate", format!("{op}:{field}")));
+        let path = self.c.path();
+        let mut out = Vec::new();
+        loop {
+            let v = self.db.conn.count_read(false, path.as_str(), &p).await?;
+            let a = &v["aggregate"];
+            if !a.is_object() {
+                return Err(Error::Decode(format!("{op}: no aggregate in the answer")));
+            }
+            if !a["value"].is_null() {
+                out.push(a["value"].clone());
+            }
+            match v["next"].as_str() {
+                None => return Ok(out),
+                Some(n) => {
+                    if !p.iter().any(|(k, _)| *k == "as_of") {
+                        p.push(("as_of", version_of(&v)?.0.to_string()));
+                    }
+                    p.retain(|(k, _)| *k != "after");
+                    p.push(("after", n.to_string()));
+                }
+            }
+        }
+    }
+    /// The listing continued after `page` (OliviaDB/oliviadb#104): the same listing (this
+    /// builder's `limit`, `where_`, `to`, `prefix`) after the page's `next`, read at the page's
+    /// version unless an `as_of` was given, so the pages are one snapshot (the profile must allow
+    /// `as_of`). `None` after the last page. Give it a builder of the same listing; a page read
+    /// by another listing continues that one's cursor here.
+    ///
+    /// ```no_run
+    /// # use oliviadb::dsl::doc_fixture::*;
+    /// # let db = db();
+    /// let mut page = db.list(Notes).limit(50).send()?;
+    /// while let Some(more) = db.list(Notes).limit(50).continue_after(&page) {
+    ///     page = more.send()?;
+    /// }
+    /// # Ok::<(), oliviadb::Error>(())
+    /// ```
+    pub fn continue_after(mut self, page: &Page<C::Model>) -> Option<Self> {
+        let next = page.next.clone()?;
+        self.params.retain(|(k, _)| *k != "after");
+        self.params.push(("after", next));
+        if !self.params.iter().any(|(k, _)| *k == "as_of") {
+            self.params.push(("as_of", page.version.0.to_string()));
+        }
+        Some(self)
+    }
+    /// Sends the listing. Without `.limit(n)` it asks for the profile's limit, when the profile
+    /// has one (a server default above the grant is refused with 403); a `.limit(n)` above that
+    /// limit is refused here, before anything is sent ([`Error::Config`]).
     pub fn send(self) -> Result<Page<C::Model>> {
-        let v = self.db.conn.read(&self.c.path(), &self.params, true)?;
-        let nodes = v["nodes"]
-            .as_array()
-            .map(|a| a.iter().map(|n| C::Model::from_raw(&Raw { v: n, layouts: Some(self.db) })).collect::<Result<Vec<_>>>())
-            .transpose()?
-            .unwrap_or_default();
-        Ok(Page { nodes, next: v["next"].as_str().map(String::from), version: version_of(&v)? })
+        self.db.conn.drive(list_page::<C>(self.db, self.c.path(), self.params))
+    }
+
+    /// [`List::send`] as a future (needs a `Db` over `AsyncNative`).
+    #[cfg(feature = "async")]
+    pub async fn send_async(self) -> Result<Page<C::Model>> {
+        self.db.conn.require_async()?;
+        list_page::<C>(self.db, self.c.path(), self.params).await
+    }
+
+    /// [`List::iter`] for async code: `next().await` gives the nodes of every page as one
+    /// snapshot (needs a `Db` over `AsyncNative`; each page is one request on the runtime).
+    #[cfg(feature = "async")]
+    pub fn stream_async(self) -> ListIter<'a, C> {
+        self.iter()
+    }
+
+    /// The listing as pages, for a backfill that must survive a crash (OliviaDB/oliviadb#118):
+    /// each item is one [`Page`], read when the loop asks for it, and its `next` is the
+    /// checkpoint: when the page's nodes have been processed, store `page.next` (a string);
+    /// after a crash start again with [`List::resume`] of the stored value and the walk goes on
+    /// after the last processed page. Ends after the page whose `next` is `None`, and after the
+    /// first error (a page that fails is not skipped). Unlike [`List::iter`] the pages are not
+    /// one snapshot (no `as_of`, so the profile need not allow it): a cursor is a key position,
+    /// so nodes written meanwhile that sort after it are read, and the ones the loop itself
+    /// updates are not read again. A `next` that repeats is an error, not an endless loop. A
+    /// crash between processing a page and storing its `next` repeats that page: make the
+    /// work of a page idempotent.
+    ///
+    /// ```no_run
+    /// # use oliviadb::dsl::doc_fixture::*;
+    /// # let db = db();
+    /// # fn stored() -> Option<String> { None }
+    /// # fn store(_: &str) {}
+    /// let mut list = db.list(Notes).limit(100);
+    /// if let Some(token) = stored() {
+    ///     list = list.resume(&token);
+    /// }
+    /// for page in list.pages() {
+    ///     let page = page?;
+    ///     // ... write what each of page.nodes needs, then:
+    ///     if let Some(next) = &page.next {
+    ///         store(next);
+    ///     }
+    /// }
+    /// # Ok::<(), oliviadb::Error>(())
+    /// ```
+    pub fn pages(self) -> ListPages<'a, C> {
+        ListPages { db: self.db, c: self.c, params: self.params, last: None, done: false }
+    }
+
+    /// The listing continued from a `next` stored from an earlier run ([`Page::next`]): the
+    /// same as `.after(Cursor::next(token))`; an empty token starts at the beginning.
+    pub fn resume(self, token: &str) -> Self {
+        self.after(Cursor::next(token))
+    }
+
+    /// Every node of the listing, page after page, as one snapshot: the first page's version is
+    /// the `as_of` of the others (a listing given an `.as_of(v)` keeps it). The iterator ends
+    /// after the last page, and after the first error (a page that fails is not skipped). A
+    /// `next` that repeats is an error, not an endless loop.
+    ///
+    /// ```no_run
+    /// # use oliviadb::dsl::doc_fixture::*;
+    /// # let db = db();
+    /// for note in db.list(Notes).iter() {
+    ///     let note = note?;
+    ///     # let _ = note;
+    /// }
+    /// # Ok::<(), oliviadb::Error>(())
+    /// ```
+    pub fn iter(self) -> ListIter<'a, C> {
+        ListIter { db: self.db, c: self.c, params: self.params, buf: Default::default(), next: None, started: false, done: false }
+    }
+}
+
+/// A listing with the targets of one reference field ([`List::include`]).
+#[must_use = "a request does nothing until .send() is called"]
+pub struct Include<'a, C: CanList, P: CanGet> {
+    list: List<'a, C>,
+    field: fn(&C::Model) -> &Ref<P::Model>,
+    target: fn(&Ref<P::Model>) -> P,
+}
+
+/// A page with the targets of a reference field, read at the page's version.
+#[derive(Debug)]
+pub struct Included<M, T> {
+    pub page: Page<M>,
+    /// The distinct targets that were read, by the reference's text.
+    pub targets: std::collections::HashMap<String, T>,
+    /// The targets whose own read failed (403 not granted, 404 gone), by the reference's text.
+    pub failed: std::collections::HashMap<String, Error>,
+}
+
+impl<M, T> Included<M, T> {
+    /// The target a reference names; `None` for an unset reference or one that failed.
+    pub fn get(&self, r: &Ref<T>) -> Option<&T> {
+        self.targets.get(&r.text)
+    }
+}
+
+impl<C: CanList, P: CanGet> Include<'_, C, P> {
+    /// At most 100 targets go in one batch request; more are read in several, all at the page's version.
+    pub fn send(self) -> Result<Included<C::Model, P::Model>> {
+        self.list.db.conn.drive(self.run())
+    }
+    /// [`Include::send`] as a future (needs a `Db` over `AsyncNative`).
+    #[cfg(feature = "async")]
+    pub async fn send_async(self) -> Result<Included<C::Model, P::Model>> {
+        self.list.db.conn.require_async()?;
+        self.run().await
+    }
+    async fn run(self) -> Result<Included<C::Model, P::Model>> {
+        let db = self.list.db;
+        let page = list_page::<C>(db, self.list.c.path(), self.list.params).await?;
+        let mut asked: Vec<(String, P)> = vec![];
+        for m in &page.nodes {
+            let r = (self.field)(m);
+            if !r.is_none() && !asked.iter().any(|(t, _)| *t == r.text) {
+                asked.push((r.text.clone(), (self.target)(r)));
+            }
+        }
+        let mut targets = std::collections::HashMap::new();
+        let mut failed = std::collections::HashMap::new();
+        while !asked.is_empty() {
+            let rest = asked.split_off(asked.len().min(100));
+            let chunk = std::mem::replace(&mut asked, rest);
+            let (texts, paths): (Vec<_>, Vec<_>) = chunk.into_iter().unzip();
+            let batch = db.get_many(paths).as_of(page.version).run().await?;
+            for (t, item) in texts.into_iter().zip(batch.items) {
+                match item.node {
+                    Ok(m) => {
+                        targets.insert(t, m);
+                    }
+                    Err(e) => {
+                        failed.insert(t, e);
+                    }
+                }
+            }
+        }
+        Ok(Included { page, targets, failed })
+    }
+}
+
+impl<C: CanFilter> List<'_, C> {
+    /// Keep the nodes that hold these field values (`FooWhere::default().status("open")`): over
+    /// a page of `limit` nodes **examined**; the page has the matches among them and a `next`
+    /// that continues behind the last one examined, also when none matched. A field the
+    /// profile masks is not offered (403 when sent).
+    pub fn where_(mut self, w: impl Into<<C as CanFilter>::Where>) -> Self {
+        let cw: C::Where = w.into();
+        let w: Where = cw.into();
+        self.params.retain(|(k, _)| *k != "where");
+        self.params.push(("where", w.text()));
+        self
+    }
+}
+
+async fn list_page<C: CanList>(db: &Db, path: Path, mut params: Vec<(&'static str, String)>) -> Result<Page<C::Model>> {
+    let given = params.iter().find(|(k, _)| *k == "limit").and_then(|(_, v)| v.parse::<u32>().ok());
+    match (C::LIMIT, given) {
+        (Some(max), Some(n)) if n > max => {
+            return Err(Error::Config(format!("limit {n} is above the profile's limit {max} for this listing; nothing was sent")));
+        }
+        (Some(max), None) => params.push(("limit", max.to_string())),
+        _ => {}
+    }
+    let v = db.conn.read(&path, &params, true).await?;
+    let nodes = v["nodes"]
+        .as_array()
+        .map(|a| a.iter().map(|n| C::Model::from_raw(&Raw { v: n, layouts: Some(db) })).collect::<Result<Vec<_>>>())
+        .transpose()?
+        .unwrap_or_default();
+    Ok(Page { nodes, next: v["next"].as_str().map(String::from), version: version_of(&v)? })
+}
+
+/// The pages of a listing ([`List::pages`]).
+pub struct ListPages<'a, C: CanList> {
+    db: &'a Db,
+    c: C,
+    params: Vec<(&'static str, String)>,
+    /// The `next` of the last page read (`None`: no page yet).
+    last: Option<String>,
+    done: bool,
+}
+
+impl<C: CanList> Iterator for ListPages<'_, C> {
+    type Item = Result<Page<C::Model>>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let before = self.params.iter().find(|(k, _)| *k == "after").map(|(_, v)| v.clone());
+        match self.db.conn.drive(list_page::<C>(self.db, self.c.path(), self.params.clone())) {
+            Err(e) => {
+                self.done = true;
+                Some(Err(e))
+            }
+            Ok(p) => {
+                match &p.next {
+                    None => self.done = true,
+                    Some(n) if Some(n) == before.as_ref() || Some(n) == self.last.as_ref() => {
+                        self.done = true;
+                        return Some(Err(Error::Decode("the listing's next did not advance: stopped instead of reading the same page again".into())));
+                    }
+                    Some(n) => {
+                        self.params.retain(|(k, _)| *k != "after");
+                        if !n.is_empty() {
+                            self.params.push(("after", n.clone()));
+                        }
+                        self.last = Some(n.clone());
+                    }
+                }
+                Some(Ok(p))
+            }
+        }
+    }
+}
+
+/// The nodes of a listing, all pages ([`List::iter`]).
+pub struct ListIter<'a, C: CanList> {
+    db: &'a Db,
+    c: C,
+    params: Vec<(&'static str, String)>,
+    buf: std::collections::VecDeque<C::Model>,
+    next: Option<String>,
+    started: bool,
+    done: bool,
+}
+
+impl<C: CanList> Iterator for ListIter<'_, C> {
+    type Item = Result<C::Model>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.db.conn.drive(async { self.next_a().await.transpose() }).transpose()
+    }
+}
+
+impl<C: CanList> ListIter<'_, C> {
+    /// The next node, `None` after the last; the next page is one request on the runtime
+    /// (needs a `Db` over `AsyncNative`).
+    #[cfg(feature = "async")]
+    pub async fn next_async(&mut self) -> Option<Result<C::Model>> {
+        if let Err(e) = self.db.conn.require_async() {
+            self.done = true;
+            return Some(Err(e));
+        }
+        self.next_a().await
+    }
+
+    async fn next_a(&mut self) -> Option<Result<C::Model>> {
+        loop {
+            if let Some(m) = self.buf.pop_front() {
+                return Some(Ok(m));
+            }
+            if self.done {
+                return None;
+            }
+            if self.started {
+                let Some(next) = self.next.take() else {
+                    self.done = true;
+                    return None;
+                };
+                self.params.retain(|(k, _)| *k != "after");
+                if !next.is_empty() {
+                    self.params.push(("after", next));
+                }
+            }
+            let before = self.params.iter().find(|(k, _)| *k == "after").map(|(_, v)| v.clone());
+            match list_page::<C>(self.db, self.c.path(), self.params.clone()).await {
+                Err(e) => {
+                    self.done = true;
+                    return Some(Err(e));
+                }
+                Ok(p) => {
+                    if !self.started && !self.params.iter().any(|(k, _)| *k == "as_of") {
+                        self.params.push(("as_of", p.version.0.to_string()));
+                    }
+                    self.started = true;
+                    if p.next.is_some() && p.next == before {
+                        self.done = true;
+                        return Some(Err(Error::Decode("the listing's next did not advance: stopped instead of reading the same page again".into())));
+                    }
+                    self.next = p.next;
+                    self.buf.extend(p.nodes);
+                }
+            }
+        }
     }
 }
 
@@ -1046,7 +2378,7 @@ fn root_of<R: Model>(r: Option<Value>, db: &Db) -> Result<Option<R>> {
     r.map(|v| R::from_raw(&Raw { v: &v, layouts: Some(db) })).transpose()
 }
 
-/// A lookup through a `unique` index: the record's root, or none.
+/// A lookup through a `unique` index: the node found with its path, or none.
 pub struct Unique<R> {
     pub index: &'static str,
     pub key: String,
@@ -1060,18 +2392,17 @@ impl<R> Unique<R> {
 }
 
 impl<R: Model> LookupKey for Unique<R> {
-    type Out = Option<R>;
+    type Out = Option<LookupHit<R>>;
     fn index(&self) -> &str {
         self.index
     }
     fn key(&self) -> String {
         self.key.clone()
     }
-    fn collect(hits: Vec<(String, String, Option<Value>)>, db: &Db) -> Result<Option<R>> {
+    fn collect(hits: Vec<(String, String, Option<Value>)>, db: &Db) -> Result<Option<LookupHit<R>>> {
         match hits.into_iter().next() {
             None => Ok(None),
-            Some((_, rec, None)) => Err(Error::Decode(format!("{rec}: the profile does not show the record's root"))),
-            Some((_, _, r)) => root_of(r, db),
+            Some((path, record, r)) => Ok(Some(LookupHit { path, record, root: root_of(r, db)? })),
         }
     }
 }
@@ -1089,6 +2420,8 @@ impl<R> Many<R> {
     }
 }
 
+impl<R: Model> RangeKey for Many<R> {}
+
 impl<R: Model> LookupKey for Many<R> {
     type Out = Vec<LookupHit<R>>;
     fn index(&self) -> &str {
@@ -1102,15 +2435,126 @@ impl<R: Model> LookupKey for Many<R> {
     }
 }
 
+#[must_use = "a request does nothing until .send() is called"]
 pub struct Lookup<'a, K> {
     db: &'a Db,
     k: K,
+    params: Vec<(&'static str, String)>,
 }
 
 impl<K: LookupKey> Lookup<'_, K> {
     pub fn send(self) -> Result<K::Out> {
+        self.db.conn.drive(self.run())
+    }
+    /// [`Lookup::send`] as a future (needs a `Db` over `AsyncNative`).
+    #[cfg(feature = "async")]
+    pub async fn send_async(self) -> Result<K::Out> {
+        self.db.conn.require_async()?;
+        self.run().await
+    }
+    async fn run(self) -> Result<K::Out> {
         // `key`: the parts, each percent-encoded, joined by commas (encoded once more in a URL).
-        K::collect(self.db.conn.lookup(self.k.index(), &self.k.key())?, self.db)
+        K::collect(self.db.conn.lookup(self.k.index(), &self.k.key()).await?, self.db)
+    }
+}
+
+/// An index that is not unique: its entries are ordered by their parts, so a range of them
+/// is a bounded read (`native-protocol.md` 4.5).
+pub trait RangeKey: LookupKey {}
+
+/// One page of an index range.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LookupPage<R> {
+    pub hits: Vec<LookupHit<R>>,
+    /// Give it to `after` for the next page; `None` after the last.
+    pub next: Option<String>,
+    pub version: Version,
+}
+
+impl<'a, R: Model> Lookup<'a, Many<R>> {
+    /// The entries whose parts after the key's sort at or after `k` (give them with
+    /// [`Cursor::parts`]).
+    pub fn from(mut self, k: impl Into<Cursor>) -> Self {
+        self.params.push(("from", k.into().0));
+        self
+    }
+    /// The entries whose parts after the key's sort at or before `k`; fewer parts than the index
+    /// has left include every entry that starts with them.
+    pub fn to(mut self, k: impl Into<Cursor>) -> Self {
+        self.params.push(("to", k.into().0));
+        self
+    }
+    /// Instead of `from` and `to`: the first part after the key's is an ascending string that
+    /// starts with `text`.
+    pub fn prefix(mut self, text: &str) -> Self {
+        self.params.push(("prefix", enc(text)));
+        self
+    }
+    /// A page's `next`.
+    pub fn after(mut self, k: impl Into<Cursor>) -> Self {
+        self.params.push(("after", k.into().0));
+        self
+    }
+    /// At most `n` hits per page (1 to 1000).
+    pub fn limit(mut self, n: u32) -> Self {
+        self.params.push(("limit", n.to_string()));
+        self
+    }
+
+    fn all_params(&self) -> Vec<(&'static str, String)> {
+        let mut p = vec![];
+        if !self.k.key.is_empty() {
+            p.push(("key", self.k.key.clone()));
+        }
+        p.extend(self.params.iter().cloned());
+        p
+    }
+
+    /// One page of the range: at most 10 000 entries are examined per call, so a page may hold
+    /// fewer than `limit` hits and still have a `next`.
+    pub fn page(self) -> Result<LookupPage<R>> {
+        self.db.conn.drive(self.page_a())
+    }
+    /// [`Lookup::page`] as a future (needs a `Db` over `AsyncNative`).
+    #[cfg(feature = "async")]
+    pub async fn page_async(self) -> Result<LookupPage<R>> {
+        self.db.conn.require_async()?;
+        self.page_a().await
+    }
+    async fn page_a(self) -> Result<LookupPage<R>> {
+        let (hits, next, version) = self.db.conn.lookup_page(self.k.index, &self.all_params()).await?;
+        Ok(LookupPage { hits: Many::<R>::collect(hits, self.db)?, next, version: Version(version) })
+    }
+
+    /// How many entries of the range the profile shows: the sum of the pages (`limit` entries
+    /// examined each), read at one `as_of` version.
+    pub fn count(self) -> Result<u64> {
+        self.db.conn.drive(self.count_a())
+    }
+    /// [`Lookup::count`] as a future (needs a `Db` over `AsyncNative`).
+    #[cfg(feature = "async")]
+    pub async fn count_async(self) -> Result<u64> {
+        self.db.conn.require_async()?;
+        self.count_a().await
+    }
+    async fn count_a(self) -> Result<u64> {
+        let mut p = self.all_params();
+        p.retain(|(k, _)| *k != "after");
+        let mut total = 0u64;
+        loop {
+            let v = self.db.conn.count_read(true, self.k.index, &p).await?;
+            total += v["count"].as_u64().ok_or_else(|| Error::Decode("count: no count in the answer".into()))?;
+            match v["next"].as_str() {
+                None => return Ok(total),
+                Some(n) => {
+                    if !p.iter().any(|(k, _)| *k == "as_of") {
+                        p.push(("as_of", v["version"].as_u64().unwrap_or(0).to_string()));
+                    }
+                    p.retain(|(k, _)| *k != "after");
+                    p.push(("after", n.to_string()));
+                }
+            }
+        }
     }
 }
 
@@ -1128,6 +2572,7 @@ pub struct Scored<H> {
     pub score: f64,
 }
 
+#[must_use = "a request does nothing until .send() is called"]
 pub struct Search<'a, S> {
     db: &'a Db,
     s: S,
@@ -1146,6 +2591,15 @@ impl<S: Searchable> Search<'_, S> {
         self
     }
     pub fn send(self) -> Result<Vec<Scored<S::Hit>>> {
+        self.db.conn.drive(self.run())
+    }
+    /// [`Search::send`] as a future (needs a `Db` over `AsyncNative`).
+    #[cfg(feature = "async")]
+    pub async fn send_async(self) -> Result<Vec<Scored<S::Hit>>> {
+        self.db.conn.require_async()?;
+        self.run().await
+    }
+    async fn run(self) -> Result<Vec<Scored<S::Hit>>> {
         let mut b = json!({"query": self.text});
         if let Some(t) = self.budget {
             b["budget"] = json!(t);
@@ -1155,7 +2609,8 @@ impl<S: Searchable> Search<'_, S> {
         }
         self.db
             .conn
-            .search(self.s.aggregate(), &b)?
+            .search(self.s.aggregate(), &b)
+            .await?
             .into_iter()
             .map(|(v, score)| {
                 Ok(Scored { hit: S::Hit::from_any(&Raw { v: &v, layouts: Some(self.db) })?, path: v["path"].as_str().unwrap_or("").to_string(), score })
@@ -1167,6 +2622,7 @@ impl<S: Searchable> Search<'_, S> {
 /// Where an insert puts a new twin.
 pub use crate::typed::Position;
 
+#[must_use = "a request does nothing until .send() is called"]
 pub struct Insert<'a, C: CollPath> {
     db: &'a Db,
     c: C,
@@ -1181,12 +2637,47 @@ impl<C: CanInsert> Insert<'_, C> {
         self
     }
     pub fn send(self) -> Result<Written> {
-        let (path, body) = insert_op(&self.c, &self.new, self.position.as_ref());
-        Written::of(&self.db.conn.write("POST", &path, &body)?)
+        self.db.conn.drive(self.run())
+    }
+    /// [`Insert::send`] as a future (needs a `Db` over `AsyncNative`; dropping it cancels the request).
+    #[cfg(feature = "async")]
+    pub async fn send_async(self) -> Result<Written> {
+        self.db.conn.require_async()?;
+        self.run().await
+    }
+    async fn run(self) -> Result<Written> {
+        let (path, body) = insert_op(&self.c, &self.new, self.position.as_ref())?;
+        Written::of(&self.db.conn.write("POST", &path, &body).await?)
     }
 }
 
-fn insert_op<C: CollPath>(c: &C, new: &C::New, position: Option<&Position>) -> (Path, Value) {
+#[must_use = "a request does nothing until .send() is called"]
+pub struct Put<'a, C: CollPath> {
+    db: &'a Db,
+    c: C,
+    new: C::New,
+}
+
+impl<C: CanPut> Put<'_, C> {
+    pub fn send(self) -> Result<Written> {
+        self.db.conn.drive(self.run())
+    }
+    /// [`Put::send`] as a future (needs a `Db` over `AsyncNative`).
+    #[cfg(feature = "async")]
+    pub async fn send_async(self) -> Result<Written> {
+        self.db.conn.require_async()?;
+        self.run().await
+    }
+    async fn run(self) -> Result<Written> {
+        let (path, mut body) = insert_op(&self.c, &self.new, None)?;
+        body["op"] = json!("put");
+        body["path"] = json!(path.as_str());
+        Written::of(&self.db.conn.txn(&json!({"ops": [body]})).await?)
+    }
+}
+
+fn insert_op<C: CollPath>(c: &C, new: &C::New, position: Option<&Position>) -> Result<(Path, Value)> {
+    new.validate()?;
     let path = match new.level() {
         Some(l) => c.path().level(&l),
         None => c.path(),
@@ -1195,9 +2686,10 @@ fn insert_op<C: CollPath>(c: &C, new: &C::New, position: Option<&Position>) -> (
     if let Some(p) = position.and_then(|p| p.json(&new.level().unwrap_or_default())) {
         body["position"] = p;
     }
-    (path, body)
+    Ok((path, body))
 }
 
+#[must_use = "a request does nothing until .send() is called"]
 pub struct Delete<'a, P> {
     db: &'a Db,
     p: P,
@@ -1211,34 +2703,264 @@ impl<P: CanDelete> Delete<'_, P> {
         self
     }
     pub fn send(self) -> Result<Written> {
+        self.db.conn.drive(self.run())
+    }
+    /// [`Delete::send`] as a future (needs a `Db` over `AsyncNative`).
+    #[cfg(feature = "async")]
+    pub async fn send_async(self) -> Result<Written> {
+        self.db.conn.require_async()?;
+        self.run().await
+    }
+    async fn run(self) -> Result<Written> {
         if self.if_exists {
-            let v = self.db.conn.txn(&json!({"ops": [{"op": "delete", "path": self.p.path().as_str(), "if_exists": true}]}))?;
+            let v = self.db.conn.txn(&json!({"ops": [{"op": "delete", "path": self.p.path().as_str(), "if_exists": true}]})).await?;
             return Written::of(&v);
         }
-        Written::of(&self.db.conn.write("DELETE", &self.p.path(), &json!({}))?)
+        Written::of(&self.db.conn.write("DELETE", &self.p.path(), &json!({})).await?)
     }
+}
+
+/// How one chunk of [`Db::insert_many`] ended; `None`: not sent.
+type ChunkOutcome = Option<std::result::Result<(), std::sync::Arc<Error>>>;
+
+/// What happened to one node of [`Db::insert_many`].
+#[derive(Debug, Clone)]
+pub enum ItemOutcome {
+    /// Inserted (committed with its chunk).
+    Inserted,
+    /// Its chunk failed with this error; nothing of the chunk was applied unless the error is
+    /// [`Error::outcome_unknown`] (read before you write again).
+    Failed(std::sync::Arc<Error>),
+    /// Not sent: an earlier chunk failed and the insert was ordered.
+    NotSent,
+}
+
+/// The outcomes of [`Db::insert_many`], in the order of the nodes given.
+#[derive(Debug, Clone)]
+pub struct InsertedMany {
+    pub items: Vec<ItemOutcome>,
+}
+
+impl InsertedMany {
+    /// How many nodes were inserted.
+    pub fn inserted(&self) -> usize {
+        self.items.iter().filter(|i| matches!(i, ItemOutcome::Inserted)).count()
+    }
+    /// Whether every node was inserted.
+    pub fn all_inserted(&self) -> bool {
+        self.inserted() == self.items.len()
+    }
+}
+
+#[must_use = "a request does nothing until .send() is called"]
+pub struct InsertMany<'a, C: CollPath> {
+    db: &'a Db,
+    c: C,
+    items: Vec<C::New>,
+    chunk: usize,
+    concurrency: usize,
+}
+
+impl<C: CanInsert> InsertMany<'_, C> {
+    /// Nodes per transaction (1 to 1000; default 100).
+    pub fn chunk(mut self, n: usize) -> Self {
+        self.chunk = n.clamp(1, 1000);
+        self
+    }
+    /// Chunks in flight at once (default 1: in order, stopping at the first failed chunk).
+    pub fn concurrency(mut self, n: usize) -> Self {
+        self.concurrency = n.max(1);
+        self
+    }
+    pub fn send(self) -> Result<InsertedMany> {
+        let ops: Vec<Value> = self
+            .items
+            .iter()
+            .map(|new| {
+                let (path, mut body) = insert_op(&self.c, new, None)?;
+                body["op"] = json!("insert");
+                body["path"] = json!(path.as_str());
+                Ok(body)
+            })
+            .collect::<Result<_>>()?;
+        let chunks: Vec<&[Value]> = ops.chunks(self.chunk).collect();
+        let outcomes: std::sync::Mutex<Vec<ChunkOutcome>> = std::sync::Mutex::new(vec![None; chunks.len()]);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let ordered = self.concurrency == 1;
+        std::thread::scope(|sc| {
+            for _ in 0..self.concurrency.min(chunks.len().max(1)) {
+                sc.spawn(|| loop {
+                    if ordered && stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let Some(chunk) = chunks.get(i) else { return };
+                    let r = self.db.conn.drive(self.db.conn.txn(&json!({"ops": chunk}))).map(|_| ()).map_err(std::sync::Arc::new);
+                    if r.is_err() {
+                        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    outcomes.lock().unwrap_or_else(std::sync::PoisonError::into_inner)[i] = Some(r);
+                });
+            }
+        });
+        let outcomes = outcomes.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(inserted_many(&chunks, outcomes))
+    }
+
+    /// [`InsertMany::send`] as a future: the chunks are requests on the runtime, up to
+    /// `concurrency` of them in flight at once, with no thread held (needs a `Db` over
+    /// `AsyncNative`). The same rules: ordered chunks stop at the first failure, a chunk whose
+    /// answer was lost is [`Error::outcome_unknown`].
+    #[cfg(feature = "async")]
+    pub async fn send_async(self) -> Result<InsertedMany> {
+        self.db.conn.require_async()?;
+        let ops: Vec<Value> = self
+            .items
+            .iter()
+            .map(|new| {
+                let (path, mut body) = insert_op(&self.c, new, None)?;
+                body["op"] = json!("insert");
+                body["path"] = json!(path.as_str());
+                Ok(body)
+            })
+            .collect::<Result<_>>()?;
+        let chunks: Vec<&[Value]> = ops.chunks(self.chunk).collect();
+        let mut outcomes: Vec<ChunkOutcome> = vec![None; chunks.len()];
+        let ordered = self.concurrency == 1;
+        type Flight<'f> = std::pin::Pin<Box<dyn std::future::Future<Output = (usize, Result<()>)> + Send + 'f>>;
+        let mut flying: Vec<Flight<'_>> = vec![];
+        let mut next = 0usize;
+        let mut stop = false;
+        let db = self.db;
+        loop {
+            while flying.len() < self.concurrency && next < chunks.len() && !(ordered && stop) {
+                let (i, chunk) = (next, chunks[next]);
+                next += 1;
+                flying.push(Box::pin(async move { (i, db.conn.txn(&json!({"ops": chunk})).await.map(|_| ())) }));
+            }
+            if flying.is_empty() {
+                break;
+            }
+            let (k, (i, r)) = std::future::poll_fn(|cx| {
+                for (k, f) in flying.iter_mut().enumerate() {
+                    if let std::task::Poll::Ready(done) = f.as_mut().poll(cx) {
+                        return std::task::Poll::Ready((k, done));
+                    }
+                }
+                std::task::Poll::Pending
+            })
+            .await;
+            drop(flying.swap_remove(k));
+            if r.is_err() {
+                stop = true;
+            }
+            outcomes[i] = Some(r.map_err(std::sync::Arc::new));
+        }
+        Ok(inserted_many(&chunks, outcomes))
+    }
+}
+
+fn inserted_many(chunks: &[&[Value]], outcomes: Vec<ChunkOutcome>) -> InsertedMany {
+    let mut items = Vec::new();
+    for (chunk, o) in chunks.iter().zip(outcomes) {
+        for _ in 0..chunk.len() {
+            items.push(match &o {
+                Some(Ok(())) => ItemOutcome::Inserted,
+                Some(Err(e)) => ItemOutcome::Failed(e.clone()),
+                None => ItemOutcome::NotSent,
+            });
+        }
+    }
+    InsertedMany { items }
 }
 
 /// The operations of one transaction, collected by [`Db::txn`]'s closure.
 pub struct Txn<'a> {
     db: &'a Db,
     ops: Vec<Value>,
+    bound: Vec<String>,
 }
 
 impl Txn<'_> {
+    /// A precondition on field values: the transaction fails with a 412 `precondition-failed`
+    /// (not retried: the same check would fail again) when a field differs. Unlike
+    /// `unchanged_since` it ignores changes of other fields, so postings to one record do not
+    /// conflict. Needs the profile's `get`; the fields are those the profile shows.
+    pub fn check<P: CanCheck>(&mut self, p: P, f: impl FnOnce(P::Where) -> P::Where) -> Result<()> {
+        let w: Where = f(Where::default().into()).into();
+        self.ops.push(json!({"op": "check", "path": p.path().as_str(), "where": w.0}));
+        Ok(())
+    }
+    /// An update whose `add` of one field is bound to `name` (letters, digits, `_`) for later
+    /// operations; the new value is in the answer ([`Written::value`]).
+    pub fn update_as<P: CanUpdate>(&mut self, p: P, patch: P::Patch, name: &str, field: &str) -> Result<Bound> {
+        let (f, a) = patch.body();
+        check_limits(patch.limits(), &f)?;
+        if !a.contains_key(field) {
+            return Err(Error::Config(format!("update_as: the patch has no `add` of {field}")));
+        }
+        let mut op = write_body(f, a);
+        op["op"] = json!("update");
+        op["path"] = json!(p.path().as_str());
+        op["as"] = json!({ name: field });
+        self.ops.push(op);
+        self.bound.push(name.to_string());
+        Ok(Bound { name: name.to_string(), op: self.ops.len() - 1, field: field.to_string() })
+    }
+    /// An insert whose key (a single integer or decimal key part) is a value bound by `update_as`
+    /// earlier in this transaction; the new node's own key part is replaced by it.
+    pub fn insert_bound<C: CanInsert>(&mut self, c: C, b: &Bound, new: C::New) -> Result<()> {
+        if !self.bound.contains(&b.name) {
+            return Err(Error::Config(format!("${} is not bound in this transaction", b.name)));
+        }
+        let (_, mut body) = insert_op(&c, &new, None)?;
+        body["op"] = json!("insert");
+        body["path"] = json!(c.path().level(&format!("${}", b.name)).as_str());
+        self.ops.push(body);
+        Ok(())
+    }
+
     /// Read a node now; its version is what `unchanged_since` takes.
     pub fn get<P: CanGet>(&mut self, p: P) -> Result<(P::Model, Version)> {
         self.db.get(p).send_versioned()
     }
+    /// [`Txn::get`] in a [`Db::txn_async`] closure.
+    #[cfg(feature = "async")]
+    pub async fn get_async<P: CanGet>(&mut self, p: P) -> Result<(P::Model, Version)> {
+        self.db.get(p).send_versioned_async().await
+    }
+    /// [`Txn::update_checked`] in a [`Db::txn_async`] closure.
+    #[cfg(feature = "async")]
+    pub async fn update_checked_async<P, F>(&mut self, p: P, f: F) -> Result<()>
+    where
+        P: CanGet + CanUpdate,
+        P::Model: Clone,
+        F: FnOnce(&mut P::Model),
+    {
+        let path = p.path();
+        let (before, v) = self.db.get(p).send_versioned_async().await?;
+        self.checked_ops::<P, F>(path, before, v, f)
+    }
     pub fn insert<C: CanInsert>(&mut self, c: C, new: C::New) -> Result<()> {
-        let (path, mut body) = insert_op(&c, &new, None);
+        let (path, mut body) = insert_op(&c, &new, None)?;
         body["op"] = json!("insert");
+        body["path"] = json!(path.as_str());
+        self.ops.push(body);
+        Ok(())
+    }
+    /// An update when the node exists, an insert when it does not ([`Written::ops`] says which,
+    /// per operation).
+    pub fn put<C: CanPut>(&mut self, c: C, new: C::New) -> Result<()> {
+        let (path, mut body) = insert_op(&c, &new, None)?;
+        body["op"] = json!("put");
         body["path"] = json!(path.as_str());
         self.ops.push(body);
         Ok(())
     }
     pub fn update<P: CanUpdate>(&mut self, p: P, patch: P::Patch) -> Result<()> {
         let (f, a) = patch.body();
+        check_limits(patch.limits(), &f)?;
         let mut op = write_body(f, a);
         op["op"] = json!("update");
         op["path"] = json!(p.path().as_str());
@@ -1264,6 +2986,14 @@ impl Txn<'_> {
     {
         let path = p.path();
         let (before, v) = self.db.get(p).send_versioned()?;
+        self.checked_ops::<P, F>(path, before, v, f)
+    }
+    fn checked_ops<P, F>(&mut self, path: Path, before: P::Model, v: Version, f: F) -> Result<()>
+    where
+        P: CanGet + CanUpdate,
+        P::Model: Clone,
+        F: FnOnce(&mut P::Model),
+    {
         let mut after = before.clone();
         f(&mut after);
         let (b, a) = (before.to_fields(), after.to_fields());
@@ -1287,10 +3017,14 @@ pub trait CanWatch {
 
 /// What a change did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Op {
     Insert,
     Replace,
     Delete,
+    /// An operation a newer server sends that this client does not know (a variant without the
+    /// name keeps `Op` `Copy`, as generated code uses it).
+    Unknown,
 }
 
 /// One record of the change stream (`docs/network-api.md`, "Change stream"): the node before
@@ -1337,7 +3071,9 @@ impl<C: AnyModel> Change<C> {
                 Some("insert") => Op::Insert,
                 Some("replace") => Op::Replace,
                 Some("delete") => Op::Delete,
-                o => return Err(Error::Decode(format!("change op {o:?}"))),
+                // A newer server's operation is a value, not a decode error of every older client.
+                Some(_) => Op::Unknown,
+                None => return Err(Error::Decode("a change without an op".into())),
             },
             version: version_of(v)?,
             before: side("before")?,
@@ -1353,6 +3089,7 @@ pub struct Changes<C> {
     pub position: String,
 }
 
+#[must_use = "a request does nothing until .send() is called"]
 pub struct Watch<'a, C> {
     db: &'a Db,
     paths: Vec<String>,
@@ -1400,20 +3137,88 @@ impl<C: AnyModel> Watch<'_, C> {
     }
     /// The changes as they come, over the native protocol's change stream, until the iterator is
     /// dropped (the stream is then cancelled). Over HTTP, read batches with [`Self::send`].
-    pub fn stream(self) -> Result<ChangeStream<C>> {
-        let Conn::Native(n) = &self.db.conn else {
-            return Err(Error::Config("the change stream as it comes needs the native protocol; over HTTP read batches with send()".into()));
+    /// [`Watch::stream`] as a future; read it with [`ChangeStream::next_async`] (needs a `Db` over
+    /// `AsyncNative`; no thread is held, and dropping the stream cancels it on the server).
+    #[cfg(feature = "async")]
+    pub async fn stream_async(self) -> Result<ChangeStream<C>> {
+        let Conn::Async(a) = &self.db.conn else {
+            return self.db.conn.require_async().map(|()| unreachable!());
         };
         let paths: Vec<&str> = self.paths.iter().map(String::as_str).collect();
-        Ok(ChangeStream { inner: n.changes(&paths, &self.from)?, conn: n.clone(), _c: PhantomData })
+        Ok(ChangeStream {
+            inner: StreamSrc::Async(Box::pin(a.n.changes(&paths, &self.from).await?), a.clone()),
+            conn: StreamConn::Async(a.n.clone()),
+            _c: PhantomData,
+        })
+    }
+    pub fn stream(self) -> Result<ChangeStream<C>> {
+        let paths: Vec<&str> = self.paths.iter().map(String::as_str).collect();
+        match &self.db.conn {
+            Conn::Native(n) => Ok(ChangeStream { inner: StreamSrc::Sync(n.changes(&paths, &self.from)?), conn: StreamConn::Sync(n.clone()), _c: PhantomData }),
+            #[cfg(feature = "async")]
+            Conn::Async(a) => Ok(ChangeStream {
+                inner: StreamSrc::Async(Box::pin(a.block(a.n.changes(&paths, &self.from))?), a.clone()),
+                conn: StreamConn::Async(a.n.clone()),
+                _c: PhantomData,
+            }),
+            Conn::Http(_) => Err(Error::Config("the change stream as it comes needs the native protocol; over HTTP read batches with send()".into())),
+        }
     }
 }
 
 /// The change stream over the native protocol.
 pub struct ChangeStream<C> {
-    inner: crate::native::Changes,
-    conn: Native,
+    inner: StreamSrc,
+    conn: StreamConn,
     _c: PhantomData<C>,
+}
+
+enum StreamSrc {
+    Sync(crate::native::Changes),
+    #[cfg(feature = "async")]
+    Async(std::pin::Pin<Box<crate::native::AsyncChanges>>, AsyncConn),
+}
+
+enum StreamConn {
+    Sync(Native),
+    #[cfg(feature = "async")]
+    Async(crate::native::AsyncNative),
+}
+
+impl StreamSrc {
+    fn next(&mut self) -> Option<Result<crate::native::Change>> {
+        match self {
+            StreamSrc::Sync(c) => c.next(),
+            #[cfg(feature = "async")]
+            StreamSrc::Async(c, a) => {
+                use futures_core::Stream;
+                a.block_opt(std::future::poll_fn(|cx| c.as_mut().poll_next(cx)))
+            }
+        }
+    }
+}
+
+impl LayoutSource for StreamConn {
+    fn layout_fields(&self, id: &str) -> Result<Option<crate::native::LayoutFields>> {
+        match self {
+            StreamConn::Sync(n) => Ok(n.layout_fields(id)),
+            #[cfg(feature = "async")]
+            StreamConn::Async(n) => Ok(n.layout_fields(id)),
+        }
+    }
+}
+
+#[cfg(feature = "async")]
+impl<C: AnyModel> ChangeStream<C> {
+    /// The next change as a future; `None` when the stream ended.
+    pub async fn next_async(&mut self) -> Option<Result<Change<C>>> {
+        use futures_core::Stream;
+        let StreamSrc::Async(c, _) = &mut self.inner else {
+            return Some(Err(Error::Config("next_async: the stream is not over a native connection on tokio".into())));
+        };
+        let item = std::future::poll_fn(|cx| c.as_mut().poll_next(cx)).await?;
+        Some(item.and_then(|c| c.to_json()).and_then(|v| Change::from_json_in(&v, Some(&self.conn))))
+    }
 }
 
 impl<C: AnyModel> Iterator for ChangeStream<C> {
@@ -1454,6 +3259,7 @@ impl Node {
     }
 }
 
+#[must_use = "a request does nothing until .send() is called"]
 pub struct UntypedGet<'a> {
     db: &'a Db,
     p: Path,
@@ -1471,6 +3277,15 @@ impl UntypedGet<'_> {
         self
     }
     pub fn send(self) -> Result<Node> {
+        self.db.conn.drive(self.run())
+    }
+    /// [`UntypedGet::send`] as a future (needs a `Db` over `AsyncNative`).
+    #[cfg(feature = "async")]
+    pub async fn send_async(self) -> Result<Node> {
+        self.db.conn.require_async()?;
+        self.run().await
+    }
+    async fn run(self) -> Result<Node> {
         let mut q = vec![];
         if self.tree {
             q.push(("tree", "true".to_string()));
@@ -1478,10 +3293,11 @@ impl UntypedGet<'_> {
         if let Some(v) = self.as_of {
             q.push(("as_of", v.0.to_string()));
         }
-        Ok(Node::from_json(&self.db.conn.read(&self.p, &q, false)?))
+        Ok(Node::from_json(&self.db.conn.read(&self.p, &q, false).await?))
     }
 }
 
+#[must_use = "a request does nothing until .send() is called"]
 pub struct UntypedList<'a> {
     db: &'a Db,
     p: Path,
@@ -1498,7 +3314,16 @@ impl UntypedList<'_> {
         self
     }
     pub fn send(self) -> Result<Page<Node>> {
-        let v = self.db.conn.read(&self.p, &self.params, true)?;
+        self.db.conn.drive(self.run())
+    }
+    /// [`UntypedList::send`] as a future (needs a `Db` over `AsyncNative`).
+    #[cfg(feature = "async")]
+    pub async fn send_async(self) -> Result<Page<Node>> {
+        self.db.conn.require_async()?;
+        self.run().await
+    }
+    async fn run(self) -> Result<Page<Node>> {
+        let v = self.db.conn.read(&self.p, &self.params, true).await?;
         let nodes = v["nodes"].as_array().map(|a| a.iter().map(Node::from_json).collect()).unwrap_or_default();
         Ok(Page { nodes, next: v["next"].as_str().map(String::from), version: version_of(&v)? })
     }
@@ -1506,7 +3331,45 @@ impl UntypedList<'_> {
 
 #[cfg(test)]
 mod tests {
+    // OliviaDB/oliviadb#120. The server's codec enforces these on a write (`string(n)` in UTF-8
+    // bytes, `decimal(p,s)`: fraction digits then total digits, an integer's range, `bytes(n)`:
+    // exactly n bytes); expected values follow from the descriptors' definitions.
+    #[test]
+    fn limits_refuse_what_the_server_refuses() {
+        use super::check_limits;
+        use serde_json::{json, Map, Value};
+        let run = |limit: &str, v: Value| {
+            let mut m = Map::new();
+            m.insert("f".into(), v);
+            check_limits(&[("f", limit)], &m)
+        };
+        assert!(run("string(4)", json!("\u{e9}\u{e9}")).is_ok(), "two 2-byte characters are 4 bytes");
+        let e = run("string(3)", json!("\u{e9}\u{e9}")).unwrap_err();
+        assert_eq!((e.status(), e.field()), (Some(422), Some("f")));
+        assert!(run("decimal(5,2)", json!("123.45")).is_ok());
+        assert!(run("decimal(5,2)", json!("123.456")).is_err(), "fraction digits");
+        assert!(run("decimal(5,2)", json!("1234.5")).is_err(), "digits");
+        assert!(run("decimal(5,2)", json!("-0.5")).is_ok());
+        assert!(run("uint8", json!(255)).is_ok() && run("uint8", json!(256)).is_err() && run("uint8", json!(-1)).is_err());
+        assert!(run("int8", json!(-128)).is_ok() && run("int8", json!(-129)).is_err());
+        assert!(run("int64", json!("9223372036854775807")).is_ok() && run("int64", json!("9223372036854775808")).is_err());
+        assert!(run("bytes(2)", json!("abcd")).is_ok() && run("bytes(2)", json!("ab")).is_err());
+        let none = Map::new();
+        assert!(check_limits(&[("f", "string(1)")], &none).is_ok(), "a field not set is not checked");
+    }
+
     use super::*;
+
+    /// OliviaDB/oliviadb#171 (spec native-protocol.md 4): a committed write whose answer did not
+    /// fit a frame is a 200 with `results: []` and `results_omitted: true`.
+    #[test]
+    fn a_write_whose_results_were_left_out_says_so() {
+        let w = super::Written::of(&serde_json::json!({"version": 9, "results": [], "results_omitted": true})).unwrap();
+        assert!(w.results_omitted && w.ops.is_empty());
+        let w = super::Written::of(&serde_json::json!({"version": 9, "results": [{"op": "insert"}]})).unwrap();
+        assert!(!w.results_omitted);
+        assert_eq!(w.op(), Some("insert"));
+    }
 
     #[test]
     fn decimals_dates_and_timestamps_as_the_network_api_writes_them() {
@@ -1537,6 +3400,41 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_tree_names_its_cut_listings_and_pages_them() {
+        // docs/network-api.md, Reads: the tree node's `next` maps each cut listing's path to
+        // the next of a plain listing; an empty text is a listing the limit never started.
+        struct N(String);
+        impl Model for N {
+            const TYPE: &'static str = "Customer/Note";
+            const LAYOUT: &'static str = "sha256:aa";
+            const FIELDS: &'static [(u32, &'static str, &'static str)] = &[];
+            fn decode(r: &Raw) -> Result<Self> {
+                Ok(N(r.field::<String>("text")?))
+            }
+            fn to_fields(&self) -> Map<String, Value> {
+                Map::new()
+            }
+        }
+        let note = |t: &str| json!({"type": "Note", "layout": "sha256:aa", "key": {"~": "01"}, "fields": {"text": t}});
+        let v = json!({"path": "Customer/C9", "version": 7, "type": "Customer", "fields": {},
+            "children": {"Note": [note("a"), note("b")], "Card": []},
+            "next": {"Customer/C9/Note": "b~02", "Customer/C9/Card": ""}});
+        let r = Raw::new(&v);
+        let mut cuts = r.cuts();
+        cuts.sort_by(|a, b| a.listing.cmp(&b.listing));
+        assert_eq!(cuts, [Cut { listing: "Customer/C9/Card".into(), next: String::new() }, Cut { listing: "Customer/C9/Note".into(), next: "b~02".into() }]);
+        let p = r.children_page::<N>("Note").unwrap();
+        assert_eq!((p.nodes.len(), p.next.as_deref(), p.version), (2, Some("b~02"), Version(7)));
+        assert_eq!(p.nodes[1].0, "b");
+        let p = r.children_page::<N>("Card").unwrap();
+        assert_eq!((p.nodes.len(), p.next.as_deref()), (0, Some("")), "cut before its first child");
+        // No `next` member: nothing was cut.
+        let w = json!({"path": "Customer/C9", "version": 7, "children": {"Note": [note("a")]}});
+        assert!(Raw::new(&w).cuts().is_empty());
+        assert_eq!(Raw::new(&w).children_page::<N>("Note").unwrap().next, None);
+    }
+
+    #[test]
     fn a_change_record_decodes_each_side() {
         // docs/network-api.md, "Change stream": before and after are the node's fields, the
         // record names its type, node key and layout.
@@ -1555,6 +3453,23 @@ mod tests {
         d["op"] = json!("delete");
         d.as_object_mut().unwrap().remove("after");
         assert!(Change::<M>::from_json(&d).unwrap().after.is_none());
+    }
+
+    #[test]
+    fn a_change_op_a_newer_server_sends_is_a_value_not_a_decode_error() {
+        // OliviaDB/oliviadb#108: Op is non_exhaustive with a fallback; an older client keeps
+        // reading a stream that carries an operation it does not know.
+        struct M;
+        impl AnyModel for M {
+            fn from_any(_: &Raw) -> Result<M> {
+                Ok(M)
+            }
+        }
+        let v = json!({"key": "k1", "position": "agg_7", "path": "Customer/C1", "type": "Customer", "op": "truncate", "version": 7});
+        assert_eq!(Change::<M>::from_json(&v).unwrap().op, Op::Unknown);
+        let mut none = v.clone();
+        none.as_object_mut().unwrap().remove("op");
+        assert!(matches!(Change::<M>::from_json(&none), Err(Error::Decode(_))));
     }
 
     struct Written(Vec<(u32, String, String)>);
@@ -1587,6 +3502,25 @@ mod tests {
     }
 
     #[test]
+    fn code_a_version_behind_reads_nodes_of_a_widened_enum() {
+        // Core issue 85: `schema plan` called the change "enum widened"; the model has one member
+        // less than the layout the nodes were written with.
+        let wide = r#"{"enum":[{"name":"open","value":"O"},{"name":"frozen","value":"F"}]}"#;
+        let narrow = r#"{"enum":[{"name":"open","value":"O"}]}"#;
+        let src = Written(vec![(1, "status".into(), wide.into())]);
+        let model = [(1, "status", narrow)];
+        let ok = json!({"type": "Account", "layout": "sha256:old", "key": {"number": "1"}, "fields": {"status": "open"}});
+        let a = Raw { v: &ok, layouts: Some(&src) }.adapt("Customer/Account", "sha256:new", &model).unwrap().unwrap();
+        assert_eq!(a["fields"], json!({"status": "open"}));
+        let frozen =
+            json!({"path": "Customer/C1/Account/A2", "type": "Account", "layout": "sha256:old", "key": {"number": "2"}, "fields": {"status": "frozen"}});
+        let e = Raw { v: &frozen, layouts: Some(&src) }.adapt("Customer/Account", "sha256:new", &model).unwrap_err();
+        let m = e.to_string();
+        assert!(matches!(e, Error::SchemaMismatch(_)) && m.contains("status (field 1)") && m.contains("frozen"), "{m}");
+        assert!(m.contains("node Customer/C1/Account/A2: "), "the error names the node: {m}");
+    }
+
+    #[test]
     fn defaults_and_compatible_types() {
         assert_eq!(default_of("decimal(18,2)"), json!("0.00"));
         assert_eq!(default_of("decimal(5,0)"), json!("0"));
@@ -1596,8 +3530,11 @@ mod tests {
         assert_eq!(default_of(r#"{"enum":[{"name":"open","value":"O"},{"name":"closed","value":"C"}]}"#), json!("open"));
         let e1 = r#"{"enum":[{"name":"open","value":"O"}]}"#;
         let e2 = r#"{"enum":[{"name":"open","value":"O"},{"name":"closed","value":"C"}]}"#;
-        // Widening an enum is compatible, narrowing is not.
-        assert!(compatible(e1, e2) && !compatible(e2, e1));
+        // An enum one side widens is compatible both ways (new code reads an older node, code a
+        // version behind a newer one); an enum whose members differ is not.
+        assert!(compatible(e1, e2) && compatible(e2, e1));
+        let e3 = r#"{"enum":[{"name":"open","value":"X"}]}"#;
+        assert!(!compatible(e1, e3) && !compatible(e3, e1));
         assert!(!compatible("string(80)", "string(120)") && !compatible("int32", "int64"));
     }
 

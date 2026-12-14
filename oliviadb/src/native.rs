@@ -26,13 +26,14 @@
 //! [`Rows::to_json`] gives a result as the HTTP API's JSON answer (for debugging and the
 //! contract tests, which compare the two).
 
-use crate::{Error, Problem, Result};
+use crate::trace::{self, Protocol, ReconnectEvent, ReconnectHook, RequestEvent, RequestHook, Traceparent};
+use crate::{Cause, Error, Problem, Result};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
 const HEADER: usize = 10;
@@ -69,6 +70,9 @@ fn short() -> Error {
 impl<'a> Rd<'a> {
     fn new(b: &'a [u8]) -> Rd<'a> {
         Rd { b, p: 0 }
+    }
+    fn at_end(&self) -> bool {
+        self.p >= self.b.len()
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let s = self.b.get(self.p..self.p.checked_add(n).ok_or_else(short)?).ok_or_else(short)?;
@@ -207,6 +211,9 @@ pub struct Field {
     pub shown: u8,
     /// A variant case's discriminator and values, when the field belongs to one.
     case: Option<(u32, Vec<String>)>,
+    /// An optional field: the byte of the presence bytes in the fixed area and the bit in it
+    /// (spec section 5, `presence`); a set bit means the field has a value.
+    pub presence: Option<(usize, u8)>,
 }
 
 /// A type descriptor (spec section 5).
@@ -260,6 +267,7 @@ fn read_field_raw(r: &mut Rd) -> Result<Field> {
         scale: r.u8()? as u32,
         shown: r.u8()?,
         case: None,
+        presence: None,
     })
 }
 
@@ -305,6 +313,16 @@ fn describe(body: &[u8]) -> Result<(u64, Desc)> {
     for _ in 0..r.varint()? {
         let c = r.u16()?;
         children.insert(c, r.str()?.to_string());
+    }
+    // The optional trailing `presence` section: a descriptor of a layout without optional
+    // fields ends after `children`.
+    if !r.at_end() {
+        for _ in 0..r.varint()? {
+            let (number, byte, bit) = (r.varint()? as u32, r.varint()? as usize, r.u8()?);
+            if let Some(f) = fields.iter_mut().find(|f| f.number == number) {
+                f.presence = Some((byte, bit));
+            }
+        }
     }
     let mut strs: Vec<(usize, usize)> =
         fields.iter().filter(|f| f.case.is_none() && !f.tail && matches!(f.ty, Type::String)).map(|f| (f.offset, f.length)).collect();
@@ -492,8 +510,13 @@ impl<'a> Node<'a> {
         }
     }
 
+    /// An optional field without a value in this node.
+    fn absent(&self, f: &Field) -> bool {
+        f.presence.is_some_and(|(byte, bit)| self.span(byte, 1).is_none_or(|b| b[0] >> bit & 1 == 0))
+    }
+
     fn bytes_of(&self, f: &Field) -> Option<&'a [u8]> {
-        if f.shown != 1 || !self.present(f) {
+        if f.shown != 1 || !self.present(f) || self.absent(f) {
             return None;
         }
         if f.tail {
@@ -543,6 +566,9 @@ impl<'a> Node<'a> {
     pub fn json(&self, f: &Field) -> Option<Value> {
         if f.shown == 2 {
             return self.str(f).map(|s| json!(s));
+        }
+        if f.shown == 1 && self.present(f) && self.absent(f) {
+            return Some(Value::Null);
         }
         let b = self.bytes_of(f)?;
         Some(match &f.ty {
@@ -623,7 +649,10 @@ impl<'a> Node<'a> {
             for (f, b) in &self.desc.defaults {
                 match f.shown {
                     1 => {
-                        let v = if f.tail {
+                        // An empty default of a shown field: it is optional, and absent.
+                        let v = if b.is_empty() {
+                            Value::Null
+                        } else if f.tail {
                             json!("")
                         } else {
                             let n = Node {
@@ -827,7 +856,7 @@ fn trimmed(desc: &Desc, data: &[u8]) -> Result<Vec<(usize, usize, usize, usize)>
 // ---- results ----
 
 /// A ROWS frame's head: where its nodes start, flags, version, next, base, async state, tokens.
-type Head = (usize, u8, Option<u64>, Option<String>, Option<String>, Option<(u64, bool)>, Option<u64>);
+type Head = (usize, u8, Option<u64>, Option<String>, Option<String>, Option<(u64, bool)>, Option<u64>, BTreeMap<String, String>);
 
 /// A read's answer: its frames as received, nodes read from them on demand.
 pub struct Rows {
@@ -839,6 +868,9 @@ pub struct Rows {
     pub base: String,
     pub applied_through: Option<(u64, bool)>,
     pub tokens: Option<u64>,
+    /// The listings a tree read's `each` cut, by canonical path, with the `next` that continues
+    /// each (spec native-protocol.md section 6, "cuts"); empty: nothing was cut.
+    pub cuts: BTreeMap<String, String>,
 }
 
 /// An item of a LOOKUP answer.
@@ -858,7 +890,14 @@ impl Rows {
         let base = if f & 4 != 0 { Some(r.str()?.to_string()) } else { None };
         let a = if f & 8 != 0 { Some((r.u64()?, r.u8()? == 1)) } else { None };
         let t = if f & 16 != 0 { Some(r.u64()?) } else { None };
-        Ok((r.p, f, v, n, base, a, t))
+        let mut cuts = BTreeMap::new();
+        if f & 32 != 0 {
+            for _ in 0..r.varint()? {
+                let listing = r.str()?.to_string();
+                cuts.insert(listing, r.str()?.to_string());
+            }
+        }
+        Ok((r.p, f, v, n, base, a, t, cuts))
     }
 
     /// Every entry (node, or LOOKUP's path-only entry) in order.
@@ -945,6 +984,10 @@ impl Rows {
         }
         let mut v = tops.pop().ok_or_else(|| Error::Decode("a node read without its node".into()))?;
         v.insert("version".into(), version.unwrap_or(Value::Null));
+        // The HTTP form: "next": {"<listing path>": "<next>"}, one member per cut listing.
+        if !self.cuts.is_empty() {
+            v.insert("next".into(), json!(self.cuts));
+        }
         Ok(Value::Object(v))
     }
 }
@@ -1002,9 +1045,8 @@ mod tls {
         Ok(store)
     }
 
-    /// The TLS connection, its handshake done; reads and writes from two threads share the
-    /// rustls state under a lock and use two handles of the socket.
-    pub(super) fn connect(addr: &str, tls: &TlsOptions) -> Result<(TlsRead, TlsWrite, TcpStream)> {
+    /// The client configuration and the server name to verify for `addr` (ALPN `oliviadb/1`).
+    pub(super) fn client_config(addr: &str, tls: &TlsOptions) -> Result<(Arc<ClientConfig>, ServerName<'static>)> {
         let host = match &tls.server_name {
             Some(n) => n.clone(),
             None => {
@@ -1020,19 +1062,36 @@ mod tls {
             .with_root_certificates(roots(tls)?)
             .with_no_client_auth();
         cfg.alpn_protocols = vec![ALPN.to_vec()];
-        let mut conn = ClientConnection::new(Arc::new(cfg), name).map_err(|e| Error::Connect(e.to_string()))?;
-        let mut sock = TcpStream::connect(addr).map_err(|e| Error::Connect(format!("{addr}: {e}")))?;
+        Ok((Arc::new(cfg), name))
+    }
+
+    /// The ALPN protocol the server selected must be ours.
+    pub(super) fn check_alpn(addr: &str, got: Option<&[u8]>) -> Result<()> {
+        if got != Some(ALPN) {
+            return Err(Error::connect(format!("{addr}: the server selected ALPN {:?}, not oliviadb/1", got.map(String::from_utf8_lossy))));
+        }
+        Ok(())
+    }
+
+    /// The TLS connection, its handshake done; reads and writes from two threads share the
+    /// rustls state under a lock and use two handles of the socket.
+    pub(super) fn connect(addr: &str, tls: &TlsOptions, timeout: std::time::Duration) -> Result<(TlsRead, TlsWrite, TcpStream)> {
+        let (cfg, name) = client_config(addr, tls)?;
+        let mut conn = ClientConnection::new(cfg, name).map_err(|e| Error::connect(e.to_string()))?;
+        let mut sock = super::connect_socket(addr, timeout)?;
         let _ = sock.set_nodelay(true);
+        // The TLS handshake waits at most `timeout` for each read and write; the caller clears
+        // the limits once the native handshake is done.
+        let _ = sock.set_read_timeout(Some(timeout));
+        let _ = sock.set_write_timeout(Some(timeout));
         while conn.is_handshaking() {
-            conn.complete_io(&mut sock).map_err(|e| Error::Connect(format!("{addr}: TLS handshake: {e}")))?;
+            conn.complete_io(&mut sock).map_err(|e| Error::Connect(crate::Cause::io_in(format!("{addr}: TLS handshake"), e)))?;
         }
-        if conn.alpn_protocol() != Some(ALPN) {
-            return Err(Error::Connect(format!("{addr}: the server selected ALPN {:?}, not oliviadb/1", conn.alpn_protocol().map(String::from_utf8_lossy))));
-        }
-        let rd = sock.try_clone().map_err(|e| Error::Connect(e.to_string()))?;
+        check_alpn(addr, conn.alpn_protocol())?;
+        let rd = sock.try_clone().map_err(Error::connect)?;
         let conn = Arc::new(Mutex::new(conn));
-        let down = sock.try_clone().map_err(|e| Error::Connect(e.to_string()))?;
-        Ok((TlsRead { sock: rd, wsock: sock.try_clone().map_err(|e| Error::Connect(e.to_string()))?, conn: conn.clone() }, TlsWrite { sock, conn }, down))
+        let down = sock.try_clone().map_err(Error::connect)?;
+        Ok((TlsRead { sock: rd, wsock: sock.try_clone().map_err(Error::connect)?, conn: conn.clone() }, TlsWrite { sock, conn }, down))
     }
 
     pub(super) struct TlsRead {
@@ -1123,6 +1182,23 @@ struct Inner {
     shutdown: Box<dyn Fn() + Send + Sync>,
     /// The keep-alive interval in milliseconds, 0 for none.
     keepalive_ms: AtomicU64,
+    /// The largest frame the server accepts (`max_frame` of READY): a bigger request is refused
+    /// here with 413, before it is sent, and the connection stays usable (spec
+    /// `native-protocol.md` section 2).
+    max_frame: u32,
+    /// The requests in flight the server accepts on a connection (`max_streams` of READY); one
+    /// more would be answered 429, so a request waits here for a free slot instead.
+    max_streams: usize,
+    /// Signalled when a stream ends or the connection does.
+    slots: Condvar,
+}
+
+impl Inner {
+    /// Ends a stream and wakes a request that waits for a slot.
+    fn release(&self, s: u32) {
+        self.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner).open.remove(&s);
+        self.slots.notify_one();
+    }
 }
 
 /// The streams in flight, and why the connection ended once it has: a request sent after
@@ -1152,6 +1228,11 @@ impl Drop for Handle {
         (self.inner.shutdown)();
     }
 }
+
+#[cfg(feature = "async")]
+mod anative;
+#[cfg(feature = "async")]
+pub use anative::{AsyncChanges, AsyncNative};
 
 /// A native-protocol connection.
 ///
@@ -1189,16 +1270,81 @@ struct Cell {
     timeout_ms: AtomicU64,
     keepalive_ms: AtomicU64,
     closed_by_client: AtomicBool,
+    /// Tracing hooks ([`Native::observe`]).
+    observe: RwLock<Observe>,
+    /// One reconnect at a time, and the failures of the last ones (back-off). Held while the
+    /// connector runs; `cur` is not, so callers that do not need a new connection never wait
+    /// for it.
+    reconnect: std::sync::Mutex<Reconnect>,
+}
+
+#[derive(Default)]
+struct Reconnect {
+    /// Consecutive failed connects; 0 after a success.
+    failures: u32,
+}
+
+/// The wait before a connect that follows `failures` failed ones: 50 ms, doubling, at most 2 s.
+fn reconnect_backoff(failures: u32) -> Duration {
+    if failures == 0 {
+        return Duration::ZERO;
+    }
+    Duration::from_millis(50u64.saturating_mul(1u64 << (failures - 1).min(6))).min(Duration::from_secs(2))
+}
+
+#[derive(Default, Clone)]
+struct Observe {
+    traceparent: Option<Traceparent>,
+    on_request: Option<RequestHook>,
+    on_reconnect: Option<ReconnectHook>,
 }
 
 type Connector = Box<dyn Fn() -> Result<Native> + Send + Sync>;
+
+/// The default time a connection and its handshake may take ([`Native::connect_tcp_timeout`]):
+/// as long as a request waits for its answer.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Connect to `addr` (`host:port`), trying each address it resolves to, each for at most
+/// `timeout`.
+fn connect_socket(addr: &str, timeout: Duration) -> Result<std::net::TcpStream> {
+    use std::net::ToSocketAddrs;
+    let addrs = addr.to_socket_addrs().map_err(|e| Error::Connect(Cause::io_in(addr, e)))?;
+    let mut last = Cause::from(format!("{addr}: no address"));
+    for a in addrs {
+        match std::net::TcpStream::connect_timeout(&a, timeout) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = Cause::io_in(addr, e),
+        }
+    }
+    Err(Error::Connect(last))
+}
+
+/// The route bytes' names (spec `native-protocol.md` section 4), for [`RequestEvent::method`].
+fn route_name(route: u8) -> String {
+    match route {
+        0x01 => "GET",
+        0x02 => "LOOKUP",
+        0x03 => "SEARCH",
+        0x04 => "TXN",
+        0x05 => "WRITE",
+        0x08 => "PROPOSAL",
+        0x09 => "VECTOR_SEARCH",
+        0x0A => "LAYOUT_GET",
+        0x12 => "BATCH_GET",
+        r => return format!("{r:#04x}"),
+    }
+    .to_string()
+}
 
 /// The default time a request waits for its answer ([`Native::set_timeout`]).
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 
 impl std::fmt::Debug for Native {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Native").field("closed", &self.handle().inner.streams.lock().unwrap().closed).finish_non_exhaustive()
+        f.debug_struct("Native")
+            .field("closed", &self.handle().inner.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner).closed)
+            .finish_non_exhaustive()
     }
 }
 
@@ -1211,17 +1357,19 @@ impl Native {
                 timeout_ms: AtomicU64::new(TIMEOUT.as_millis() as u64),
                 keepalive_ms: AtomicU64::new(KEEPALIVE.as_millis() as u64),
                 closed_by_client: AtomicBool::new(false),
+                observe: RwLock::new(Observe::default()),
+                reconnect: Default::default(),
             }),
         }
     }
 
     /// The connection requests go through now.
     fn handle(&self) -> Arc<Handle> {
-        self.c.cur.read().unwrap().clone()
+        self.c.cur.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     fn inner_closed(h: &Handle) -> bool {
-        h.inner.streams.lock().unwrap().closed.is_some()
+        h.inner.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner).closed.is_some()
     }
 
     /// A connection that connects again: `connector` makes a connection (for instance
@@ -1244,6 +1392,8 @@ impl Native {
                 timeout_ms: AtomicU64::new(TIMEOUT.as_millis() as u64),
                 keepalive_ms: AtomicU64::new(KEEPALIVE.as_millis() as u64),
                 closed_by_client: AtomicBool::new(false),
+                observe: RwLock::new(Observe::default()),
+                reconnect: Default::default(),
             }),
         })
     }
@@ -1251,6 +1401,13 @@ impl Native {
     /// [`Native::reconnecting`] over plain TCP to `addrs` (`host:port` each): tried in order, the
     /// one that answered last first.
     pub fn reconnecting_tcp(addrs: &[&str], scheme: &str, credential: &str) -> Result<Native> {
+        Native::reconnecting_tcp_timeout(addrs, scheme, credential, CONNECT_TIMEOUT)
+    }
+
+    /// [`Native::reconnecting_tcp`] with the connect and handshake limit of
+    /// [`Native::connect_tcp_timeout`] for each node: a node that accepts and never answers is
+    /// given up after `timeout` and the next one is tried.
+    pub fn reconnecting_tcp_timeout(addrs: &[&str], scheme: &str, credential: &str, timeout: Duration) -> Result<Native> {
         let addrs: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
         let (scheme, credential) = (scheme.to_string(), credential.to_string());
         let good = std::sync::atomic::AtomicUsize::new(0);
@@ -1258,7 +1415,37 @@ impl Native {
             let mut last = Error::Config("no node address".into());
             for k in 0..addrs.len() {
                 let i = (good.load(Ordering::Relaxed) + k) % addrs.len();
-                match Native::connect_tcp(&addrs[i], &scheme, &credential) {
+                match Native::connect_tcp_timeout(&addrs[i], &scheme, &credential, timeout) {
+                    Ok(n) => {
+                        good.store(i, Ordering::Relaxed);
+                        return Ok(n);
+                    }
+                    Err(e) => last = e,
+                }
+            }
+            Err(last)
+        })
+    }
+
+    /// [`Native::reconnecting_tcp`] over TLS ([`Native::connect_tls`]): `addrs` are tried in order,
+    /// the one that answered last first, with the connect, TLS and handshake limit
+    /// [`CONNECT_TIMEOUT`] for each.
+    #[cfg(feature = "tls")]
+    pub fn reconnecting_tls(addrs: &[&str], tls: &TlsOptions, scheme: &str, credential: &str) -> Result<Native> {
+        Native::reconnecting_tls_timeout(addrs, tls, scheme, credential, CONNECT_TIMEOUT)
+    }
+
+    /// [`Native::reconnecting_tls`] with the limit given (see [`Native::reconnecting_tcp_timeout`]).
+    #[cfg(feature = "tls")]
+    pub fn reconnecting_tls_timeout(addrs: &[&str], tls: &TlsOptions, scheme: &str, credential: &str, timeout: Duration) -> Result<Native> {
+        let addrs: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
+        let (tls, scheme, credential) = (tls.clone(), scheme.to_string(), credential.to_string());
+        let good = std::sync::atomic::AtomicUsize::new(0);
+        Native::reconnecting(move || {
+            let mut last = Error::Config("no node address".into());
+            for k in 0..addrs.len() {
+                let i = (good.load(Ordering::Relaxed) + k) % addrs.len();
+                match Native::connect_tls_timeout(&addrs[i], &tls, &scheme, &credential, timeout) {
                     Ok(n) => {
                         good.store(i, Ordering::Relaxed);
                         return Ok(n);
@@ -1283,7 +1470,7 @@ impl Native {
     /// connection reconnects.
     fn live(&self) -> Result<Arc<Handle>> {
         if self.c.closed_by_client.load(Ordering::Relaxed) {
-            return Err(Error::Io("closed by the client".into()));
+            return Err(Error::Closed);
         }
         let h = self.handle();
         if self.c.connector.is_some() && Native::inner_closed(&h) {
@@ -1292,20 +1479,46 @@ impl Native {
         Ok(h)
     }
 
-    /// A new connection in place of `old`, unless another thread has replaced it already.
+    /// A new connection in place of `old`, unless another thread has replaced it already. The
+    /// connect runs without the lock of the current connection (only one reconnect runs at a
+    /// time); after failed connects the next waits a little longer each time (back-off).
     fn replace(&self, old: &Arc<Handle>) -> Result<Arc<Handle>> {
-        let mut cur = self.c.cur.write().unwrap();
-        if !Arc::ptr_eq(&cur, old) {
-            return Ok(cur.clone());
+        let mut state = self.c.reconnect.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        {
+            let cur = self.handle();
+            if !Arc::ptr_eq(&cur, old) {
+                return Ok(cur);
+            }
         }
         if self.c.closed_by_client.load(Ordering::Relaxed) {
-            return Err(Error::Io("closed by the client".into()));
+            return Err(Error::Closed);
         }
-        let n = (self.c.connector.as_ref().expect("a connector"))()?;
+        std::thread::sleep(reconnect_backoff(state.failures));
+        let hook = self.c.observe.read().unwrap_or_else(std::sync::PoisonError::into_inner).on_reconnect.clone();
+        let told = |failures: u32, error: Option<&Error>| {
+            if let Some(h) = &hook {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(&ReconnectEvent { failures, error })));
+            }
+        };
+        let n = match (self.c.connector.as_ref().expect("a connector"))() {
+            Ok(n) => {
+                told(state.failures, None);
+                state.failures = 0;
+                n
+            }
+            Err(e) => {
+                told(state.failures, Some(&e));
+                state.failures = state.failures.saturating_add(1);
+                return Err(e);
+            }
+        };
         let h = n.handle();
         h.inner.keepalive_ms.store(self.c.keepalive_ms.load(Ordering::Relaxed), Ordering::Relaxed);
-        let _ = h.wake.lock().unwrap().send(());
-        *cur = h.clone();
+        let _ = h.wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner).send(());
+        if self.c.closed_by_client.load(Ordering::Relaxed) {
+            return Err(Error::Closed);
+        }
+        *self.c.cur.write().unwrap_or_else(std::sync::PoisonError::into_inner) = h.clone();
         Ok(h)
     }
 
@@ -1333,18 +1546,33 @@ impl Native {
     /// The fields of a writer layout a descriptor of this connection described: (number, name,
     /// type text), the fixed, variant-case and tail fields (`spec/native-protocol.md` 5).
     pub fn layout_fields(&self, id: &str) -> Option<LayoutFields> {
-        self.handle().inner.layouts.lock().unwrap().get(id).cloned()
+        self.handle().inner.layouts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(id).cloned()
     }
 
     /// Connects over plain TCP (the server serves plain text on loopback only, unless
     /// configured otherwise) and authenticates with `scheme` (`token` or `bearer`) and the
     /// credential the HTTP `Authorization` header would carry.
     pub fn connect_tcp(addr: &str, scheme: &str, credential: &str) -> Result<Native> {
-        let s = std::net::TcpStream::connect(addr).map_err(|e| Error::Connect(format!("{addr}: {e}")))?;
+        Native::connect_tcp_timeout(addr, scheme, credential, CONNECT_TIMEOUT)
+    }
+
+    /// [`Native::connect_tcp`] with a time limit for the connection and the handshake (HELLO,
+    /// READY, AUTH_OK) together: a node that accepts the connection and never answers fails with
+    /// [`Error::Connect`] after `timeout` instead of hanging, so a connector that tries the
+    /// nodes of an HA pair moves on to the next. Default [`CONNECT_TIMEOUT`], 30 s.
+    pub fn connect_tcp_timeout(addr: &str, scheme: &str, credential: &str, timeout: Duration) -> Result<Native> {
+        let s = connect_socket(addr, timeout)?;
         let _ = s.set_nodelay(true);
-        let r = s.try_clone().map_err(|e| Error::Connect(e.to_string()))?;
-        let d = s.try_clone().map_err(|e| Error::Connect(e.to_string()))?;
-        Native::start(Box::new(r), Box::new(s), Box::new(move || drop(d.shutdown(std::net::Shutdown::Both))), scheme, credential)
+        let _ = s.set_read_timeout(Some(timeout));
+        let _ = s.set_write_timeout(Some(timeout));
+        let r = s.try_clone().map_err(Error::connect)?;
+        let d = s.try_clone().map_err(Error::connect)?;
+        let ctl = s.try_clone().map_err(Error::connect)?;
+        let n = Native::start(Box::new(r), Box::new(s), Box::new(move || drop(d.shutdown(std::net::Shutdown::Both))), scheme, credential)?;
+        // The reader waits for frames, so the read limit goes; a write keeps its limit (OliviaDB/oliviadb#106),
+        // so a peer that stops reading cannot hold a request, and the connection's lock, for ever.
+        let _ = ctl.set_read_timeout(None);
+        Ok(n)
     }
 
     /// Connects over TLS (spec `native-protocol.md` section 1): the connection is TLS from its
@@ -1354,16 +1582,26 @@ impl Native {
     /// `addr`. Then authenticates as [`Native::connect_tcp`] does.
     #[cfg(feature = "tls")]
     pub fn connect_tls(addr: &str, tls: &TlsOptions, scheme: &str, credential: &str) -> Result<Native> {
-        let (r, w, d) = tls::connect(addr, tls)?;
-        Native::start(Box::new(r), Box::new(w), Box::new(move || drop(d.shutdown(std::net::Shutdown::Both))), scheme, credential)
+        Native::connect_tls_timeout(addr, tls, scheme, credential, CONNECT_TIMEOUT)
+    }
+
+    /// [`Native::connect_tls`] with a time limit for the connection, the TLS handshake and the
+    /// native handshake together (see [`Native::connect_tcp_timeout`]).
+    #[cfg(feature = "tls")]
+    pub fn connect_tls_timeout(addr: &str, tls: &TlsOptions, scheme: &str, credential: &str, timeout: Duration) -> Result<Native> {
+        let (r, w, d) = tls::connect(addr, tls, timeout)?;
+        let ctl = d.try_clone().map_err(Error::connect)?;
+        let n = Native::start(Box::new(r), Box::new(w), Box::new(move || drop(d.shutdown(std::net::Shutdown::Both))), scheme, credential)?;
+        let _ = ctl.set_read_timeout(None);
+        Ok(n)
     }
 
     /// Connects over a Unix socket.
     #[cfg(unix)]
     pub fn connect_unix(path: &str, scheme: &str, credential: &str) -> Result<Native> {
-        let s = std::os::unix::net::UnixStream::connect(path).map_err(|e| Error::Connect(format!("{path}: {e}")))?;
-        let r = s.try_clone().map_err(|e| Error::Connect(e.to_string()))?;
-        let d = s.try_clone().map_err(|e| Error::Connect(e.to_string()))?;
+        let s = std::os::unix::net::UnixStream::connect(path).map_err(|e| Error::Connect(Cause::io_in(path, e)))?;
+        let r = s.try_clone().map_err(Error::connect)?;
+        let d = s.try_clone().map_err(Error::connect)?;
         Native::start(Box::new(r), Box::new(s), Box::new(move || drop(d.shutdown(std::net::Shutdown::Both))), scheme, credential)
     }
 
@@ -1372,7 +1610,7 @@ impl Native {
     pub fn close(&self) {
         self.c.closed_by_client.store(true, Ordering::Relaxed);
         let h = self.handle();
-        let mut st = h.inner.streams.lock().unwrap();
+        let mut st = h.inner.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if st.closed.is_none() {
             st.closed = Some("closed by the client".into());
         }
@@ -1401,7 +1639,7 @@ impl Native {
         self.c.keepalive_ms.store(ms, Ordering::Relaxed);
         let h = self.handle();
         h.inner.keepalive_ms.store(ms, Ordering::Relaxed);
-        let _ = h.wake.lock().unwrap().send(());
+        let _ = h.wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner).send(());
     }
 
     fn start(
@@ -1412,31 +1650,31 @@ impl Native {
         credential: &str,
     ) -> Result<Native> {
         // HELLO and AUTH together (spec section 3), then READY and AUTH_OK.
-        let mut hello = 1u16.to_be_bytes().to_vec();
-        hello.extend_from_slice(&1u16.to_be_bytes());
-        put_varint(&mut hello, 1);
-        put_lp(&mut hello, b"client");
-        put_lp(&mut hello, format!("oliviadb-rust {}", env!("CARGO_PKG_VERSION")).as_bytes());
-        let mut auth = vec![];
-        put_lp(&mut auth, scheme.as_bytes());
-        put_lp(&mut auth, credential.as_bytes());
-        let mut both = frame(op::HELLO, 1, &hello);
-        both.extend(frame(op::AUTH, 1, &auth));
+        let both = handshake_frames(scheme, credential);
         let fail = |e: Error| {
             shutdown();
             e
         };
-        wr.write_all(&both).map_err(|e| fail(Error::Connect(e.to_string())))?;
+        wr.write_all(&both).map_err(|e| fail(Error::connect(e)))?;
         let mut buf = vec![];
+        let (mut max_frame, mut max_streams) = (1u32 << 20, 1024usize);
         for want in [op::READY, op::AUTH_OK] {
-            let (o, _, body) = read_frame(&mut rd, &mut buf)
-                .map_err(|e| fail(Error::Connect(e.to_string())))?
-                .ok_or_else(|| fail(Error::Connect("closed during the handshake".into())))?;
+            let (o, _, body) =
+                read_frame(&mut rd, &mut buf).map_err(|e| fail(Error::connect(e)))?.ok_or_else(|| fail(Error::connect("closed during the handshake")))?;
             if o == op::ERROR {
                 return Err(fail(problem(&body)));
             }
             if o != want {
                 return Err(fail(Error::Decode(format!("opcode {o:#04x} in the handshake"))));
+            }
+            if o == op::READY {
+                // A READY this client cannot read leaves the documented defaults.
+                if let Ok((f, st)) = parse_ready(&body) {
+                    max_frame = f;
+                    if let Some(n) = st.filter(|n| *n > 0) {
+                        max_streams = n;
+                    }
+                }
             }
         }
         let inner = Arc::new(Inner {
@@ -1446,6 +1684,9 @@ impl Native {
             next: AtomicU32::new(3),
             shutdown,
             keepalive_ms: AtomicU64::new(KEEPALIVE.as_millis() as u64),
+            max_frame,
+            max_streams,
+            slots: Condvar::new(),
         });
         let i2 = inner.clone();
         // The reader: frames to their streams, descriptors kept in arrival order.
@@ -1462,7 +1703,11 @@ impl Native {
                                 op::DESCRIBE => match describe(&body) {
                                     Ok((id, d)) => {
                                         let lf: Vec<(u32, String, String)> = d.fields.iter().map(|f| (f.number, f.name.clone(), f.type_text.clone())).collect();
-                                        i2.layouts.lock().unwrap().entry(d.layout.clone()).or_insert_with(|| Arc::new(lf));
+                                        i2.layouts
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .entry(d.layout.clone())
+                                            .or_insert_with(|| Arc::new(lf));
                                         let mut m = (*descs).clone();
                                         m.insert(id, Arc::new(d));
                                         descs = Arc::new(m);
@@ -1477,7 +1722,7 @@ impl Native {
                                     }
                                 }
                                 _ => {
-                                    let tx = i2.streams.lock().unwrap().open.get(&stream).cloned();
+                                    let tx = i2.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner).open.get(&stream).cloned();
                                     if let Some(tx) = tx {
                                         let _ = tx.send(Received::Frame(o, flags, body, descs.clone()));
                                     }
@@ -1488,16 +1733,17 @@ impl Native {
                         Err(e) => break e.to_string(),
                     }
                 };
-                let mut st = i2.streams.lock().unwrap();
+                let mut st = i2.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let why = st.closed.get_or_insert(why).clone();
                 for (_, tx) in st.open.drain() {
                     let _ = tx.send(Received::Closed(why.clone()));
                 }
                 drop(st);
+                i2.slots.notify_all();
                 // A connection the server ended is shut down on this side too.
                 (i2.shutdown)();
             })
-            .map_err(|e| Error::Connect(e.to_string()))?;
+            .map_err(Error::connect)?;
         // The keep-alive: a PING after each interval, until the last handle goes (its sender is
         // dropped) or the connection ends.
         let (wake, sleep) = channel::<()>();
@@ -1511,18 +1757,18 @@ impl Native {
                     Ok(()) => continue,
                     Err(RecvTimeoutError::Disconnected) => break,
                     Err(RecvTimeoutError::Timeout) => {
-                        if i3.streams.lock().unwrap().closed.is_some() {
+                        if i3.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner).closed.is_some() {
                             break;
                         }
                         let mut ping = vec![];
                         put_lp(&mut ping, b"");
-                        if i3.out.lock().unwrap().write_all(&frame(op::PING, 0, &ping)).is_err() {
+                        if i3.out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).write_all(&frame(op::PING, 0, &ping)).is_err() {
                             break;
                         }
                     }
                 }
             })
-            .map_err(|e| Error::Connect(e.to_string()))?;
+            .map_err(Error::connect)?;
         Ok(Native::from_handle(Arc::new(Handle { inner, wake: Mutex::new(wake) })))
     }
 
@@ -1530,36 +1776,49 @@ impl Native {
     /// answer came).
     fn mutating(route: u8, params: &[(&str, &str)]) -> bool {
         match route {
-            0x01 | 0x02 | 0x03 | 0x06 | 0x0A | 0x0B | 0x0D | 0x0E => false,
+            0x01 | 0x02 | 0x03 | 0x06 | 0x0A | 0x0B | 0x0D | 0x0E | 0x12 => false,
             0x08 => params.iter().any(|(k, v)| *k == "method" && *v != "GET"),
             _ => true,
         }
     }
 
     fn send(h: &Arc<Handle>, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<(u32, Receiver<Received>)> {
-        let s = h.inner.next.fetch_add(2, Ordering::Relaxed);
+        let b = encode_request(route, path, params, body);
+        // A request the server would refuse as too large is refused here: nothing was sent, so
+        // nothing was applied, and the connection (shared by every thread) is untouched.
+        let size = HEADER + b.len();
+        if size > h.inner.max_frame as usize {
+            let detail = format!("the request is {size} bytes; the server accepts frames of at most {} bytes (max_frame of READY)", h.inner.max_frame);
+            return Err(Error::Api(Problem {
+                kind: "https://olivia-db.com/problems/frame-too-large".into(),
+                title: "frame too large".into(),
+                status: 413,
+                detail,
+                ..Problem::default()
+            }));
+        }
         let (tx, rx) = channel();
-        {
-            let mut st = h.inner.streams.lock().unwrap();
+        let s = {
+            let mut st = h.inner.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            // At most `max_streams` requests in flight: wait for a slot (the wait ends with the
+            // connection) rather than have the server answer 429.
+            while st.closed.is_none() && st.open.len() >= h.inner.max_streams {
+                st = h.inner.slots.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
             if let Some(why) = &st.closed {
                 // The request never left: nothing was applied.
-                return Err(Error::Connect(format!("the connection is closed: {why}")));
+                return Err(Error::connect(format!("the connection is closed: {why}")));
             }
+            let s = h.inner.next.fetch_add(2, Ordering::Relaxed);
             st.open.insert(s, tx);
-        }
-        let mut b = vec![route];
-        put_lp(&mut b, path.as_bytes());
-        let m: BTreeMap<&str, &str> = params.iter().copied().collect();
-        put_varint(&mut b, m.len() as u64);
-        for (k, v) in m {
-            put_lp(&mut b, k.as_bytes());
-            put_lp(&mut b, v.as_bytes());
-        }
-        put_lp(&mut b, body);
-        if let Err(e) = h.inner.out.lock().unwrap().write_all(&frame(op::REQUEST, s, &b)) {
-            h.inner.streams.lock().unwrap().open.remove(&s);
-            // Part of the frame may have reached the server.
-            return Err(Error::Io(e.to_string()));
+            s
+        };
+        if let Err(e) = h.inner.out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).write_all(&frame(op::REQUEST, s, &b)) {
+            h.inner.release(s);
+            // Part of the frame may have reached the server, and the next frame would follow a
+            // partial one (a write that timed out): the connection is no longer usable.
+            (h.inner.shutdown)();
+            return Err(Error::io(e));
         }
         Ok((s, rx))
     }
@@ -1573,36 +1832,101 @@ impl Native {
             Ok(r) => Ok(r),
             Err(RecvTimeoutError::Timeout) => {
                 Native::cancel_on(h, stream);
-                Err(Error::Io(format!("no answer within {ms} ms")))
+                Err(Error::io(format!("no answer within {ms} ms")))
             }
-            Err(RecvTimeoutError::Disconnected) => Err(Error::Io("the connection's reader ended".into())),
+            Err(RecvTimeoutError::Disconnected) => Err(Error::io("the connection's reader ended")),
         }
     }
 
+    /// Tracing hooks (OliviaDB/oliviadb#111, [`crate::trace`]): `traceparent` is asked for each
+    /// request and travels as the request's `traceparent` parameter, so the server's spans are
+    /// children of the caller's; `on_request` is told of each call when it ends (the retries of
+    /// one call are one event). Shared by the clones of this handle.
+    pub fn observe(&self, traceparent: Option<Traceparent>, on_request: Option<RequestHook>) {
+        let mut o = self.c.observe.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        o.traceparent = traceparent;
+        o.on_request = on_request;
+    }
+
+    /// A hook told each time this handle makes its connection again ([`Native::reconnecting_tcp`]
+    /// and the other reconnecting forms), with the connects that failed before it and, when this
+    /// one failed, why (OliviaDB/oliviadb#111). Called again it adds a listener; shared by the
+    /// clones of this handle.
+    pub fn on_reconnect(&self, f: impl for<'a> Fn(&ReconnectEvent<'a>) + Send + Sync + 'static) {
+        let mut o = self.c.observe.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        o.on_reconnect = Some(trace::chain_reconnect(o.on_reconnect.take(), Arc::new(f)));
+    }
+
+    /// Another `on_request` hook next to the one [`Native::observe`] set: several listeners each
+    /// hear every request, in the order added. Shared by the clones of this handle.
+    pub fn add_listener(&self, f: impl for<'a> Fn(&RequestEvent<'a>) + Send + Sync + 'static) {
+        let mut o = self.c.observe.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        o.on_request = Some(trace::chain(o.on_request.take(), Arc::new(f)));
+    }
+
+    /// `f` with the request's `traceparent` among its parameters, and the event told afterwards.
+    fn observed<T>(
+        &self,
+        route: u8,
+        path: &str,
+        params: &[(&str, &str)],
+        f: impl FnOnce(&[(&str, &str)]) -> Result<T>,
+        status: impl Fn(&T) -> u16,
+    ) -> Result<T> {
+        let o = self.c.observe.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if o.traceparent.is_none() && o.on_request.is_none() {
+            return f(params);
+        }
+        let tp = o.traceparent.as_ref().and_then(Traceparent::get);
+        let t0 = std::time::Instant::now();
+        let out = match &tp {
+            Some(t) => {
+                let mut p = params.to_vec();
+                p.push(("traceparent", t));
+                f(&p)
+            }
+            None => f(params),
+        };
+        let (st, error) = match &out {
+            Ok(v) => (status(v), None),
+            Err(e) => (e.status().unwrap_or(0), Some(e)),
+        };
+        let name = route_name(route);
+        trace::emit(
+            &o.on_request,
+            &RequestEvent { protocol: Protocol::Native, method: &name, path, status: st, duration: t0.elapsed(), traceparent: tp.as_deref(), error },
+        );
+        out
+    }
+
     fn rows(&self, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<Rows> {
+        self.observed(route, path, params, |p| self.rows0(route, path, p, body), |_| 200)
+    }
+
+    fn rows0(&self, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<Rows> {
         self.request(Native::mutating(route, params), |h| {
             let (s, rx) = Native::send(h, route, path, params, body)?;
-            let mut rows = Rows { frames: vec![], version: None, next: None, base: String::new(), applied_through: None, tokens: None };
+            let mut rows = Rows { frames: vec![], version: None, next: None, base: String::new(), applied_through: None, tokens: None, cuts: BTreeMap::new() };
             let r = loop {
                 match self.wait(h, s, &rx) {
                     Ok(Received::Frame(op::ROWS, flags, b, d)) => {
-                        let (_, _, v, n, base, a, t) = Rows::head(&b)?;
+                        let (_, _, v, n, base, a, t, c) = Rows::head(&b)?;
                         if let Some(b) = base {
                             rows.base = b;
                         }
                         rows.frames.push((b, d));
                         if flags & MORE == 0 {
-                            (rows.version, rows.next, rows.applied_through, rows.tokens) = (v, n, a, t);
+                            (rows.version, rows.next, rows.applied_through, rows.tokens, rows.cuts) = (v, n, a, t, c);
                             break Ok(rows);
                         }
                     }
                     Ok(Received::Frame(op::ERROR, _, b, _)) => break Err(problem(&b)),
                     Ok(Received::Frame(o, ..)) => break Err(Error::Decode(format!("opcode {o:#04x} in a result"))),
-                    Ok(Received::Closed(why)) => break Err(Error::Io(why)),
+                    Ok(Received::Closed(why)) => break Err(Error::io(why)),
                     Err(e) => break Err(e),
                 }
             };
-            h.inner.streams.lock().unwrap().open.remove(&s);
+            h.inner.release(s);
             r
         })
     }
@@ -1610,6 +1934,13 @@ impl Native {
     /// `GET /v1/aggregates/{path}` (a node, `tree=true` with `each`, or a listing page).
     pub fn get(&self, path: &str, params: &[(&str, &str)]) -> Result<Rows> {
         self.rows(0x01, path, params, b"")
+    }
+
+    /// `GET /v1/aggregates/{path}` (`lookup`: false) or `GET /v1/lookup/{index}` (`lookup`: true)
+    /// with `count=true`: a count is a JSON answer on the native protocol (spec
+    /// native-protocol.md 4.5, 4.6).
+    pub fn count(&self, lookup: bool, path: &str, params: &[(&str, &str)]) -> Result<Value> {
+        Ok(self.json(if lookup { 0x02 } else { 0x01 }, path, params, b"")?.1)
     }
 
     /// `GET /v1/lookup/{index}`.
@@ -1625,6 +1956,10 @@ impl Native {
     /// A JSON route: an ERROR frame and a JSON frame with a failing status are both
     /// [`Error::Api`], so a caller handles a refusal in one place.
     fn json(&self, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<(u16, Value)> {
+        self.observed(route, path, params, |p| self.json0(route, path, p, body), |v| v.0)
+    }
+
+    fn json0(&self, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<(u16, Value)> {
         self.request(Native::mutating(route, params), |h| {
             let (s, rx) = Native::send(h, route, path, params, body)?;
             let r = match self.wait(h, s, &rx) {
@@ -1639,10 +1974,10 @@ impl Native {
                 })(),
                 Ok(Received::Frame(op::ERROR, _, b, _)) => Err(problem(&b)),
                 Ok(Received::Frame(o, ..)) => Err(Error::Decode(format!("opcode {o:#04x} for a JSON response"))),
-                Ok(Received::Closed(why)) => Err(Error::Io(why)),
+                Ok(Received::Closed(why)) => Err(Error::io(why)),
                 Err(e) => Err(e),
             };
-            h.inner.streams.lock().unwrap().open.remove(&s);
+            h.inner.release(s);
             r
         })
     }
@@ -1650,6 +1985,12 @@ impl Native {
     /// `POST /v1/txn`: the HTTP route's status and answer.
     pub fn txn(&self, body: &Value) -> Result<(u16, Value)> {
         self.json(0x04, "", &[], body.to_string().as_bytes())
+    }
+
+    /// `POST /v1/aggregates:batchGet` (route `BATCH_GET`): several nodes in one snapshot. A read:
+    /// it is sent again after a lost connection.
+    pub fn batch_get(&self, body: &Value) -> Result<(u16, Value)> {
+        self.json(0x12, "", &[], body.to_string().as_bytes())
     }
 
     /// `POST`, `PATCH` or `DELETE /v1/aggregates/{path}`.
@@ -1705,8 +2046,8 @@ impl Native {
 
     /// Cancels a stream in flight (a change stream).
     fn cancel_on(h: &Arc<Handle>, stream: u32) {
-        let _ = h.inner.out.lock().unwrap().write_all(&frame(op::CANCEL, 0, &stream.to_be_bytes()));
-        h.inner.streams.lock().unwrap().open.remove(&stream);
+        let _ = h.inner.out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).write_all(&frame(op::CANCEL, 0, &stream.to_be_bytes()));
+        h.inner.release(stream);
     }
 
     /// The change stream of native aggregates under `paths`, from a position (`start`,
@@ -1783,7 +2124,7 @@ impl Iterator for Changes {
             Ok(Received::Frame(op::END, ..)) => None,
             Ok(Received::Frame(op::ERROR, _, b, _)) => Some(Err(problem(&b))),
             Ok(Received::Frame(o, ..)) => Some(Err(Error::Decode(format!("opcode {o:#04x} in a change stream")))),
-            Ok(Received::Closed(why)) => Some(Err(Error::Io(why))),
+            Ok(Received::Closed(why)) => Some(Err(Error::io(why))),
             Err(_) => None,
         }
     }
@@ -1795,6 +2136,53 @@ impl Drop for Changes {
     }
 }
 
+/// The body of READY (spec section 3): `version u16; server str; max_frame u32; options`; the
+/// largest frame and the `max_streams` option when it has one.
+fn parse_ready(body: &[u8]) -> Result<(u32, Option<usize>)> {
+    let mut r = Rd::new(&body[4.min(body.len())..]);
+    r.u16()?;
+    r.lp()?;
+    let f = r.u32()?;
+    let mut streams = None;
+    for _ in 0..r.varint()? {
+        let (k, v) = (r.str()?, r.str()?);
+        if k == "max_streams" {
+            streams = v.parse::<usize>().ok();
+        }
+    }
+    Ok((f, streams))
+}
+
+/// The HELLO and AUTH frames that open a connection (spec section 3), sent together.
+fn handshake_frames(scheme: &str, credential: &str) -> Vec<u8> {
+    let mut hello = 1u16.to_be_bytes().to_vec();
+    hello.extend_from_slice(&1u16.to_be_bytes());
+    put_varint(&mut hello, 1);
+    put_lp(&mut hello, b"client");
+    put_lp(&mut hello, format!("oliviadb-rust {}", env!("CARGO_PKG_VERSION")).as_bytes());
+    let mut auth = vec![];
+    put_lp(&mut auth, scheme.as_bytes());
+    put_lp(&mut auth, credential.as_bytes());
+    let mut both = frame(op::HELLO, 1, &hello);
+    both.extend(frame(op::AUTH, 1, &auth));
+    both
+}
+
+/// The body of a REQUEST frame: route, path, the parameters in key order, the body.
+fn encode_request(route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+    let mut b = vec![route];
+    put_lp(&mut b, path.as_bytes());
+    let m: BTreeMap<&str, &str> = params.iter().copied().collect();
+    put_varint(&mut b, m.len() as u64);
+    for (k, v) in m {
+        put_lp(&mut b, k.as_bytes());
+        put_lp(&mut b, v.as_bytes());
+    }
+    put_lp(&mut b, body);
+    b
+}
+
+/// The body of an ERROR frame as an [`Error`].
 fn problem(body: &[u8]) -> Error {
     let mut r = Rd::new(body);
     let parsed = (|| {
@@ -1849,7 +2237,7 @@ pub fn fuzz_frames(data: &[u8]) {
         let n = (u16::from_be_bytes([rest[1], rest[2]]) as usize).min(rest.len() - 3);
         let body = &rest[3..3 + n];
         rest = &rest[3 + n..];
-        if kind % 2 == 0 {
+        if kind.is_multiple_of(2) {
             if let Ok((id, d)) = describe(body) {
                 if descs.len() < 64 {
                     descs.insert(id, Arc::new(d));
@@ -1864,6 +2252,7 @@ pub fn fuzz_frames(data: &[u8]) {
             base: String::new(),
             applied_through: None,
             tokens: None,
+            cuts: BTreeMap::new(),
         };
         for e in rows.entries() {
             if let Ok(Entry::Node(node)) = e {
@@ -1886,7 +2275,7 @@ mod tests {
     use super::*;
 
     fn field(number: u32, ty: Type, tail: bool, offset: usize, length: usize, shown: u8) -> Field {
-        Field { number, name: format!("f{number}"), type_text: String::new(), ty, tail, offset, length, scale: 0, shown, case: None }
+        Field { number, name: format!("f{number}"), type_text: String::new(), ty, tail, offset, length, scale: 0, shown, case: None, presence: None }
     }
 
     /// Spec native-protocol.md section 6.3: fixed strings arrive as a length and their bytes
@@ -1925,6 +2314,52 @@ mod tests {
         assert!(trimmed(&desc, &[2, b'a', b'b', 0, 0]).is_err());
     }
 
+    /// Spec native-protocol.md section 5, `presence`: layout bytes by hand, a string(2) at 0, an
+    /// int8 at 2 (optional, bit 0) and the presence byte at 3. A clear bit shows as null in JSON
+    /// and as `None` in the accessors, whatever the slot holds; a set bit shows the value (an
+    /// empty string and a zero are values).
+    #[test]
+    fn a_clear_presence_bit_is_null() {
+        let mut f2 = field(2, Type::Int { signed: true }, false, 2, 1, 1);
+        f2.presence = Some((3, 0));
+        let mut f3 = field(3, Type::Int { signed: true }, false, 4, 1, 1);
+        f3.presence = Some((3, 1));
+        let fields = vec![field(1, Type::String, false, 0, 2, 1), f2, f3];
+        let desc = Arc::new(Desc {
+            layout: String::new(),
+            type_path: "A".into(),
+            bucket: 0,
+            ordinal: false,
+            key: vec![],
+            fixed: 4,
+            strs: vec![],
+            fields,
+            defaults: vec![],
+            children: HashMap::new(),
+        });
+        let node = |data: &'static [u8]| Node {
+            desc: desc.clone(),
+            depth: 0,
+            key: &[],
+            data,
+            trim: vec![],
+            masks: vec![],
+            lists: None,
+            hit: None,
+            parent: None,
+            score: None,
+        };
+        let f = |i: usize| desc.fields[i].clone();
+        // Both present: 7 and 0.
+        let n = node(&[b'a', b' ', 7, 0b11, 0]);
+        assert_eq!((n.json(&f(1)), n.json(&f(2))), (Some(json!(7)), Some(json!(0))));
+        // The first absent (its slot holds 0x55, which is not shown), the second present.
+        let n = node(&[b'a', b' ', 0x55, 0b10, 0]);
+        assert_eq!((n.json(&f(1)), n.int(&f(1)), n.json(&f(2))), (Some(Value::Null), None, Some(json!(0))));
+        // A required field is never null, and a hidden one is not shown at all.
+        assert_eq!(n.json(&f(0)), Some(json!("a")));
+    }
+
     /// The fuzz target's seed (fuzz/seeds/frames) is a well-formed DESCRIBE and ROWS pair, so
     /// the fuzzer starts from inputs that reach the node decoders.
     #[test]
@@ -1935,7 +2370,15 @@ mod tests {
         let rest = &seed[3 + n..];
         let m = u16::from_be_bytes([rest[1], rest[2]]) as usize;
         let descs: Descs = Arc::new(HashMap::from([(id, Arc::new(d))]));
-        let rows = Rows { frames: vec![(rest[3..3 + m].to_vec(), descs)], version: None, next: None, base: String::new(), applied_through: None, tokens: None };
+        let rows = Rows {
+            frames: vec![(rest[3..3 + m].to_vec(), descs)],
+            version: None,
+            next: None,
+            base: String::new(),
+            applied_through: None,
+            tokens: None,
+            cuts: BTreeMap::new(),
+        };
         let nodes: Vec<_> = rows.entries().map(|e| e.unwrap()).collect();
         assert_eq!(nodes.len(), 1);
         let Entry::Node(node) = &nodes[0] else { panic!("a path-only entry") };

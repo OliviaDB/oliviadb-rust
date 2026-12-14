@@ -37,11 +37,17 @@
 //! many requests at once, each on its own stream. Answers never cross between threads:
 //! `tests/concurrency.rs` runs transactions and reads on one client from many threads.
 
+#[cfg(feature = "async")]
+pub mod aio;
 pub mod dsl;
 mod error;
 pub mod native;
 mod num;
+pub mod schema;
 pub mod sse;
+#[cfg(feature = "testing")]
+pub mod testing;
+pub mod trace;
 pub mod typed;
 
 #[cfg(feature = "http")]
@@ -53,8 +59,11 @@ mod client;
 #[cfg(feature = "http")]
 pub mod memory;
 
-pub use error::{Error, ErrorKind, Members, Problem, Result};
+pub use error::{Cause, Error, ErrorKind, Members, Problem, Result};
 pub use num::{Int64, Uint64, Version};
+#[cfg(feature = "derive")]
+pub use oliviadb_derive::Node;
+pub use trace::{new_traceparent, Protocol, RequestEvent, Traceparent};
 pub use typed::Transport;
 
 #[cfg(feature = "http")]
