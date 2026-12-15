@@ -1202,6 +1202,28 @@ impl Inner {
     }
 }
 
+/// Writes one frame. Any error, whatever its kind and however many bytes went out (none
+/// included), ends the connection: part of the frame may have reached the peer, and on a stream
+/// socket whose write timed out the peer's state is unknown, so the next frame could follow a
+/// partial one. The connection is marked closed here, not left to the reader thread to notice the
+/// shutdown (on Windows it may not, soon), and every request in flight is told
+/// (OliviaDB/oliviadb-rust#4).
+fn write_or_end(out: &mut (dyn Write + Send), frame: &[u8], inner: &Inner, s: u32) -> io::Result<()> {
+    let r = out.write_all(frame);
+    if let Err(e) = &r {
+        let mut st = inner.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.open.remove(&s);
+        let why = st.closed.get_or_insert_with(|| format!("a write failed: {e}")).clone();
+        for (_, tx) in st.open.drain() {
+            let _ = tx.send(Received::Closed(why.clone()));
+        }
+        drop(st);
+        inner.slots.notify_all();
+        (inner.shutdown)();
+    }
+    r
+}
+
 /// The streams in flight, and why the connection ended once it has: a request sent after
 /// that fails at once instead of waiting for an answer no reader will deliver.
 #[derive(Default)]
@@ -1911,11 +1933,9 @@ impl Native {
             st.open.insert(s, tx);
             s
         };
-        if let Err(e) = h.inner.out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).write_all(&frame(op::REQUEST, s, &b)) {
-            h.inner.release(s);
-            // Part of the frame may have reached the server, and the next frame would follow a
-            // partial one (a write that timed out): the connection is no longer usable.
-            (h.inner.shutdown)();
+        let fr = frame(op::REQUEST, s, &b);
+        let mut out = h.inner.out.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Err(e) = write_or_end(&mut **out, &fr, &h.inner, s) {
             return Err(Error::io(e));
         }
         Ok((s, rx))
@@ -2398,6 +2418,69 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(2), "took {:?}", t0.elapsed());
         let mut w = DeadlineWriter::new(Slow(1 << 20), NoLimit, Duration::from_secs(5));
         w.write_all(&vec![0u8; 100_000]).unwrap();
+    }
+
+    /// A writer that takes `ok` bytes, then fails with `kind`.
+    struct Failing {
+        ok: usize,
+        kind: io::ErrorKind,
+    }
+    impl Write for Failing {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            if self.ok == 0 {
+                return Err(io::Error::new(self.kind, "injected"));
+            }
+            let n = b.len().min(self.ok);
+            self.ok -= n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn inner_for_write_tests() -> (Inner, Receiver<Received>, Arc<AtomicBool>) {
+        let down = Arc::new(AtomicBool::new(false));
+        let d = down.clone();
+        let (tx, rx) = channel();
+        let inner = Inner {
+            layouts: Mutex::new(HashMap::new()),
+            out: Mutex::new(Box::new(Vec::new())),
+            streams: Mutex::new(Streams::default()),
+            next: AtomicU32::new(3),
+            shutdown: Box::new(move || d.store(true, Ordering::SeqCst)),
+            keepalive_ms: AtomicU64::new(0),
+            max_frame: 1 << 20,
+            max_streams: 8,
+            slots: Condvar::new(),
+        };
+        inner.streams.lock().unwrap().open.insert(1, channel().0);
+        inner.streams.lock().unwrap().open.insert(3, tx);
+        (inner, rx, down)
+    }
+
+    /// Any write error ends the connection, whatever the kind and the byte count
+    /// (OliviaDB/oliviadb-rust#4): no bytes then a timeout, a partial frame then a timeout, and
+    /// WouldBlock (a Windows send timeout may surface as it). The caller sees the kind unchanged.
+    #[test]
+    fn any_write_error_ends_the_connection() {
+        for (ok, kind) in [
+            (0, io::ErrorKind::TimedOut),
+            (10, io::ErrorKind::TimedOut),
+            (0, io::ErrorKind::WouldBlock),
+            (10, io::ErrorKind::WouldBlock),
+            (0, io::ErrorKind::Other),
+        ] {
+            let (inner, rx, down) = inner_for_write_tests();
+            let e = write_or_end(&mut Failing { ok, kind }, &[7u8; 100], &inner, 1).unwrap_err();
+            assert_eq!(e.kind(), kind);
+            assert!(inner.streams.lock().unwrap().closed.is_some(), "{ok} bytes then {kind:?}");
+            assert!(down.load(Ordering::SeqCst));
+            assert!(matches!(rx.try_recv(), Ok(Received::Closed(_))), "a request in flight is told");
+        }
+        let (inner, _rx, down) = inner_for_write_tests();
+        write_or_end(&mut Failing { ok: 1000, kind: io::ErrorKind::TimedOut }, &[7u8; 100], &inner, 1).unwrap();
+        assert!(inner.streams.lock().unwrap().closed.is_none() && !down.load(Ordering::SeqCst));
     }
 
     #[test]

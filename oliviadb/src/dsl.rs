@@ -1956,15 +1956,16 @@ impl<'a, C: CanList> List<'a, C> {
         self.sum_a(field).await
     }
     async fn sum_a<T: Summable>(self, field: Field<C::Model, T>) -> Result<Option<T::Sum>> {
-        let vals = self.agg_a("sum", field.name).await?;
         let mut total: Option<T::Sum> = None;
-        for v in &vals {
+        self.agg_a("sum", field.name, |v| {
             let x = T::sum_from_json(v).ok_or_else(|| Error::Decode(format!("sum of {}: bad value {v}", field.name)))?;
-            total = Some(match total {
+            total = Some(match total.take() {
                 None => x,
                 Some(t) => T::sum_add(t, x).ok_or_else(|| Error::Decode(format!("sum of {}: aggregate overflow", field.name)))?,
             });
-        }
+            Ok(())
+        })
+        .await?;
         Ok(total)
     }
     /// The least value of a field over the listing, `None` for no value (see [`List::sum`]).
@@ -1988,19 +1989,23 @@ impl<'a, C: CanList> List<'a, C> {
         self.extreme_a("max", field.name, std::cmp::Ordering::Greater).await
     }
     async fn extreme_a<T: Ordered>(self, op: &str, field: &str, keep: std::cmp::Ordering) -> Result<Option<T>> {
-        let vals = self.agg_a(op, field).await?;
         let mut best: Option<T> = None;
-        for v in &vals {
+        self.agg_a(op, field, |v| {
             let x = T::from_json(v).ok_or_else(|| Error::Decode(format!("{op} of {field}: bad value {v}")))?;
-            best = match best {
+            best = match best.take() {
                 Some(b) if x.partial_cmp(&b) != Some(keep) => Some(b),
                 _ => Some(x),
             };
-        }
+            Ok(())
+        })
+        .await?;
         Ok(best)
     }
-    /// The non-null `value` of each page's aggregate, the pages read at one `as_of` version.
-    async fn agg_a(self, op: &str, field: &str) -> Result<Vec<Value>> {
+    /// Hands the non-null `value` of each page's aggregate to `fold` as the page arrives (one
+    /// accumulator, no per-page buffer; OliviaDB/oliviadb#233), the pages read at one `as_of`
+    /// version. The first error of `fold` is returned after the last page: a failure of a later
+    /// read, or a `next` that does not advance, is reported first, as before.
+    async fn agg_a(self, op: &str, field: &str, mut fold: impl FnMut(&Value) -> Result<()>) -> Result<()> {
         let mut p = self.params;
         match (C::LIMIT, p.iter().any(|(k, _)| *k == "limit")) {
             (Some(max), false) => p.push(("limit", max.to_string())),
@@ -2014,7 +2019,7 @@ impl<'a, C: CanList> List<'a, C> {
         }
         p.push(("aggregate", format!("{op}:{field}")));
         let path = self.c.path();
-        let mut out = Vec::new();
+        let mut pending: Option<Error> = None;
         let mut last: Option<String> = None;
         loop {
             let v = self.db.conn.count_read(false, path.as_str(), &p).await?;
@@ -2022,11 +2027,13 @@ impl<'a, C: CanList> List<'a, C> {
             if !a.is_object() {
                 return Err(Error::Decode(format!("{op}: no aggregate in the answer")));
             }
-            if !a["value"].is_null() {
-                out.push(a["value"].clone());
+            if pending.is_none() && !a["value"].is_null() {
+                if let Err(e) = fold(&a["value"]) {
+                    pending = Some(e);
+                }
             }
             match v["next"].as_str() {
-                None => return Ok(out),
+                None => return pending.map_or(Ok(()), Err),
                 Some(n) => {
                     if last.as_deref() == Some(n) {
                         return Err(Error::Decode("the aggregate's next did not advance: stopped instead of reading the same page again".into()));

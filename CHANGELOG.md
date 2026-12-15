@@ -7,6 +7,22 @@ server releases).
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-15
+
+### Changed
+
+- `sum`, `min` and `max` fold each page's value into one accumulator as the page arrives instead
+  of keeping one value per page, so memory stays constant over a long listing; results, errors
+  (including a `next` that does not advance) and the UTF-8 byte order of text are unchanged.
+  Refs OliviaDB/oliviadb#233
+
+### Fixed
+
+- The native client marks the connection closed itself when a write fails, instead of waiting for the reader
+  thread to notice the shutdown, so `is_closed()` is true at once on every platform (it was not on Windows after a
+  write timeout). Any write error, of any kind and after any number of bytes (none included), ends the connection;
+  the error kinds callers see are unchanged. Refs OliviaDB/oliviadb-rust#4.
+
 ## [0.5.1] - 2026-12-15
 
 ### Fixed
