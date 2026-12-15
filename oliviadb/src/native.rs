@@ -30,11 +30,12 @@ use crate::trace::{self, Protocol, ReconnectEvent, ReconnectHook, RequestEvent, 
 use crate::{Cause, Error, Problem, Result};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
+use std::time::Instant;
 
 const HEADER: usize = 10;
 const MORE: u8 = 0x02;
@@ -1305,6 +1306,92 @@ type Connector = Box<dyn Fn() -> Result<Native> + Send + Sync>;
 /// as long as a request waits for its answer.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// A socket whose write limit can be set between chunks.
+pub(crate) trait WriteLimit {
+    fn set_limit(&self, d: Option<Duration>);
+}
+
+impl WriteLimit for std::net::TcpStream {
+    fn set_limit(&self, d: Option<Duration>) {
+        let _ = self.set_write_timeout(d);
+    }
+}
+
+/// The largest piece one socket write is given. A blocking send of a large buffer may not honour
+/// `SO_SNDTIMEO` (Windows accepts it into auto-tuned buffers, and applies the limit per call), so
+/// the deadline is checked, and the socket's limit reset to what is left of it, between pieces
+/// (OliviaDB/oliviadb-rust#4).
+const WRITE_CHUNK: usize = 16 * 1024;
+
+/// Writes with one deadline for each `write_all`/`flush` call, not one limit per socket call: the
+/// data goes in pieces of at most [`WRITE_CHUNK`], and when the deadline has passed the write
+/// fails with `TimedOut`. The caller ends the connection on any write error, as before (a partly
+/// written frame ends it).
+pub(crate) struct DeadlineWriter<W, L> {
+    inner: W,
+    limit: L,
+    timeout: Duration,
+}
+
+impl<W: Write, L: WriteLimit> DeadlineWriter<W, L> {
+    pub(crate) fn new(inner: W, limit: L, timeout: Duration) -> Self {
+        DeadlineWriter { inner, limit, timeout }
+    }
+
+    fn left(&self, deadline: Instant) -> io::Result<Duration> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "the write timed out"));
+        }
+        Ok(left.max(Duration::from_millis(1)))
+    }
+}
+
+impl<W: Write, L: WriteLimit> Write for DeadlineWriter<W, L> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let deadline = Instant::now() + self.timeout;
+        self.limit.set_limit(Some(self.left(deadline)?));
+        self.inner.write(&buf[..buf.len().min(WRITE_CHUNK)])
+    }
+
+    fn write_all(&mut self, mut buf: &[u8]) -> io::Result<()> {
+        let deadline = Instant::now() + self.timeout;
+        while !buf.is_empty() {
+            self.limit.set_limit(Some(self.left(deadline)?));
+            match self.inner.write(&buf[..buf.len().min(WRITE_CHUNK)]) {
+                Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write the whole buffer")),
+                Ok(n) => buf = &buf[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let deadline = Instant::now() + self.timeout;
+        self.limit.set_limit(Some(self.left(deadline)?));
+        self.inner.flush()
+    }
+}
+
+/// Ends the connection when the handshake has not finished in time: shuts the socket down from
+/// another thread, which unblocks a read or write that ignores its socket limit. Dropping it
+/// (the handshake is over) stands it down.
+struct Watchdog(#[allow(dead_code)] std::sync::mpsc::Sender<()>);
+
+impl Watchdog {
+    fn start(sock: std::net::TcpStream, timeout: Duration) -> Watchdog {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if rx.recv_timeout(timeout) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                let _ = sock.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        Watchdog(tx)
+    }
+}
+
 /// Connect to `addr` (`host:port`), trying each address it resolves to, each for at most
 /// `timeout`.
 fn connect_socket(addr: &str, timeout: Duration) -> Result<std::net::TcpStream> {
@@ -1568,7 +1655,10 @@ impl Native {
         let r = s.try_clone().map_err(Error::connect)?;
         let d = s.try_clone().map_err(Error::connect)?;
         let ctl = s.try_clone().map_err(Error::connect)?;
-        let n = Native::start(Box::new(r), Box::new(s), Box::new(move || drop(d.shutdown(std::net::Shutdown::Both))), scheme, credential)?;
+        let w = DeadlineWriter::new(s.try_clone().map_err(Error::connect)?, s, timeout);
+        let dog = Watchdog::start(ctl.try_clone().map_err(Error::connect)?, timeout);
+        let n = Native::start(Box::new(r), Box::new(w), Box::new(move || drop(d.shutdown(std::net::Shutdown::Both))), scheme, credential)?;
+        drop(dog);
         // The reader waits for frames, so the read limit goes; a write keeps its limit (OliviaDB/oliviadb#106),
         // so a peer that stops reading cannot hold a request, and the connection's lock, for ever.
         let _ = ctl.set_read_timeout(None);
@@ -1591,7 +1681,10 @@ impl Native {
     pub fn connect_tls_timeout(addr: &str, tls: &TlsOptions, scheme: &str, credential: &str, timeout: Duration) -> Result<Native> {
         let (r, w, d) = tls::connect(addr, tls, timeout)?;
         let ctl = d.try_clone().map_err(Error::connect)?;
+        let w = DeadlineWriter::new(w, d.try_clone().map_err(Error::connect)?, timeout);
+        let dog = Watchdog::start(d.try_clone().map_err(Error::connect)?, timeout);
         let n = Native::start(Box::new(r), Box::new(w), Box::new(move || drop(d.shutdown(std::net::Shutdown::Both))), scheme, credential)?;
+        drop(dog);
         let _ = ctl.set_read_timeout(None);
         Ok(n)
     }
@@ -2278,6 +2371,51 @@ pub fn fuzz_frames(data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A peer that takes a little a call, ignores the socket limit (as a Windows send into
+    /// auto-tuned buffers can) and is slow: a plain `write_all` of a large buffer outlasts any
+    /// limit; the deadline writer fails after the timeout.
+    #[test]
+    fn a_deadline_writer_ends_a_slow_write_at_its_timeout() {
+        struct Slow(usize);
+        impl Write for Slow {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(b.len().min(self.0))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        struct NoLimit;
+        impl WriteLimit for NoLimit {
+            fn set_limit(&self, _: Option<Duration>) {}
+        }
+        let mut w = DeadlineWriter::new(Slow(1024), NoLimit, Duration::from_millis(300));
+        let t0 = Instant::now();
+        let e = w.write_all(&vec![0u8; 24 << 20]).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert!(t0.elapsed() < Duration::from_secs(2), "took {:?}", t0.elapsed());
+        let mut w = DeadlineWriter::new(Slow(1 << 20), NoLimit, Duration::from_secs(5));
+        w.write_all(&vec![0u8; 100_000]).unwrap();
+    }
+
+    #[test]
+    fn a_deadline_writer_sets_the_limit_to_what_is_left() {
+        use std::cell::RefCell;
+        struct Rec(RefCell<Vec<Duration>>);
+        impl WriteLimit for &Rec {
+            fn set_limit(&self, d: Option<Duration>) {
+                self.0.borrow_mut().push(d.unwrap());
+            }
+        }
+        let rec = Rec(RefCell::new(vec![]));
+        let mut w = DeadlineWriter::new(Vec::new(), &rec, Duration::from_secs(10));
+        w.write_all(&vec![1u8; WRITE_CHUNK * 3 + 1]).unwrap();
+        let v = rec.0.borrow();
+        assert_eq!(v.len(), 4);
+        assert!(v.iter().all(|d| *d <= Duration::from_secs(10) && !d.is_zero()));
+    }
 
     fn field(number: u32, ty: Type, tail: bool, offset: usize, length: usize, shown: u8) -> Field {
         Field { number, name: format!("f{number}"), type_text: String::new(), ty, tail, offset, length, scale: 0, shown, case: None, presence: None }

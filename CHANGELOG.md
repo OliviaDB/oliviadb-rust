@@ -7,6 +7,19 @@ server releases).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-15
+
+### Fixed
+
+- `sum`, `min` and `max` over a listing stop with a decode error when the server's `next` does not advance, as the
+  Python client does, instead of reading the same page forever. A test pins that text `min` and `max` follow the
+  server's UTF-8 byte order across pages. Refs OliviaDB/oliviadb#232.
+- The native client's write timeout is a deadline for the whole write, made in pieces of 16 KiB, and a watchdog
+  ends a handshake that is not done at the connect timeout, so a peer that stops reading, or a node that never
+  answers the handshake, no longer holds a request on Windows, where `SO_SNDTIMEO`/`SO_RCVTIMEO` do not bound a
+  large send. A partly written frame still ends the connection; the error kinds are unchanged.
+  Refs OliviaDB/oliviadb-rust#4.
+
 ## [0.5.0] - 2026-12-14
 
 ### Breaking

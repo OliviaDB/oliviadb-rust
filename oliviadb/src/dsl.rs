@@ -2015,6 +2015,7 @@ impl<'a, C: CanList> List<'a, C> {
         p.push(("aggregate", format!("{op}:{field}")));
         let path = self.c.path();
         let mut out = Vec::new();
+        let mut last: Option<String> = None;
         loop {
             let v = self.db.conn.count_read(false, path.as_str(), &p).await?;
             let a = &v["aggregate"];
@@ -2027,6 +2028,10 @@ impl<'a, C: CanList> List<'a, C> {
             match v["next"].as_str() {
                 None => return Ok(out),
                 Some(n) => {
+                    if last.as_deref() == Some(n) {
+                        return Err(Error::Decode("the aggregate's next did not advance: stopped instead of reading the same page again".into()));
+                    }
+                    last = Some(n.to_string());
                     if !p.iter().any(|(k, _)| *k == "as_of") {
                         p.push(("as_of", version_of(&v)?.0.to_string()));
                     }
