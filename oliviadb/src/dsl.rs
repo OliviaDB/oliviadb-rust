@@ -734,7 +734,7 @@ pub trait NewNode {
     /// integer, the length of `bytes(n)`. Every write calls it before anything is sent; call it
     /// yourself to validate input early. A required field cannot be missing: its Rust type is
     /// not an `Option`. The failure is the 422 the server would answer
-    /// ([`ErrorKind::InvalidRequest`](crate::error::ErrorKind::InvalidRequest), whose
+    /// ([`ErrorKind::InvalidRequest`], whose
     /// [`Error::field`] names the field).
     fn validate(&self) -> Result<()> {
         check_limits(self.limits(), &self.fields())
