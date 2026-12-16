@@ -2330,6 +2330,13 @@ impl Change {
                 }
             }
         }
+        if sides.is_empty() && r.at_end() {
+            // The frame an erasure had before the server sent its identity (0.5.2 and older): it
+            // ends at `parent`, no node, no path. It is an erasure, with the identity unknown
+            // (OliviaDB/oliviadb#308: a mixed deployment must not fail at it).
+            return Ok(json!({"key": id, "position": position, "collection": "", "path": "", "type": "",
+                "node_key": Value::Null, "op": op, "version": int_json(version as i128), "layout": Value::Null, "erased": true}));
+        }
         if cflags & 4 != 0 {
             // The data subject was erased: no node, so its identity follows `parent` (spec
             // native-protocol.md 6.2: path, type, key as JSON text). The record is the HTTP
@@ -2544,14 +2551,25 @@ mod tests {
         );
         assert_eq!((&j["node_key"], &j["key"], j["position"].as_str()), (&json!({"id": "P1"}), &json!("abababababababababababababababab"), Some("agg_77_0")));
         assert!(j.get("before").is_none() && j.get("after").is_none());
-        // Without the flag and without a node it is still an error.
-        let mut b = vec![0u8];
-        put_lp(&mut b, b"p");
-        b.extend_from_slice(&1u64.to_be_bytes());
-        b.push(3);
-        b.extend_from_slice(&[0; 16]);
-        put_lp(&mut b, b"");
-        assert!(Change { body: b, descs: Arc::new(HashMap::new()) }.to_json().is_err());
+    }
+
+    /// The 0.5.2 server's erased CHANGE frame: 67 bytes, ending at `parent`, no node and no
+    /// identity (OliviaDB/oliviadb#308: the 0.5.4 client failed at it with "a frame shorter than
+    /// its fields"). It decodes as an erasure whose identity is unknown.
+    #[test]
+    fn the_old_erased_change_frame_ends_at_parent_and_means_erased() {
+        for flags in [0u8, 4] {
+            let mut b = vec![flags];
+            put_lp(&mut b, b"agg_77_0");
+            b.extend_from_slice(&77u64.to_be_bytes());
+            b.push(3);
+            b.extend_from_slice(&[0xab; 16]);
+            put_lp(&mut b, b"");
+            let j = Change { body: b, descs: Arc::new(HashMap::new()) }.to_json().unwrap();
+            assert_eq!((j["op"].as_str(), j["erased"].as_bool(), j["path"].as_str()), (Some("delete"), Some(true), Some("")), "{j}");
+            assert_eq!(j["position"], json!("agg_77_0"));
+            assert!(j.get("before").is_none() && j.get("after").is_none());
+        }
     }
 
     /// Refs OliviaDB/oliviadb#304: a TLS answer larger than rustls' 16 KiB received-plaintext

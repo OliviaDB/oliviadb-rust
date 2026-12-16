@@ -53,6 +53,7 @@ struct Inner {
     on_retry: Option<RetryHook>,
     agent: ureq::Agent,
     stream_agent: ureq::Agent,
+    warned_429: std::sync::atomic::AtomicBool,
 }
 
 /// How a [`Client`] is set up: [`Client::builder`].
@@ -222,6 +223,7 @@ impl Builder {
                 on_retry: self.on_retry,
                 agent,
                 stream_agent,
+                warned_429: std::sync::atomic::AtomicBool::new(false),
             }),
         })
     }
@@ -248,11 +250,31 @@ impl<'a> Req<'a> {
     }
 }
 
+/// The wait an answer asks for, in seconds: `retry-after-ms`, the exact wait of a 429 (its
+/// `Retry-After` is whole seconds, at least 1), else `Retry-After` (OliviaDB/oliviadb#319).
+/// The flag says that the wait is the exact one: it is not made longer by the rounds of retries.
+fn retry_after(h: &ureq::http::HeaderMap) -> Option<(f64, bool)> {
+    let num = |name: &str| h.get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<f64>().ok());
+    num("retry-after-ms").filter(|ms| *ms >= 0.0).map(|ms| (ms / 1000.0, true)).or_else(|| num("retry-after").map(|s| (s, false)))
+}
+
+/// The first 429 is logged at WARNING (`tracing` event with the feature, else standard error), once
+/// per client: a service over the server's request rate otherwise only sees slow calls
+/// (OliviaDB/oliviadb#319).
+fn warn_rate_limited(inner: &Inner, method: &str, path: &str) {
+    if !inner.warned_429.swap(true, Ordering::Relaxed) {
+        #[cfg(feature = "tracing")]
+        tracing::warn!(target: "oliviadb", method, path, "429 rate-limited by the server (http_limits); waiting before sending again. Set http_limits on the server for a benchmark or an internal service");
+        #[cfg(not(feature = "tracing"))]
+        eprintln!("oliviadb: {method} {path}: 429 rate-limited by the server (http_limits); waiting before sending again. Set http_limits on the server for a benchmark or an internal service");
+    }
+}
+
 /// What one try gave.
 enum Try<R> {
     Done(u16, R),
     /// A retryable answer: its status, body, `Retry-After` seconds and named primary.
-    Again(u16, String, Option<f64>, Option<String>),
+    Again(u16, String, Option<(f64, bool)>, Option<String>),
 }
 
 /// Bodies above this size are sent after the server's `100 Continue` (or its refusal).
@@ -356,30 +378,33 @@ impl Client {
                     if spent(attempt) {
                         return Err(Error::Api(Problem::from_response(status, &body)));
                     }
+                    if status == 429 {
+                        warn_rate_limited(&self.inner, r.method, &r.path);
+                    }
                     let next = primary.as_deref().map(|p| p.trim_end_matches('/')).and_then(|p| self.inner.nodes.iter().position(|x| x == p));
                     let next = next.unwrap_or((cur + 1) % n);
-                    (next, after.unwrap_or(1.0), Error::Api(Problem::from_response(status, &body)))
+                    (next, after.unwrap_or((1.0, false)), Error::Api(Problem::from_response(status, &body)))
                 }
                 Err(e @ Error::Connect(_)) => {
                     if spent(attempt) {
                         return Err(e);
                     }
-                    ((cur + 1) % n, 0.2, e)
+                    ((cur + 1) % n, (0.2, false), e)
                 }
                 Err(e @ Error::Io(_)) if r.read => {
                     if spent(attempt) {
                         return Err(e);
                     }
-                    ((cur + 1) % n, 0.2, e)
+                    ((cur + 1) % n, (0.2, false), e)
                 }
                 Err(e) => return Err(e),
             };
-            let (next, wait, why) = failed;
+            let (next, (wait, exact), why) = failed;
             attempt += 1;
             // Another node is tried at once; the same node (or the first again after a
             // round of all) after the wait, longer each round.
             let pause = if next == cur || attempt.is_multiple_of(n) {
-                Duration::from_secs_f64((wait * (attempt / n).max(1) as f64).min(self.inner.max_wait.as_secs_f64()).max(0.0))
+                Duration::from_secs_f64((wait * if exact { 1.0 } else { (attempt / n).max(1) as f64 }).min(self.inner.max_wait.as_secs_f64()).max(0.0))
             } else {
                 Duration::ZERO
             };
@@ -416,7 +441,7 @@ impl Client {
         self.with_retries(r, |node| {
             let resp = self.request(&self.inner.agent, node, r, tp)?;
             let status = resp.status().as_u16();
-            let after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<f64>().ok());
+            let after = retry_after(resp.headers());
             let primary = resp.headers().get("oliviadb-primary").and_then(|v| v.to_str().ok()).map(String::from);
             let body =
                 resp.into_body().read_to_string().map_err(|e| if r.read { Error::io(e.to_string()) } else { Error::io(format!("reading the answer: {e}")) })?;
@@ -449,7 +474,7 @@ impl Client {
                 let reader: Box<dyn Read + Send> = Box::new(resp.into_body().into_reader());
                 return Ok(Try::Done(status, Ok(reader)));
             }
-            let after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<f64>().ok());
+            let after = retry_after(resp.headers());
             let primary = resp.headers().get("oliviadb-primary").and_then(|v| v.to_str().ok()).map(String::from);
             let body = resp.into_body().read_to_string().unwrap_or_default();
             let p = Problem::from_response(status, &body);

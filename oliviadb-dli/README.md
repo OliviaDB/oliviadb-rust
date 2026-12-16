@@ -74,6 +74,14 @@ from the file the environment variable `OLIVIADB_DLI_LIB` names, else by its pla
 library is in the OliviaDB release archives (GitHub Releases of OliviaDB/oliviadb, next to
 `oliviadb-server`) and needs C ABI version 13 or later (OliviaDB 0.1.0); client mode needs 14 (OliviaDB 0.1.1).
 
+## Release notes
+
+What DL/I does is the library's, so the notes of the OliviaDB core releases
+(<https://github.com/OliviaDB/oliviadb/releases>) apply to the `liboliviadb_dli` this crate loads.
+The crate's own changes are in
+[CHANGELOG.md](https://github.com/OliviaDB/oliviadb-rust/blob/main/CHANGELOG.md); API
+documentation: <https://docs.rs/oliviadb-dli>.
+
 ## Licence
 
 This crate is Apache-2.0. The library it loads, `liboliviadb_dli`, is not part of it; it comes

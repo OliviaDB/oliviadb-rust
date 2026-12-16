@@ -267,6 +267,13 @@ impl Error {
         Error::Io(c.into())
     }
 
+    /// Whether this is the 403 of a read as of a version (or time) on a profile that does not say
+    /// `as_of allowed`: the read can be made again without `as_of` and sees the current data
+    /// (OliviaDB/oliviadb#252).
+    pub fn refuses_as_of(&self) -> bool {
+        matches!(self, Error::Api(p) if p.status == 403 && p.detail.contains("does not allow reads as of a time"))
+    }
+
     /// The HTTP status of a refusal.
     pub fn status(&self) -> Option<u16> {
         match self {

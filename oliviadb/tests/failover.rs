@@ -414,3 +414,31 @@ fn the_retry_hook_hears_each_resend_and_the_request_hook_hears_one_call() {
     assert!(r.iter().all(|x| x.2.contains("/v1/txn")), "{r:?}");
     assert_eq!(*calls.lock().unwrap(), 1, "the retries of one call are one request event");
 }
+
+// OliviaDB/oliviadb#319: a 429's `Retry-After` is whole seconds, at least 1; `retry-after-ms` is the
+// exact wait (network-api.md, "Problem documents"), which the client sleeps.
+#[test]
+fn a_429_waits_the_exact_retry_after_ms() {
+    use std::sync::{Arc, Mutex};
+    let a = Stub::start(|n, _| {
+        if n < 2 {
+            Act::Answer(429, vec![("retry-after", "1".into()), ("retry-after-ms", "30".into())], problem(429, "rate-limited", true))
+        } else {
+            Act::Answer(200, vec![], r#"{"results":[],"version":3,"attempts":1}"#.into())
+        }
+    });
+    let waits: Arc<Mutex<Vec<Duration>>> = Default::default();
+    let w2 = waits.clone();
+    let c = Client::builder([a.url.as_str()])
+        .api_key("k")
+        .retries(5)
+        .retry_for(Duration::ZERO)
+        .max_retry_wait(Duration::from_millis(500))
+        .on_retry(move |e| w2.lock().unwrap().push(e.wait))
+        .build()
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    assert_eq!(c.txn(&[]).unwrap().version, Version(3));
+    assert_eq!(*waits.lock().unwrap(), [Duration::from_millis(30), Duration::from_millis(30)]);
+    assert!(t0.elapsed() < Duration::from_millis(450), "slept the Retry-After second");
+}

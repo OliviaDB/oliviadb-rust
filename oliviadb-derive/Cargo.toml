@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 homepage = "https://olivia-db.com/"
+documentation = "https://docs.rs/oliviadb-derive"
 keywords = ["oliviadb", "schema", "derive"]
 
 [lib]

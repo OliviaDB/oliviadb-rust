@@ -43,8 +43,7 @@ impl Spawned {
         let dir = std::env::temp_dir().join(format!("oliviadb-live-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut s = Spawned { dir, max_frame, child: None, url: String::new(), native: String::new(), ca: String::new() };
-        s.spawn();
-        let info: serde_json::Value = serde_json::from_slice(&std::fs::read(s.dir.join("instance.json")).unwrap()).unwrap();
+        let info = s.spawn();
         s.url = info["url"].as_str().unwrap().into();
         s.native = info["native_addr"].as_str().unwrap().into();
         s.ca = info["ca"].as_str().unwrap().into();
@@ -52,7 +51,8 @@ impl Spawned {
         Some(s)
     }
 
-    fn spawn(&mut self) {
+    /// Starts the script and returns the contents of instance.json once it is complete.
+    fn spawn(&mut self) -> serde_json::Value {
         let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tools/spawn-server.py");
         let mut c = Command::new("python3");
         c.arg(script).arg(&self.dir);
@@ -60,14 +60,9 @@ impl Spawned {
             c.arg("--max-frame").arg(m.to_string());
         }
         self.child = Some(c.stdin(Stdio::null()).spawn().unwrap());
-        // The script writes instance.json before it becomes the server.
-        for _ in 0..200 {
-            if self.dir.join("instance.json").exists() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        panic!("spawn-server.py wrote no instance.json");
+        // The script writes instance.json before it becomes the server, and the file exists
+        // before it is complete: wait until a whole one parses .
+        wait_for_info(&self.dir.join("instance.json"), Duration::from_secs(30)).unwrap_or_else(|e| panic!("spawn-server.py: {e}"))
     }
 
     fn wait_healthy(&self) {
@@ -99,6 +94,50 @@ impl Drop for Spawned {
         self.kill();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// The JSON object of `path` once the file holds a complete one with the three fields the tests
+/// read; `Err` after `limit`. A file that exists but is empty or cut short (the writer has not
+/// finished) is not an answer: reading it at once gave a serde EOF under load.
+fn wait_for_info(path: &std::path::Path, limit: Duration) -> Result<serde_json::Value, String> {
+    let t = Instant::now();
+    loop {
+        if let Ok(bytes) = std::fs::read(path) {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                if ["url", "native_addr", "ca"].iter().all(|k| v[k].is_string()) {
+                    return Ok(v);
+                }
+            }
+        }
+        if t.elapsed() >= limit {
+            return Err(format!("no complete {} within {limit:?}", path.display()));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn instance_json_is_waited_for_until_it_is_complete() {
+    let dir = std::env::temp_dir().join(format!("oliviadb-info-wait-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("instance.json");
+    // The file exists and is empty, then cut short, then whole.
+    std::fs::write(&path, "").unwrap();
+    let w = path.clone();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        std::fs::write(&w, r#"{"url": "https://localhost:1", "nat"#).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        std::fs::write(&w, r#"{"url": "https://localhost:1", "native_addr": "localhost:2", "ca": "ca.pem"}"#).unwrap();
+    });
+    let v = wait_for_info(&path, Duration::from_secs(10)).unwrap();
+    assert_eq!(v["native_addr"], "localhost:2");
+    writer.join().unwrap();
+    // A file that never completes is an error after the limit, not a hang or a panic in serde.
+    std::fs::write(&path, "{").unwrap();
+    assert!(wait_for_info(&path, Duration::from_millis(200)).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn key() -> String {

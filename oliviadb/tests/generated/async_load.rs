@@ -83,7 +83,7 @@ fn main() {
 
         // A listing and a multi-shelf read as futures too; the stream is a task on the runtime.
         let page = db.list(Shelf::all()).limit(50).send_async().await.unwrap();
-        assert!(!page.nodes.is_empty() && page.next.is_some());
+        assert!(!page.nodes.is_empty() && page.cursor().is_some());
         let mut n = 0;
         let mut it = db.list(Shelf::all()).limit(100).stream_async();
         while let Some(r) = it.next_async().await {
@@ -94,19 +94,19 @@ fn main() {
         // OliviaDB/oliviadb#114: sum, min and max as futures, over every shelf of the server (pages of
         // 100 nodes at one version); the expected values come from the nodes of a plain listing.
         let (mut total, mut least, mut most, mut seen) = (0i128, i32::MAX, i32::MIN, 0);
-        let mut after: Option<String> = None;
+        let mut after: Option<oliviadb::dsl::Cursor> = None;
         loop {
             let mut l = db.list(Shelf::all()).limit(100);
             if let Some(a) = &after {
-                l = l.after(a.as_str());
+                l = l.after(a);
             }
             let p = l.send_async().await.unwrap();
             for s in &p.nodes {
                 total += i128::from(s.count);
                 (least, most, seen) = (least.min(s.count), most.max(s.count), seen + 1);
             }
-            match p.next {
-                Some(n) => after = Some(n),
+            match p.cursor() {
+                Some(c) => after = Some(c),
                 None => break,
             }
         }

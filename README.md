@@ -112,6 +112,15 @@ Past the bound the reader gets the frames kept, then the error `503 change buffe
 stream is cancelled (other requests of the connection are not affected); open it again from the
 position of the last change read. The protocol has no per-stream credit yet.
 
+`db.txn(f)` runs `f` again after a 412, so `f` **may run several times** (`t.attempt()` is the
+number of the run, from 1; `db.txn_with(retries, f)` and `txn_async_with` set how often, `0` for one
+run, default `TXN_RETRIES`): keep mail, files and metrics out of it. `t.get` is a plain read of the
+newest version, not part of the transaction; `t.unchanged_since` or `t.update_checked` make the
+commit depend on it. A typed path must name its type (`Path::require_type`; a call with a path of
+another type or level is `Error::Config`, nothing sent), and a write cannot address an ordered
+child by position (`Twin::At(n)`): read the child and use `Twin::Ord`. `List::stream_async()` is
+a stream for async code (`next().await`), not an `Iterator`.
+
 A wildcard below the root is a pattern of the generated code (`Customer::any().accounts().any()`),
 which only `watch` takes.
 

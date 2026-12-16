@@ -70,7 +70,7 @@ async fn pages_are_the_checkpoints_of_a_walk_that_resumes_after_a_stored_next() 
     let mut got = vec![];
     while let Some(p) = s.next().await {
         let p = p.unwrap();
-        got.push((p.nodes.len(), p.next.clone()));
+        got.push((p.nodes.len(), p.cursor().map(|c| c.as_str().to_string())));
     }
     assert_eq!(got, [(2, Some("a".to_string())), (1, Some("b".to_string())), (3, None)]);
     let seen = f.seen.lock().unwrap().clone();

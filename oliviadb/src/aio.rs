@@ -132,7 +132,7 @@ impl AsyncDb {
                 loop {
                     let item = tokio::select! {
                         () = tx.closed() => break,
-                        item = it.next_async() => item,
+                        item = it.next() => item,
                     };
                     match item {
                         Some(r) => {

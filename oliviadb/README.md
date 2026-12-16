@@ -136,5 +136,8 @@ Host ports are random (20000-29999) and the Docker container has no name unless 
 
 * Documentation: <https://docs.olivia-db.com/>
 * Repository: <https://github.com/OliviaDB/oliviadb-rust>
+* API documentation: <https://docs.rs/oliviadb>
+* Changelog of this crate: <https://github.com/OliviaDB/oliviadb-rust/blob/main/CHANGELOG.md>
+* Release notes of the server: <https://github.com/OliviaDB/oliviadb/releases>
 
 Licence: Apache-2.0.

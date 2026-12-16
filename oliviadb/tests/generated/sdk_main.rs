@@ -167,7 +167,7 @@ fn main() {
     for page in db.list(Shelf::key(&id).entries()).limit(3).pages().take(2) {
         let page = page.unwrap();
         seen.extend(seqs(&page));
-        stored = page.next.clone();
+        stored = page.cursor().map(|c| c.as_str().to_string());
     }
     assert_eq!(seen, vec![4, 10, 11, 12, 13, 14]);
     let token = stored.expect("the second page has a next");
@@ -176,7 +176,7 @@ fn main() {
     for page in db.list(Shelf::key(&id).entries()).limit(3).resume(&token).pages() {
         let page = page.unwrap();
         rest.extend(seqs(&page));
-        last_next = page.next;
+        last_next = page.cursor().map(|c| c.as_str().to_string());
     }
     assert_eq!((rest, last_next), (vec![99], None));
 
@@ -191,10 +191,10 @@ fn main() {
     assert_eq!(ents().count().unwrap(), 10);
     assert_eq!(ents().where_(EntryWhere::default().memo("m".into())).count().unwrap(), 5);
     let page = ents().where_(EntryWhere::default().memo(format!("{id}:b"))).limit(100).send().unwrap();
-    assert_eq!((page.nodes.len(), page.nodes[0].seq, page.next), (1, 201, None));
+    assert_eq!((page.nodes.len(), page.nodes[0].seq, page.cursor()), (1, 201, None));
     // limit is the nodes examined: a page of 2 holds the matches among them, and has a next.
     let page = ents().where_(EntryWhere::default().memo("m".into())).limit(2).send().unwrap();
-    assert!(page.nodes.len() <= 2 && page.next.is_some());
+    assert!(page.nodes.len() <= 2 && page.cursor().is_some());
     let books = db.list(Shelf::key(&id).books());
     assert_eq!(books.where_(BookWhere::default().price_cmp(Cmp::Ge, dec("3"))).count().unwrap(), 2);
     // OliviaDB/oliviadb#114: typed sum, min and max of a field over a listing (native-protocol.md
