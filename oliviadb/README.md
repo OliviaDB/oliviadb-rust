@@ -102,16 +102,20 @@ restart-free `fresh_tenant` and NDJSON fixtures. Three ways to a server in a tes
 use oliviadb::testing::OliviaDbContainer;
 
 // 1. A container: data survives restart_with(...), for tests of a schema's evolution.
-let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.5.2").schema("ledger.olv");
+let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.5.4").schema("ledger.olv");
 db.add_key("teller")?;
 db.start()?;
 
 // 2. An ephemeral container (server 0.5.0 or newer): the store is a temporary directory, no syncs,
 //    thrown away when the server ends. restart_with is refused.
-let mut fast = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.5.2").schema("ledger.olv").ephemeral();
+let mut fast = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.5.4").schema("ledger.olv").ephemeral();
 fast.add_key("teller")?;
 fast.start()?;
 ```
+
+Host ports are random (20000-29999) and the Docker container has no name unless you give them:
+`.ports(21100, 21101)` (HTTP, native; on 127.0.0.1) or `.port_range(21100, 21200)`, and `.name("ledger-it-1")`
+(`docker create --name`), before `start()`.
 
 3. **In process:** the crate `oliviadb-embedded` runs the server's handlers for a schema in the test's own
    process (no Docker, no socket; its own tenant per test, NDJSON fixtures):

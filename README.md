@@ -102,6 +102,19 @@ db.txn(|t| {
 let owner: Option<Customer> = db.lookup(Index::card_by_pan("5500000000000004")).send()?;
 ```
 
+Where a listing continues: `page.cursor()` is the cursor of the next page, as the server gave it
+(`list(..).after(page.cursor().unwrap())`, or `continue_after(&page)`); `after("key")` takes a key
+to encode. Two conditions on one field of a `Where` are both sent (`posted_cmp(Ge, a).posted_cmp(Le, b)`).
+
+A change stream (`Native::changes`, `AsyncNative::changes`) keeps at most `DEFAULT_CHANGE_BUFFER`
+(65,536) frames for a reader that is behind; `changes_buffered(paths, from, capacity)` sets another.
+Past the bound the reader gets the frames kept, then the error `503 change buffer full`, and the
+stream is cancelled (other requests of the connection are not affected); open it again from the
+position of the last change read. The protocol has no per-stream credit yet.
+
+A wildcard below the root is a pattern of the generated code (`Customer::any().accounts().any()`),
+which only `watch` takes.
+
 ## Generated clients
 
 ```sh
@@ -124,16 +137,20 @@ restart-free `fresh_tenant` and NDJSON fixtures. Three ways to a server in a tes
 use oliviadb::testing::OliviaDbContainer;
 
 // 1. A container: data survives restart_with(...), for tests of a schema's evolution.
-let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.5.2").schema("ledger.olv");
+let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.5.4").schema("ledger.olv");
 db.add_key("teller")?;
 db.start()?;
 
 // 2. An ephemeral container (server 0.5.0 or newer): the store is a temporary directory, no syncs,
 //    thrown away when the server ends. restart_with is refused.
-let mut fast = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.5.2").schema("ledger.olv").ephemeral();
+let mut fast = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.5.4").schema("ledger.olv").ephemeral();
 fast.add_key("teller")?;
 fast.start()?;
 ```
+
+Host ports are random (20000-29999) and the Docker container has no name unless you give them:
+`.ports(21100, 21101)` (HTTP, native; on 127.0.0.1) or `.port_range(21100, 21200)`, and `.name("ledger-it-1")`
+(`docker create --name`), before `start()`.
 
 3. **In process:** the crate `oliviadb-embedded` runs the server's handlers for a schema in the test's own
    process (no Docker, no socket; its own tenant per test, NDJSON fixtures):

@@ -61,6 +61,10 @@ fn main() {
     assert!(db.list(Shelf::all()).limit(101).send().unwrap_err().to_string().contains("nothing was sent"));
     assert!(db.list(Shelf::all()).send().is_ok());
 
+    // #311: a wildcard below the root is named by a pattern, which is not a key encoded as `%2A`.
+    assert_eq!(format!("{:?}", Shelf::any().books().any()), "BookPattern(Path(\"Shelf/*/Book/*\"))");
+    assert_eq!(format!("{:?}", Shelf::key("a b").books().any()), "BookPattern(Path(\"Shelf/a%20b/Book/*\"))");
+
     // This shelf's changes from the stream (from the start of history), as models.
     let ch = db.watch(Shelf::any()).from("start").limit(1000).send().unwrap();
     let mine: Vec<_> = ch.changes.iter().filter(|c| c.path == format!("Shelf/{id}")).collect();

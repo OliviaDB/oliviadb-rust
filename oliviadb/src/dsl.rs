@@ -16,7 +16,7 @@
 //! cannot tell it: generate the code with the profile of the key that reads. A node read has
 //! empty child lists (`Raw::children`) and [`Raw::is_tree`] false; a tree read fills them.
 
-use crate::error::{Error, Problem, Result};
+use crate::error::{Error, ErrorKind, Problem, Result};
 use crate::native::Native;
 use crate::num::Version;
 use crate::typed::{enc, Transport};
@@ -111,9 +111,33 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146097 + doe - 719468
 }
 
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
 impl Date {
+    /// A checked calendar date (proleptic Gregorian, years 0 to 9999): `2026-02-31` and month 13 are
+    /// an [`Error::Config`], never rolled over to another date (OliviaDB/oliviadb#341).
+    pub fn try_ymd(y: i64, m: u32, d: u32) -> Result<Date> {
+        let (m, d) = (m as i64, d as i64);
+        if !(0..=9999).contains(&y) || !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) {
+            return Err(Error::Config(format!("{y:04}-{m:02}-{d:02} is not a date of the calendar")));
+        }
+        Ok(Date { days: days_from_civil(y, m, d) })
+    }
+
+    /// [`Date::try_ymd`] for a date known to be valid (a literal): **panics** on an impossible date
+    /// instead of rolling it over. Use `try_ymd` or `parse` for input.
     pub fn ymd(y: i64, m: u32, d: u32) -> Date {
-        Date { days: days_from_civil(y, m as i64, d as i64) }
+        match Date::try_ymd(y, m, d) {
+            Ok(date) => date,
+            Err(e) => panic!("Date::ymd: {e}"),
+        }
     }
 }
 
@@ -127,7 +151,8 @@ impl std::str::FromStr for Date {
         }
         let n = |x: &str| x.parse::<i64>().map_err(|_| bad());
         let (y, m, d) = (n(p[0])?, n(p[1])?, n(p[2])?);
-        if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        // `2026-02-31` is no date: it used to be read as 2026-03-03 (OliviaDB/oliviadb#341).
+        if !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) || p.iter().any(|x| !x.bytes().all(|c| c.is_ascii_digit())) {
             return Err(bad());
         }
         Ok(Date { days: days_from_civil(y, m, d) })
@@ -151,6 +176,9 @@ impl std::str::FromStr for Timestamp {
         let (hms, frac) = tm.split_once('.').unwrap_or((tm, ""));
         let p: Vec<i64> = hms.split(':').map(|x| x.parse::<i64>()).collect::<std::result::Result<_, _>>().map_err(|_| bad())?;
         if p.len() != 3 || frac.len() > 6 || !frac.bytes().all(|c| c.is_ascii_digit()) {
+            return Err(bad());
+        }
+        if !(0..24).contains(&p[0]) || !(0..60).contains(&p[1]) || !(0..60).contains(&p[2]) || hms.split(':').any(|x| x.len() != 2) {
             return Err(bad());
         }
         let us = if frac.is_empty() { 0 } else { format!("{frac:0<6}").parse::<i64>().map_err(|_| bad())? };
@@ -508,9 +536,12 @@ impl<'a> Raw<'a> {
         self.field(name)
     }
 
-    /// Whether the node came from a tree read (its children are filled).
+    /// Whether the node came from a tree read that was complete: its children are filled and no
+    /// listing was cut. A tree read that cut a listing (by `each`, or by the 1000 nodes of a tree)
+    /// is not complete (OliviaDB/oliviadb#266): its lists hold only what was read, so an empty one
+    /// is not "no children"; [`Raw::cuts`] names the cut listings and where each goes on.
     pub fn is_tree(&self) -> bool {
-        self.v.get("children").is_some()
+        self.v.get("children").is_some() && self.cuts().is_empty()
     }
 
     /// The listings a tree read cut (by `each`, or by the 1000 nodes of a tree) and where each
@@ -565,6 +596,13 @@ pub trait Model: Sized {
     fn decode(r: &Raw) -> Result<Self>;
     /// The node's fields, as a write would give them (for `update_checked`).
     fn to_fields(&self) -> Map<String, Value>;
+    /// What an update cannot write: the key, the path, the child listings and the fields the
+    /// profile masks, as text, for `update_checked` to refuse a change of them instead of
+    /// dropping it (OliviaDB/oliviadb#339). `None`: this model does not say (hand-written ones;
+    /// generated code written by an older generator), and nothing is checked.
+    fn fixed(&self) -> Option<String> {
+        None
+    }
     fn from_raw(r: &Raw) -> Result<Self> {
         match r.adapt(Self::TYPE, Self::LAYOUT, Self::FIELDS)? {
             None => Self::decode(r),
@@ -662,6 +700,22 @@ pub trait Patch {
     /// generated code lists them, and an update is refused before it is sent when a value
     /// breaks one ([`check_limits`]).
     fn limits(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
+    /// The fields (schema names) this patch type can set or add to, which `update_checked` consults:
+    /// a changed field outside the list is refused before sending, as the server would refuse it
+    /// with a 403 at commit (OliviaDB/oliviadb#339). `None`: not listed (nothing is checked).
+    fn granted() -> Option<&'static [&'static str]>
+    where
+        Self: Sized,
+    {
+        None
+    }
+    /// [`Patch::limits`] without a value, for `update_checked`.
+    fn field_limits() -> &'static [(&'static str, &'static str)]
+    where
+        Self: Sized,
+    {
         &[]
     }
 }
@@ -790,20 +844,41 @@ impl Cmp {
 /// The conditions of a `check`: the field values a node must hold (generated per node type:
 /// one builder method per field the profile shows and does not mask).
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct Where(Map<String, Value>);
+pub struct Where(Vec<(String, Cmp, Value)>);
 
 impl Where {
-    /// `field cmp value`; `Cmp::Eq` is written as the plain value.
+    /// `field cmp value`; `Cmp::Eq` alone on a field is written as the plain value. Several
+    /// comparisons on one field are all kept (`{"posted": {"ge": a, "le": b}}`: a range);
+    /// the same comparison given twice on a field keeps the later value (OliviaDB/oliviadb#316).
     pub fn with<T: Val>(mut self, field: &str, cmp: Cmp, v: &T) -> Where {
         let j = v.to_json();
-        let c = if cmp == Cmp::Eq { j } else { json!({ cmp.wire(): j }) };
-        self.0.insert(field.to_string(), c);
+        match self.0.iter_mut().find(|(f, c, _)| f == field && *c == cmp) {
+            Some(slot) => slot.2 = j,
+            None => self.0.push((field.to_string(), cmp, j)),
+        }
         self
+    }
+
+    /// The conditions as the JSON object the server takes.
+    fn json(&self) -> Value {
+        let mut m = Map::new();
+        for (field, cmp, j) in &self.0 {
+            let n = self.0.iter().filter(|(f, ..)| f == field).count();
+            if n == 1 && *cmp == Cmp::Eq {
+                m.insert(field.clone(), j.clone());
+            } else {
+                let e = m.entry(field.clone()).or_insert_with(|| Value::Object(Map::new()));
+                if let Value::Object(o) = e {
+                    o.insert(cmp.wire().to_string(), j.clone());
+                }
+            }
+        }
+        Value::Object(m)
     }
 
     /// The `where` parameter's text.
     pub fn text(&self) -> String {
-        Value::Object(self.0.clone()).to_string()
+        self.json().to_string()
     }
 }
 
@@ -1160,9 +1235,23 @@ impl Conn {
     }
 
     /// A lookup's results as (indexed path, record path, root node in JSON form).
+    ///
+    /// Every hit: the server answers a page (100 hits by default) and a `next` cursor, which is
+    /// followed until there is none, so a key with more hits than a page is not cut short
+    /// (OliviaDB/oliviadb#306).
     async fn lookup(&self, index: &str, key: &str) -> Result<Vec<(String, String, Option<Value>)>> {
-        let p = if key.is_empty() { vec![] } else { vec![("key", key.to_string())] };
-        Ok(self.lookup_page(index, &p).await?.0)
+        let mut p = if key.is_empty() { vec![] } else { vec![("key", key.to_string())] };
+        let mut all = vec![];
+        loop {
+            let (hits, next, _) = self.lookup_page(index, &p).await?;
+            all.extend(hits);
+            let Some(next) = next else { return Ok(all) };
+            if p.iter().any(|(k, v)| *k == "after" && *v == next) {
+                return Err(Error::Decode(format!("lookup {index}: the server gave the same next cursor twice")));
+            }
+            p.retain(|(k, _)| *k != "after");
+            p.push(("after", next));
+        }
     }
 
     /// A page of an index: the hits, the `next` cursor and the version.
@@ -1185,7 +1274,7 @@ impl Conn {
                             .collect()
                     })
                     .unwrap_or_default();
-                Ok((hits, v["next"].as_str().map(String::from), v["version"].as_u64().unwrap_or(0)))
+                Ok((hits, v["next"].as_str().map(String::from), version_of(&v)?.0))
             }
             Conn::Native(n) => {
                 let p: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -1214,7 +1303,7 @@ impl Conn {
                 crate::native::Entry::Paths(record, hit) => out.push((hit.to_string(), record.to_string(), None)),
             }
         }
-        Ok((out, rows.next.clone(), rows.version.unwrap_or(0)))
+        Ok((out, rows.next.clone(), rows.version.ok_or_else(|| Error::Decode("lookup: no version in the answer".into()))?))
     }
 
     async fn search(&self, aggregate: &str, body: &Value) -> Result<Vec<(Value, f64)>> {
@@ -1392,7 +1481,7 @@ impl Db {
     }
 
     async fn update_a<P: CanUpdate>(&self, p: P, patch: P::Patch) -> Result<Written> {
-        let (f, a) = patch.body();
+        let (f, a) = patch_parts(&patch)?;
         check_limits(patch.limits(), &f)?;
         let v = self.conn.write("PATCH", &p.path(), &write_body(f, a)).await?;
         Written::of(&v)
@@ -1491,6 +1580,16 @@ impl Db {
 
 /// How often [`Db::txn`] runs its closure again after a 412.
 pub const TXN_RETRIES: usize = 3;
+
+/// A patch's `fields` and `add`; a patch that sets and adds nothing is refused instead of being sent
+/// as an update that looks like it did something (OliviaDB/oliviadb#338).
+fn patch_parts<P: Patch>(patch: &P) -> Result<(Map<String, Value>, Map<String, Value>)> {
+    let (f, a) = patch.body();
+    if f.is_empty() && a.is_empty() {
+        return Err(Error::Config("the patch sets and adds no field (an empty patch is not sent)".into()));
+    }
+    Ok((f, a))
+}
 
 fn write_body(fields: Map<String, Value>, add: Map<String, Value>) -> Value {
     let mut b = Map::new();
@@ -1823,6 +1922,14 @@ pub struct Page<M> {
     pub version: Version,
 }
 
+impl<M> Page<M> {
+    /// The cursor of the page after this one, as the server gave it (not encoded again); `None`
+    /// after the last. `list(..).after(page.cursor().unwrap())`.
+    pub fn cursor(&self) -> Option<Cursor> {
+        self.next.as_deref().map(Cursor::next)
+    }
+}
+
 /// Where a listing starts or ends: a key (its parts' text, encoded here) or a page's `next`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cursor(String);
@@ -1849,6 +1956,33 @@ impl From<&String> for Cursor {
     }
 }
 
+/// What `after` takes: a [`Cursor`], or a `&str` key to encode. **Not a `&String`**: a `String`
+/// is as likely a page's `next` (already encoded) as a key (to be encoded), and encoding a `next`
+/// again returned an empty page or a 422 and skipped rows (OliviaDB/oliviadb#346). Say which:
+/// `page.cursor()` or `Cursor::next(&text)` for a `next`, `Cursor::parts(..)` or `key.as_str()` for a key.
+#[diagnostic::on_unimplemented(
+    message = "`after` does not take `{Self}`: say whether it is a page's `next` or a key",
+    note = "a page's `next`: `page.cursor()` or `Cursor::next(&next)`; a key: `key.as_str()` or `Cursor::parts(&[key])`"
+)]
+pub trait IntoAfter {
+    fn into_after(self) -> Cursor;
+}
+impl IntoAfter for Cursor {
+    fn into_after(self) -> Cursor {
+        self
+    }
+}
+impl IntoAfter for &Cursor {
+    fn into_after(self) -> Cursor {
+        self.clone()
+    }
+}
+impl IntoAfter for &str {
+    fn into_after(self) -> Cursor {
+        Cursor::from(self)
+    }
+}
+
 #[must_use = "a request does nothing until .send() is called"]
 pub struct List<'a, C> {
     db: &'a Db,
@@ -1857,8 +1991,8 @@ pub struct List<'a, C> {
 }
 
 impl<'a, C: CanList> List<'a, C> {
-    pub fn after(mut self, k: impl Into<Cursor>) -> Self {
-        let k = k.into().0;
+    pub fn after(mut self, k: impl IntoAfter) -> Self {
+        let k = k.into_after().0;
         // The empty `next` of a listing a cut tree never started: no `after`.
         if !k.is_empty() {
             self.params.push(("after", k));
@@ -1873,6 +2007,12 @@ impl<'a, C: CanList> List<'a, C> {
         self.params.push(("prefix", k.into().0));
         self
     }
+    /// At most `n` nodes **examined** per page. Without `where_` those are the nodes of the page; with
+    /// it the page holds the matches among the `n` examined and `next` continues behind the last
+    /// one examined (native-protocol.md 4.6), so **a page can be empty and still have a `next`**:
+    /// stop on `page.next == None`, never on an empty `page.nodes` ([`List::iter`] and
+    /// [`List::pages`] do that for you). `count`, `sum`, `min` and `max` read the whole listing and
+    /// use `n` only as the size of the pages they read (OliviaDB/oliviadb#340).
     pub fn limit(mut self, n: u32) -> Self {
         self.params.push(("limit", n.to_string()));
         self
@@ -1932,7 +2072,7 @@ impl<'a, C: CanList> List<'a, C> {
                 None => return Ok(total),
                 Some(n) => {
                     if !p.iter().any(|(k, _)| *k == "as_of") {
-                        p.push(("as_of", v["version"].as_u64().unwrap_or(0).to_string()));
+                        p.push(("as_of", version_of(&v)?.0.to_string()));
                     }
                     p.retain(|(k, _)| *k != "after");
                     p.push(("after", n.to_string()));
@@ -2503,8 +2643,8 @@ impl<'a, R: Model> Lookup<'a, Many<R>> {
         self
     }
     /// A page's `next`.
-    pub fn after(mut self, k: impl Into<Cursor>) -> Self {
-        self.params.push(("after", k.into().0));
+    pub fn after(mut self, k: impl IntoAfter) -> Self {
+        self.params.push(("after", k.into_after().0));
         self
     }
     /// At most `n` hits per page (1 to 1000).
@@ -2560,7 +2700,7 @@ impl<'a, R: Model> Lookup<'a, Many<R>> {
                 None => return Ok(total),
                 Some(n) => {
                     if !p.iter().any(|(k, _)| *k == "as_of") {
-                        p.push(("as_of", v["version"].as_u64().unwrap_or(0).to_string()));
+                        p.push(("as_of", version_of(&v)?.0.to_string()));
                     }
                     p.retain(|(k, _)| *k != "after");
                     p.push(("after", n.to_string()));
@@ -2764,6 +2904,96 @@ impl InsertedMany {
     }
 }
 
+/// The ranges of `paths` that go into one transaction: runs of at most `size` consecutive
+/// operations on the same aggregate record (its root, the first two levels of the path:
+/// `Customer/C1`). The order of the operations is kept.
+pub(crate) fn root_runs<'p>(paths: impl IntoIterator<Item = &'p str>, size: usize) -> Vec<std::ops::Range<usize>> {
+    fn root(p: &str) -> &str {
+        let p = p.strip_prefix('/').unwrap_or(p);
+        let mut ends = p.match_indices('/').map(|(i, _)| i);
+        match (ends.next(), ends.next()) {
+            (Some(_), Some(second)) => &p[..second],
+            _ => p,
+        }
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut n = 0;
+    let mut first = "";
+    for (i, p) in paths.into_iter().enumerate() {
+        if i == start {
+            first = root(p);
+        } else if i - start >= size.max(1) || root(p) != first {
+            out.push(start..i);
+            start = i;
+            first = root(p);
+        }
+        n = i + 1;
+    }
+    if n > start {
+        out.push(start..n);
+    }
+    out
+}
+
+/// The transactions of one batch of operations (`a..b`), one after another. The default profile's
+/// `txn scope aggregate` refuses a transaction that writes two aggregate records (403, nothing
+/// applied; OliviaDB/oliviadb#269): [`RootBatch::done`] then splits the batch into one transaction for
+/// each run of the same root and sets `by_root`, so that later batches are cut that way at once.
+/// Drive it with `while let Some(r) = batch.next_tx() { batch.done(r, send(r)) }`; after a failure the
+/// rest is not sent when `stop_at_failure`.
+pub(crate) struct RootBatch<'p> {
+    paths: &'p [&'p str],
+    todo: std::collections::VecDeque<std::ops::Range<usize>>,
+    stop_at_failure: bool,
+    failed: bool,
+    pub(crate) out: Vec<(std::ops::Range<usize>, ChunkOutcome)>,
+}
+
+impl<'p> RootBatch<'p> {
+    pub(crate) fn new(paths: &'p [&'p str], range: std::ops::Range<usize>, by_root: &std::sync::atomic::AtomicBool, stop_at_failure: bool) -> Self {
+        let todo = if by_root.load(std::sync::atomic::Ordering::SeqCst) {
+            root_runs(paths[range.clone()].iter().copied(), range.len()).into_iter().map(|r| range.start + r.start..range.start + r.end).collect()
+        } else {
+            [range].into()
+        };
+        RootBatch { paths, todo, stop_at_failure, failed: false, out: Vec::new() }
+    }
+
+    /// The next transaction to send, if any.
+    pub(crate) fn next_tx(&mut self) -> Option<std::ops::Range<usize>> {
+        while let Some(r) = self.todo.pop_front() {
+            if self.failed && self.stop_at_failure {
+                self.out.push((r, None));
+                continue;
+            }
+            return Some(r);
+        }
+        None
+    }
+
+    /// The result of sending `r` (from [`RootBatch::next_tx`]).
+    pub(crate) fn done(&mut self, r: std::ops::Range<usize>, result: Result<()>, by_root: &std::sync::atomic::AtomicBool) {
+        match result {
+            Ok(()) => self.out.push((r, Some(Ok(())))),
+            Err(e) => {
+                if e.kind() == ErrorKind::Forbidden {
+                    let parts = root_runs(self.paths[r.clone()].iter().copied(), r.len());
+                    if parts.len() > 1 {
+                        by_root.store(true, std::sync::atomic::Ordering::SeqCst);
+                        for p in parts.into_iter().rev() {
+                            self.todo.push_front(r.start + p.start..r.start + p.end);
+                        }
+                        return;
+                    }
+                }
+                self.failed = true;
+                self.out.push((r, Some(Err(std::sync::Arc::new(e)))));
+            }
+        }
+    }
+}
+
 #[must_use = "a request does nothing until .send() is called"]
 pub struct InsertMany<'a, C: CollPath> {
     db: &'a Db,
@@ -2774,7 +3004,11 @@ pub struct InsertMany<'a, C: CollPath> {
 }
 
 impl<C: CanInsert> InsertMany<'_, C> {
-    /// Nodes per transaction (1 to 1000; default 100).
+    /// Nodes per transaction (1 to 1000; default 100). Under the default `txn scope aggregate` a
+    /// transaction may write one aggregate record only: a chunk that holds several roots is refused
+    /// (403, nothing applied) and is then sent again as one transaction for each run of nodes of the
+    /// same root (so give the nodes grouped by root, a root with its children, to fill the
+    /// transactions; the later chunks of the call are cut that way at once).
     pub fn chunk(mut self, n: usize) -> Self {
         self.chunk = n.clamp(1, 1000);
         self
@@ -2795,29 +3029,43 @@ impl<C: CanInsert> InsertMany<'_, C> {
                 Ok(body)
             })
             .collect::<Result<_>>()?;
-        let chunks: Vec<&[Value]> = ops.chunks(self.chunk).collect();
-        let outcomes: std::sync::Mutex<Vec<ChunkOutcome>> = std::sync::Mutex::new(vec![None; chunks.len()]);
+        let paths: Vec<&str> = ops.iter().map(|o| o["path"].as_str().unwrap_or("")).collect();
+        let outcomes: std::sync::Mutex<Vec<ChunkOutcome>> = std::sync::Mutex::new(vec![None; ops.len()]);
         let next = std::sync::atomic::AtomicUsize::new(0);
         let stop = std::sync::atomic::AtomicBool::new(false);
+        let by_root = std::sync::atomic::AtomicBool::new(false);
         let ordered = self.concurrency == 1;
+        let chunks = ops.len().div_ceil(self.chunk);
         std::thread::scope(|sc| {
-            for _ in 0..self.concurrency.min(chunks.len().max(1)) {
+            for _ in 0..self.concurrency.min(chunks.max(1)) {
                 sc.spawn(|| loop {
                     if ordered && stop.load(std::sync::atomic::Ordering::SeqCst) {
                         return;
                     }
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let Some(chunk) = chunks.get(i) else { return };
-                    let r = self.db.conn.drive(self.db.conn.txn(&json!({"ops": chunk}))).map(|_| ()).map_err(std::sync::Arc::new);
-                    if r.is_err() {
-                        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let (a, b) = (i * self.chunk, ((i + 1) * self.chunk).min(ops.len()));
+                    if a >= ops.len() {
+                        return;
                     }
-                    outcomes.lock().unwrap_or_else(std::sync::PoisonError::into_inner)[i] = Some(r);
+                    let mut batch = RootBatch::new(&paths, a..b, &by_root, ordered);
+                    while let Some(r) = batch.next_tx() {
+                        let res = self.db.conn.drive(self.db.conn.txn(&json!({"ops": &ops[r.clone()]}))).map(|_| ());
+                        batch.done(r, res, &by_root);
+                    }
+                    let mut o = outcomes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for (r, res) in batch.out {
+                        if matches!(res, Some(Err(_))) {
+                            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        for k in r {
+                            o[k] = res.clone();
+                        }
+                    }
                 });
             }
         });
         let outcomes = outcomes.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(inserted_many(&chunks, outcomes))
+        Ok(inserted_many(outcomes))
     }
 
     /// [`InsertMany::send`] as a future: the chunks are requests on the runtime, up to
@@ -2837,24 +3085,33 @@ impl<C: CanInsert> InsertMany<'_, C> {
                 Ok(body)
             })
             .collect::<Result<_>>()?;
-        let chunks: Vec<&[Value]> = ops.chunks(self.chunk).collect();
-        let mut outcomes: Vec<ChunkOutcome> = vec![None; chunks.len()];
+        let paths: Vec<&str> = ops.iter().map(|o| o["path"].as_str().unwrap_or("")).collect();
+        let mut outcomes: Vec<ChunkOutcome> = vec![None; ops.len()];
+        let by_root = std::sync::atomic::AtomicBool::new(false);
         let ordered = self.concurrency == 1;
-        type Flight<'f> = std::pin::Pin<Box<dyn std::future::Future<Output = (usize, Result<()>)> + Send + 'f>>;
+        type Flight<'f> = std::pin::Pin<Box<dyn std::future::Future<Output = RootBatch<'f>> + Send + 'f>>;
         let mut flying: Vec<Flight<'_>> = vec![];
         let mut next = 0usize;
         let mut stop = false;
         let db = self.db;
+        let (ops, paths, by_root) = (&ops, &paths[..], &by_root);
         loop {
-            while flying.len() < self.concurrency && next < chunks.len() && !(ordered && stop) {
-                let (i, chunk) = (next, chunks[next]);
-                next += 1;
-                flying.push(Box::pin(async move { (i, db.conn.txn(&json!({"ops": chunk})).await.map(|_| ())) }));
+            while flying.len() < self.concurrency && next < ops.len() && !(ordered && stop) {
+                let range = next..(next + self.chunk).min(ops.len());
+                next += self.chunk;
+                flying.push(Box::pin(async move {
+                    let mut batch = RootBatch::new(paths, range, by_root, ordered);
+                    while let Some(r) = batch.next_tx() {
+                        let res = db.conn.txn(&json!({"ops": &ops[r.clone()]})).await.map(|_| ());
+                        batch.done(r, res, by_root);
+                    }
+                    batch
+                }));
             }
             if flying.is_empty() {
                 break;
             }
-            let (k, (i, r)) = std::future::poll_fn(|cx| {
+            let (k, batch) = std::future::poll_fn(|cx| {
                 for (k, f) in flying.iter_mut().enumerate() {
                     if let std::task::Poll::Ready(done) = f.as_mut().poll(cx) {
                         return std::task::Poll::Ready((k, done));
@@ -2864,26 +3121,28 @@ impl<C: CanInsert> InsertMany<'_, C> {
             })
             .await;
             drop(flying.swap_remove(k));
-            if r.is_err() {
-                stop = true;
+            for (r, res) in batch.out {
+                if matches!(res, Some(Err(_))) {
+                    stop = true;
+                }
+                for i in r {
+                    outcomes[i] = res.clone();
+                }
             }
-            outcomes[i] = Some(r.map_err(std::sync::Arc::new));
         }
-        Ok(inserted_many(&chunks, outcomes))
+        Ok(inserted_many(outcomes))
     }
 }
 
-fn inserted_many(chunks: &[&[Value]], outcomes: Vec<ChunkOutcome>) -> InsertedMany {
-    let mut items = Vec::new();
-    for (chunk, o) in chunks.iter().zip(outcomes) {
-        for _ in 0..chunk.len() {
-            items.push(match &o {
-                Some(Ok(())) => ItemOutcome::Inserted,
-                Some(Err(e)) => ItemOutcome::Failed(e.clone()),
-                None => ItemOutcome::NotSent,
-            });
-        }
-    }
+fn inserted_many(outcomes: Vec<ChunkOutcome>) -> InsertedMany {
+    let items = outcomes
+        .into_iter()
+        .map(|o| match o {
+            Some(Ok(())) => ItemOutcome::Inserted,
+            Some(Err(e)) => ItemOutcome::Failed(e),
+            None => ItemOutcome::NotSent,
+        })
+        .collect();
     InsertedMany { items }
 }
 
@@ -2901,13 +3160,13 @@ impl Txn<'_> {
     /// conflict. Needs the profile's `get`; the fields are those the profile shows.
     pub fn check<P: CanCheck>(&mut self, p: P, f: impl FnOnce(P::Where) -> P::Where) -> Result<()> {
         let w: Where = f(Where::default().into()).into();
-        self.ops.push(json!({"op": "check", "path": p.path().as_str(), "where": w.0}));
+        self.ops.push(json!({"op": "check", "path": p.path().as_str(), "where": w.json()}));
         Ok(())
     }
     /// An update whose `add` of one field is bound to `name` (letters, digits, `_`) for later
     /// operations; the new value is in the answer ([`Written::value`]).
     pub fn update_as<P: CanUpdate>(&mut self, p: P, patch: P::Patch, name: &str, field: &str) -> Result<Bound> {
-        let (f, a) = patch.body();
+        let (f, a) = patch_parts(&patch)?;
         check_limits(patch.limits(), &f)?;
         if !a.contains_key(field) {
             return Err(Error::Config(format!("update_as: the patch has no `add` of {field}")));
@@ -2971,7 +3230,7 @@ impl Txn<'_> {
         Ok(())
     }
     pub fn update<P: CanUpdate>(&mut self, p: P, patch: P::Patch) -> Result<()> {
-        let (f, a) = patch.body();
+        let (f, a) = patch_parts(&patch)?;
         check_limits(patch.limits(), &f)?;
         let mut op = write_body(f, a);
         op["op"] = json!("update");
@@ -3008,8 +3267,20 @@ impl Txn<'_> {
     {
         let mut after = before.clone();
         f(&mut after);
+        if before.fixed() != after.fixed() {
+            return Err(Error::Config(format!(
+                "update_checked: {} has a key, a path, a child listing or a masked field changed; an update cannot write it, so the change would have been dropped",
+                P::Model::TYPE
+            )));
+        }
         let (b, a) = (before.to_fields(), after.to_fields());
         let changed: Map<String, Value> = a.into_iter().filter(|(k, x)| b.get(k) != Some(x)).collect();
+        if let Some(granted) = <P::Patch as Patch>::granted() {
+            if let Some(k) = changed.keys().find(|k| !granted.contains(&k.as_str())) {
+                return Err(Error::Config(format!("update_checked: the profile does not grant changing {k} of {}", P::Model::TYPE)));
+            }
+        }
+        check_limits(<P::Patch as Patch>::field_limits(), &changed)?;
         self.ops.push(json!({"op": "unchanged", "path": path.as_str(), "since": v}));
         if !changed.is_empty() {
             self.ops.push(json!({"op": "update", "path": path.as_str(), "fields": changed}));
@@ -3111,6 +3382,19 @@ pub struct Watch<'a, C> {
 }
 
 impl<C: AnyModel> Watch<'_, C> {
+    /// A level `%2A` is the key `*` as a literal: what `.account("*")` makes of a wildcard. The
+    /// server accepts such a watch and it delivers nothing, so it is refused here; a wildcard is
+    /// a pattern (`Customer::any().accounts().any()`, OliviaDB/oliviadb#311).
+    fn check_paths(&self) -> Result<()> {
+        for p in &self.paths {
+            if p.split('/').any(|l| l == "%2A") {
+                return Err(Error::Config(format!(
+                    "watch {p}: a level `%2A` is the key \"*\" as a literal, which matches nothing a wildcard would; name a wildcard with a pattern (`Customer::any().accounts().any()`)"
+                )));
+            }
+        }
+        Ok(())
+    }
     /// Another path whose changes decode into the same models.
     pub fn and<W: CanWatch<Change = C>>(mut self, w: W) -> Self {
         self.paths.push(w.watch_path().as_str().to_string());
@@ -3128,6 +3412,7 @@ impl<C: AnyModel> Watch<'_, C> {
     /// One batch: the changes after `from` up to `limit`, and the position after them
     /// (`GET /v1/changes`, HTTP). The native protocol streams changes instead: [`Self::stream`].
     pub fn send(self) -> Result<Changes<C>> {
+        self.check_paths()?;
         if !matches!(self.db.conn, Conn::Http(_)) {
             return Err(Error::Config("a batch of the change stream is an HTTP request; over the native protocol use stream()".into()));
         }
@@ -3153,6 +3438,7 @@ impl<C: AnyModel> Watch<'_, C> {
     /// `AsyncNative`; no thread is held, and dropping the stream cancels it on the server).
     #[cfg(feature = "async")]
     pub async fn stream_async(self) -> Result<ChangeStream<C>> {
+        self.check_paths()?;
         let Conn::Async(a) = &self.db.conn else {
             return self.db.conn.require_async().map(|()| unreachable!());
         };
@@ -3164,6 +3450,7 @@ impl<C: AnyModel> Watch<'_, C> {
         })
     }
     pub fn stream(self) -> Result<ChangeStream<C>> {
+        self.check_paths()?;
         let paths: Vec<&str> = self.paths.iter().map(String::as_str).collect();
         match &self.db.conn {
             Conn::Native(n) => Ok(ChangeStream { inner: StreamSrc::Sync(n.changes(&paths, &self.from)?), conn: StreamConn::Sync(n.clone()), _c: PhantomData }),
@@ -3317,8 +3604,8 @@ pub struct UntypedList<'a> {
 }
 
 impl UntypedList<'_> {
-    pub fn after(mut self, k: impl Into<Cursor>) -> Self {
-        self.params.push(("after", k.into().0));
+    pub fn after(mut self, k: impl IntoAfter) -> Self {
+        self.params.push(("after", k.into_after().0));
         self
     }
     pub fn limit(mut self, n: u32) -> Self {
@@ -3440,10 +3727,68 @@ mod tests {
         assert_eq!(p.nodes[1].0, "b");
         let p = r.children_page::<N>("Card").unwrap();
         assert_eq!((p.nodes.len(), p.next.as_deref()), (0, Some("")), "cut before its first child");
+        // OliviaDB/oliviadb#266: a tree that was cut is not a complete tree, so an empty (or short)
+        // list in it is not "no children".
+        assert!(!r.is_tree());
+        assert!(Raw::new(&json!({"path": "Customer/C9", "version": 7, "children": {"Note": []}})).is_tree());
+        assert!(!Raw::new(&json!({"path": "Customer/C9", "version": 7})).is_tree(), "a node read");
         // No `next` member: nothing was cut.
         let w = json!({"path": "Customer/C9", "version": 7, "children": {"Note": [note("a")]}});
         assert!(Raw::new(&w).cuts().is_empty());
         assert_eq!(Raw::new(&w).children_page::<N>("Note").unwrap().next, None);
+    }
+
+    // OliviaDB/oliviadb#269: the default `txn scope aggregate` refuses a transaction that writes
+    // two aggregate records (403, nothing applied); the batch is then sent by root.
+    fn forbidden() -> Error {
+        Error::Api(Problem { kind: "https://olivia-db.com/problems/forbidden".into(), title: "forbidden".into(), status: 403, ..Default::default() })
+    }
+
+    #[test]
+    fn a_batch_of_several_roots_is_sent_again_by_root_after_a_403() {
+        let paths = ["Customer/C1", "Customer/C1/Account/A1", "Customer/C2", "Customer/C2/Account/B1", "Customer/C1/Account/A3"];
+        let by_root = std::sync::atomic::AtomicBool::new(false);
+        let mut sent: Vec<Vec<&str>> = vec![];
+        let mut b = RootBatch::new(&paths, 0..5, &by_root, true);
+        while let Some(r) = b.next_tx() {
+            sent.push(paths[r.clone()].to_vec());
+            let roots: std::collections::BTreeSet<String> = paths[r.clone()].iter().map(|p| p.splitn(3, '/').take(2).collect::<Vec<_>>().join("/")).collect();
+            let res = if roots.len() > 1 { Err(forbidden()) } else { Ok(()) };
+            b.done(r, res, &by_root);
+        }
+        assert_eq!(sent[0].len(), 5, "the whole batch first");
+        assert_eq!(&sent[1..], [vec!["Customer/C1", "Customer/C1/Account/A1"], vec!["Customer/C2", "Customer/C2/Account/B1"], vec!["Customer/C1/Account/A3"]]);
+        assert!(by_root.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(b.out.iter().all(|(_, r)| matches!(r, Some(Ok(())))));
+        // The next batch of the call is cut by root at once.
+        let mut b = RootBatch::new(&paths, 0..5, &by_root, true);
+        let mut n = 0;
+        while let Some(r) = b.next_tx() {
+            n += 1;
+            b.done(r, Ok(()), &by_root);
+        }
+        assert_eq!(n, 3);
+    }
+
+    #[test]
+    fn a_403_of_one_root_is_a_failure_and_stops_the_rest_in_order() {
+        let paths = ["Shelf/a", "Shelf/b", "Shelf/c"];
+        let by_root = std::sync::atomic::AtomicBool::new(true);
+        let mut b = RootBatch::new(&paths, 0..3, &by_root, true);
+        while let Some(r) = b.next_tx() {
+            let res = if r.start == 1 { Err(forbidden()) } else { Ok(()) };
+            b.done(r, res, &by_root);
+        }
+        let kinds: Vec<&str> = b
+            .out
+            .iter()
+            .map(|(_, r)| match r {
+                Some(Ok(())) => "ok",
+                Some(Err(_)) => "failed",
+                None => "not sent",
+            })
+            .collect();
+        assert_eq!(kinds, ["ok", "failed", "not sent"]);
     }
 
     #[test]

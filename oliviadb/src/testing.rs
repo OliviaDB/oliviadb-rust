@@ -7,7 +7,7 @@
 //! use oliviadb::testing::OliviaDbContainer;
 //!
 //! # fn main() -> oliviadb::Result<()> {
-//! let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.5.2").schema("ledger.olv");
+//! let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.5.4").schema("ledger.olv");
 //! db.add_key("teller")?;
 //! db.add_key_with("support", &[("branch", "B1")], &["read", "memory"])?;
 //! db.start()?;
@@ -82,6 +82,9 @@ pub struct OliviaDbContainer {
     jwt_attr_claims: Vec<String>,
     fresh: std::sync::atomic::AtomicU32,
     ephemeral: bool,
+    ports: Option<(u16, u16)>,
+    port_range: (u16, u16),
+    name: Option<String>,
 }
 
 fn io(what: &str, e: impl std::fmt::Display) -> Error {
@@ -116,15 +119,16 @@ fn random_hex(bytes: usize) -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A port below the system's ephemeral range, free on 127.0.0.1.
-fn free_port() -> Result<u16> {
+/// A port of `[low, high)` (by default below the system's ephemeral range), free on 127.0.0.1 and
+/// not `not`.
+fn free_port(low: u16, high: u16, not: u16) -> Result<u16> {
     for _ in 0..200 {
-        let p = 20000 + u16::from_str_radix(&random_hex(2), 16).unwrap_or(0) % 10000;
-        if std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() {
+        let p = low + u16::from_str_radix(&random_hex(2), 16).unwrap_or(0) % (high - low);
+        if p != not && std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() {
             return Ok(p);
         }
     }
-    Err(io("ports", "no free port in 20000-29999"))
+    Err(io("ports", format!("no free port in {low}-{}", high - 1)))
 }
 
 /// SHA-256 (FIPS 180-4), for the digests of the configuration's API keys.
@@ -187,7 +191,77 @@ impl OliviaDbContainer {
             jwt_attr_claims: vec![],
             fresh: std::sync::atomic::AtomicU32::new(0),
             ephemeral: false,
+            ports: None,
+            port_range: (20000, 30000),
+            name: None,
         }
+    }
+
+    /// Publishes the HTTP and the native port on these host ports (on 127.0.0.1) instead of free
+    /// ports picked at random from 20000-29999, for a CI that assigns a container its ports. A
+    /// port that is taken fails [`start`](Self::start) as Docker reports it.
+    pub fn ports(mut self, http: u16, native: u16) -> Self {
+        self.ports = Some((http, native));
+        self
+    }
+
+    /// Picks both host ports at random from `[from, to)` (free when picked) instead of from
+    /// 20000-29999, for a CI that assigns a range of ports. Replaces [`ports`](Self::ports).
+    pub fn port_range(mut self, from: u16, to: u16) -> Self {
+        self.ports = None;
+        self.port_range = (from, to);
+        self
+    }
+
+    /// Names the Docker container (`docker create --name`), for a CI that tells its containers by
+    /// name. A name that is in use fails [`start`](Self::start) as Docker reports it.
+    pub fn name(mut self, name: &str) -> Self {
+        self.name = Some(name.to_string());
+        self
+    }
+
+    /// The host ports and the name are valid.
+    fn check_placement(&self) -> Result<()> {
+        if let Some((h, n)) = self.ports {
+            if h == 0 || n == 0 {
+                return Err(io("ports", "port 0 is not a host port"));
+            }
+            if h == n {
+                return Err(io("ports", format!("the HTTP and the native port must differ: {h}")));
+            }
+        }
+        let (from, to) = self.port_range;
+        if self.ports.is_none() && (from == 0 || to <= from || to - from < 2) {
+            return Err(io("port_range", format!("a range of two ports at least is needed: [{from}, {to})")));
+        }
+        if let Some(name) = &self.name {
+            let mut c = name.chars();
+            let ok = c.next().is_some_and(|f| f.is_ascii_alphanumeric()) && c.all(|x| x.is_ascii_alphanumeric() || matches!(x, '_' | '.' | '-'));
+            if !ok {
+                return Err(io("name", format!("a container name is letters, digits, _ . - and starts with a letter or digit: {name:?}")));
+            }
+        }
+        Ok(())
+    }
+
+    /// The arguments of `docker create` for the host ports of the container.
+    fn create_args(&self) -> Vec<String> {
+        let mut a: Vec<String> = ["create", "--entrypoint", "/usr/bin/tini", "--no-healthcheck"].iter().map(|s| s.to_string()).collect();
+        if let Some(name) = &self.name {
+            a.extend(["--name".to_string(), name.clone()]);
+        }
+        a.extend([
+            "-p".to_string(),
+            format!("127.0.0.1:{}:{HTTP_PORT}", self.http_port),
+            "-p".to_string(),
+            format!("127.0.0.1:{}:{NATIVE_PORT}", self.native_port),
+            self.image.clone(),
+            "--".to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            START.to_string(),
+        ]);
+        a
     }
 
     /// Runs the server in its ephemeral mode for faster tests: the store is a temporary directory
@@ -323,28 +397,17 @@ impl OliviaDbContainer {
         if self.id.is_some() {
             return Ok(());
         }
-        self.http_port = free_port()?;
-        self.native_port = loop {
-            let p = free_port()?;
-            if p != self.http_port {
-                break p;
-            }
-        };
-        let id = docker_ok(&[
-            "create",
-            "--entrypoint",
-            "/usr/bin/tini",
-            "--no-healthcheck",
-            "-p",
-            &format!("127.0.0.1:{}:{HTTP_PORT}", self.http_port),
-            "-p",
-            &format!("127.0.0.1:{}:{NATIVE_PORT}", self.native_port),
-            &self.image,
-            "--",
-            "sh",
-            "-c",
-            START,
-        ])?;
+        self.check_placement()?;
+        if let Some((h, n)) = self.ports {
+            self.http_port = h;
+            self.native_port = n;
+        } else {
+            let (from, to) = self.port_range;
+            self.http_port = free_port(from, to, 0)?;
+            self.native_port = free_port(from, to, self.http_port)?;
+        }
+        let args = self.create_args();
+        let id = docker_ok(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
         self.id = Some(id.clone());
         let r = (|| -> Result<()> {
             self.put_files()?;
@@ -642,16 +705,36 @@ pub fn ndjson_operations(text: &str) -> Result<Vec<(usize, serde_json::Value)>> 
 /// Seeds NDJSON text through `POST /v1/txn`, one atomic transaction per `batch_size` operations
 /// ([`DEFAULT_BATCH_SIZE`] is the server's default `txn scope cross` bound), so the data passes
 /// the schema's checks and the profile's grants as production writes do. A refused batch applies
-/// none of its operations and the error names its first line. Returns the operations applied.
+/// none of its operations and the error names its first line. Under `txn scope aggregate` a
+/// transaction may write one aggregate record only: a batch of several roots is refused (403,
+/// nothing applied) and is then sent as one transaction for each run of the same root. Returns the
+/// operations applied.
 #[cfg(feature = "http")]
 pub fn load_ndjson(client: &crate::Client, ndjson: &str, batch_size: usize) -> Result<usize> {
     if batch_size < 1 {
         return Err(io("load_ndjson", "batch_size must be at least 1"));
     }
     let ops = ndjson_operations(ndjson)?;
-    for batch in ops.chunks(batch_size) {
-        let body = serde_json::json!({"ops": batch.iter().map(|(_, o)| o).collect::<Vec<_>>()});
-        crate::typed::call::<_, serde_json::Value>(client, "POST", "/v1/txn", Some(body)).map_err(|e| io(&format!("fixture lines from {}", batch[0].0), e))?;
+    // The default `txn scope aggregate` refuses a transaction that writes two aggregate records
+    // (403, nothing applied): a batch of several roots is then sent as one transaction for each run
+    // of the same root, and later batches are cut that way at once (OliviaDB/oliviadb#269).
+    let paths: Vec<&str> = ops.iter().map(|(_, o)| o["path"].as_str().unwrap_or("")).collect();
+    let by_root = std::sync::atomic::AtomicBool::new(false);
+    let mut start = 0;
+    while start < ops.len() {
+        let end = (start + batch_size).min(ops.len());
+        let mut batch = crate::dsl::RootBatch::new(&paths, start..end, &by_root, true);
+        while let Some(r) = batch.next_tx() {
+            let body = serde_json::json!({"ops": ops[r.clone()].iter().map(|(_, o)| o).collect::<Vec<_>>()});
+            let res = crate::typed::call::<_, serde_json::Value>(client, "POST", "/v1/txn", Some(body)).map(|_| ());
+            batch.done(r, res, &by_root);
+        }
+        for (r, res) in batch.out {
+            if let Some(Err(e)) = res {
+                return Err(io(&format!("fixture lines from {}", ops[r.start].0), e));
+            }
+        }
+        start = end;
     }
     Ok(ops.len())
 }
@@ -665,6 +748,46 @@ impl Drop for OliviaDbContainer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // OliviaDB/oliviadb#119: the host ports and the Docker name reach `docker create` (Docker CLI
+    // reference, `docker container create`: `--name`, `-p host:container`); no Docker needed.
+    #[test]
+    fn the_ports_and_the_name_reach_docker_create() {
+        let plain = OliviaDbContainer::new("img");
+        assert!(!plain.create_args().contains(&"--name".to_string()));
+        let mut db = OliviaDbContainer::new("img").ports(21100, 21101).name("ledger-it-1");
+        db.check_placement().unwrap();
+        (db.http_port, db.native_port) = db.ports.unwrap();
+        let args = db.create_args();
+        let at = args.iter().position(|a| a == "--name").unwrap();
+        assert_eq!(args[at + 1], "ledger-it-1");
+        assert!(args.contains(&"127.0.0.1:21100:8443".to_string()) && args.contains(&"127.0.0.1:21101:7655".to_string()), "{args:?}");
+    }
+
+    #[test]
+    fn both_host_ports_come_from_the_given_range() {
+        for _ in 0..20 {
+            let (from, to) = (21100, 21200);
+            let h = free_port(from, to, 0).unwrap();
+            let n = free_port(from, to, h).unwrap();
+            assert!((from..to).contains(&h) && (from..to).contains(&n) && h != n);
+        }
+    }
+
+    #[test]
+    fn bad_ports_ranges_and_names_are_refused_at_start() {
+        for db in [
+            OliviaDbContainer::new("img").ports(0, 1),
+            OliviaDbContainer::new("img").ports(8000, 8000),
+            OliviaDbContainer::new("img").port_range(21100, 21101),
+            OliviaDbContainer::new("img").name("/bad name"),
+        ] {
+            assert!(db.check_placement().is_err());
+        }
+        let mut db = OliviaDbContainer::new("img").name("/bad name");
+        db.add_key("a").unwrap();
+        assert!(db.start().is_err(), "start refuses before it runs docker");
+    }
 
     // FIPS 180-4 / NIST CSRC examples: SHA-256("abc"), SHA-256("") and the 448-bit message.
     #[test]

@@ -54,9 +54,30 @@ struct AInner {
     layouts: Mutex<HashMap<String, LayoutFields>>,
 }
 
+/// The sending side of a stream's queue, with the bound of a change stream when it has one
+/// (as the blocking client's `Tx`).
+#[derive(Clone)]
+struct ATx {
+    tx: UnboundedSender<Received>,
+    bound: Option<(Arc<AtomicUsize>, usize)>,
+}
+
+impl ATx {
+    fn send(&self, r: Received) -> std::result::Result<(), tokio::sync::mpsc::error::SendError<Received>> {
+        if let Some((n, _)) = &self.bound {
+            n.fetch_add(1, Ordering::AcqRel);
+        }
+        self.tx.send(r)
+    }
+
+    fn is_full(&self) -> bool {
+        self.bound.as_ref().is_some_and(|(n, cap)| n.load(Ordering::Acquire) >= *cap)
+    }
+}
+
 #[derive(Default)]
 struct AStreams {
-    open: HashMap<u32, UnboundedSender<Received>>,
+    open: HashMap<u32, ATx>,
     closed: Option<String>,
 }
 
@@ -350,7 +371,16 @@ impl AsyncNative {
                             _ => {
                                 let tx = i2.lock().open.get(&stream).cloned();
                                 if let Some(tx) = tx {
-                                    let _ = tx.send(Received::Frame(o, flags, body, descs.clone()));
+                                    if tx.is_full() {
+                                        // A change stream whose reader is behind: end it (the
+                                        // frames queued stay readable) rather than grow.
+                                        let cap = tx.bound.as_ref().map_or(0, |b| b.1);
+                                        i2.lock().open.remove(&stream);
+                                        let _ = i2.out.send(frame(op::CANCEL, 0, &stream.to_be_bytes()));
+                                        let _ = tx.send(Received::Overflow(cap));
+                                    } else {
+                                        let _ = tx.send(Received::Frame(o, flags, body, descs.clone()));
+                                    }
                                 }
                             }
                         }
@@ -491,6 +521,19 @@ impl AsyncNative {
     }
 
     async fn send(h: &Arc<AHandle>, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<Pending> {
+        AsyncNative::send_bounded(h, route, path, params, body, None).await.map(|(p, _)| p)
+    }
+
+    /// As [`AsyncNative::send`]; with `bound` the stream's queue holds at most that many frames
+    /// (the counter of frames queued is returned for the reader to count off).
+    async fn send_bounded(
+        h: &Arc<AHandle>,
+        route: u8,
+        path: &str,
+        params: &[(&str, &str)],
+        body: &[u8],
+        bound: Option<usize>,
+    ) -> Result<(Pending, Arc<AtomicUsize>)> {
         let b = encode_request(route, path, params, body);
         let size = HEADER + b.len();
         if size > h.inner.max_frame as usize {
@@ -510,6 +553,8 @@ impl AsyncNative {
             Error::connect(format!("the connection is closed: {why}"))
         })?;
         let (tx, rx) = unbounded_channel();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let tx = ATx { tx, bound: bound.map(|cap| (queued.clone(), cap)) };
         let s = {
             let mut st = h.inner.lock();
             if let Some(why) = &st.closed {
@@ -524,7 +569,7 @@ impl AsyncNative {
         if h.inner.out.send(frame(op::REQUEST, s, &b)).is_err() {
             return Err(Error::io("the connection's writer ended"));
         }
-        Ok(p)
+        Ok((p, queued))
     }
 
     /// Tracing hooks, as [`Native::observe`] (OliviaDB/oliviadb#111): `traceparent` is asked for
@@ -622,6 +667,7 @@ impl AsyncNative {
                         return Err(problem(&b));
                     }
                     Received::Frame(o, ..) => return Err(Error::Decode(format!("opcode {o:#04x} in a result"))),
+                    Received::Overflow(_) => return Err(Error::io("a stream overflowed")),
                     Received::Closed(why) => {
                         p.done = true;
                         return Err(Error::io(why));
@@ -665,6 +711,7 @@ impl AsyncNative {
                 Received::Frame(op::ERROR, _, b, _) => Err(problem(&b)),
                 Received::Frame(o, ..) => Err(Error::Decode(format!("opcode {o:#04x} for a JSON response"))),
                 Received::Closed(why) => Err(Error::io(why)),
+                Received::Overflow(_) => Err(Error::io("a stream overflowed")),
             }
         })
         .await
@@ -714,13 +761,29 @@ impl AsyncNative {
 
     /// The change stream of native aggregates under `paths`, from a position (`start`, `now` or a
     /// record's), until the returned [`AsyncChanges`] is dropped (which cancels it).
+    ///
+    /// The queue of changes not yet read holds at most [`DEFAULT_CHANGE_BUFFER`] frames; a
+    /// reader that falls further behind gets an error (status 503, "change buffer full") and
+    /// the stream is cancelled (the other requests of the connection go on). See
+    /// [`AsyncNative::changes_buffered`].
     pub async fn changes(&self, paths: &[&str], from: &str) -> Result<AsyncChanges> {
+        self.changes_buffered(paths, from, DEFAULT_CHANGE_BUFFER).await
+    }
+
+    /// As [`AsyncNative::changes`] with a queue of at most `capacity` frames (at least 1). When
+    /// the reader is `capacity` frames behind, the frames queued are still delivered, then the
+    /// stream yields the error "change buffer full" (status 503) and ends: the server is told
+    /// to cancel it, and the caller opens it again from the position of the last change it
+    /// read (`from`). There is no per-stream credit in the protocol yet, so this is the
+    /// client's own limit.
+    pub async fn changes_buffered(&self, paths: &[&str], from: &str, capacity: usize) -> Result<AsyncChanges> {
         let joined = paths.join(" ");
+        let cap = capacity.max(1);
         self.request(false, |h| {
             let joined = &joined;
             async move {
-                let p = AsyncNative::send(&h, 0x06, "", &[("path", joined), ("from", from)], b"").await?;
-                Ok(AsyncChanges { p, finished: false })
+                let (p, queued) = AsyncNative::send_bounded(&h, 0x06, "", &[("path", joined), ("from", from)], b"", Some(cap)).await?;
+                Ok(AsyncChanges { p, finished: false, queued })
             }
         })
         .await
@@ -732,6 +795,7 @@ impl AsyncNative {
 pub struct AsyncChanges {
     p: Pending,
     finished: bool,
+    queued: Arc<AtomicUsize>,
 }
 
 impl Stream for AsyncChanges {
@@ -744,12 +808,16 @@ impl Stream for AsyncChanges {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(r) => r,
         };
+        if r.is_some() {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+        }
         let item = match r {
             Some(Received::Frame(op::CHANGE, _, body, descs)) => return Poll::Ready(Some(Ok(Change { body, descs }))),
             Some(Received::Frame(op::END, ..)) => None,
             Some(Received::Frame(op::ERROR, _, b, _)) => Some(Err(problem(&b))),
             Some(Received::Frame(o, ..)) => return Poll::Ready(Some(Err(Error::Decode(format!("opcode {o:#04x} in a change stream"))))),
             Some(Received::Closed(why)) => Some(Err(Error::io(why))),
+            Some(Received::Overflow(cap)) => Some(Err(overflow_error(cap))),
             None => None,
         };
         self.finished = true;

@@ -31,7 +31,7 @@ use crate::{Cause, Error, Problem, Result};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
@@ -1092,13 +1092,22 @@ mod tls {
         let rd = sock.try_clone().map_err(Error::connect)?;
         let conn = Arc::new(Mutex::new(conn));
         let down = sock.try_clone().map_err(Error::connect)?;
-        Ok((TlsRead { sock: rd, wsock: sock.try_clone().map_err(Error::connect)?, conn: conn.clone() }, TlsWrite { sock, conn }, down))
+        Ok((
+            TlsRead { sock: rd, wsock: sock.try_clone().map_err(Error::connect)?, conn: conn.clone(), raw: Vec::new(), taken: 0 },
+            TlsWrite { sock, conn },
+            down,
+        ))
     }
 
     pub(super) struct TlsRead {
         sock: TcpStream,
         wsock: TcpStream,
         conn: Arc<Mutex<ClientConnection>>,
+        /// Bytes read from the socket that rustls has not taken yet: rustls refuses more TLS
+        /// input while its received-plaintext buffer (16 KiB) is full, so they wait here until
+        /// the plaintext has been read.
+        raw: Vec<u8>,
+        taken: usize,
     }
 
     pub(super) struct TlsWrite {
@@ -1112,7 +1121,6 @@ mod tls {
 
     impl Read for TlsRead {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let mut raw = vec![0u8; 16 * 1024];
             loop {
                 {
                     let mut c = self.conn.lock().map_err(other)?;
@@ -1121,20 +1129,34 @@ mod tls {
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                         Err(e) => return Err(e),
                     }
+                    // No plaintext is waiting: give rustls what is left of the last socket read,
+                    // as much as it takes, and go back to the plaintext (refs
+                    // OliviaDB/oliviadb#304: feeding the whole read at once overflowed the
+                    // buffer when the records in it held more than 16 KiB of plaintext).
+                    if self.taken < self.raw.len() {
+                        let mut rest = &self.raw[self.taken..];
+                        let before = rest.len();
+                        c.read_tls(&mut rest)?;
+                        let used = before - rest.len();
+                        self.taken += used;
+                        if used == 0 {
+                            // The peer's close_notify: nothing more is taken.
+                            return Ok(0);
+                        }
+                        c.process_new_packets().map_err(other)?;
+                        while c.wants_write() {
+                            c.write_tls(&mut self.wsock)?;
+                        }
+                        continue;
+                    }
                 }
                 // Wait for bytes without holding the lock, so that writers go on.
-                let n = self.sock.read(&mut raw)?;
+                self.raw.resize(16 * 1024, 0);
+                self.taken = 0;
+                let n = self.sock.read(&mut self.raw)?;
+                self.raw.truncate(n);
                 if n == 0 {
                     return Ok(0);
-                }
-                let mut c = self.conn.lock().map_err(other)?;
-                let mut rest = &raw[..n];
-                while !rest.is_empty() {
-                    c.read_tls(&mut rest)?;
-                    c.process_new_packets().map_err(other)?;
-                }
-                while c.wants_write() {
-                    c.write_tls(&mut self.wsock)?;
                 }
             }
         }
@@ -1228,13 +1250,57 @@ fn write_or_end(out: &mut (dyn Write + Send), frame: &[u8], inner: &Inner, s: u3
 /// that fails at once instead of waiting for an answer no reader will deliver.
 #[derive(Default)]
 struct Streams {
-    open: HashMap<u32, Sender<Received>>,
+    open: HashMap<u32, Tx>,
     closed: Option<String>,
 }
 
 enum Received {
     Frame(u8, u8, Vec<u8>, Descs),
     Closed(String),
+    /// A change stream's queue reached its bound (the number of frames): the stream was
+    /// cancelled; what was queued before is still delivered.
+    Overflow(usize),
+}
+
+/// How many change frames a change stream keeps for a reader that has not read them yet
+/// ([`Native::changes`]; [`Native::changes_buffered`] sets another). The queue is bounded
+/// because the native protocol has no per-stream credit yet: a reader that stays behind would
+/// otherwise grow the client's memory without limit (OliviaDB/oliviadb#310).
+pub const DEFAULT_CHANGE_BUFFER: usize = 65_536;
+
+/// The error of a change stream whose reader fell `cap` frames behind. The stream was
+/// cancelled on the server; open it again from the position of the last change read.
+fn overflow_error(cap: usize) -> Error {
+    Error::Api(Problem {
+        kind: "https://olivia-db.com/problems/change-buffer-full".into(),
+        title: "change buffer full".into(),
+        status: 503,
+        detail: format!("change buffer full ({cap} frames not yet read): the stream was cancelled; open it again from the position of the last change read"),
+        ..Problem::default()
+    })
+}
+
+/// The sending side of a stream's queue, with the bound of a change stream (frames queued and
+/// not yet read, against a limit) when it has one.
+#[derive(Clone)]
+struct Tx {
+    tx: Sender<Received>,
+    bound: Option<(Arc<AtomicUsize>, usize)>,
+}
+
+impl Tx {
+    /// Queues `r`; the receiver counts it off when it reads it.
+    fn send(&self, r: Received) -> std::result::Result<(), std::sync::mpsc::SendError<Received>> {
+        if let Some((n, _)) = &self.bound {
+            n.fetch_add(1, Ordering::AcqRel);
+        }
+        self.tx.send(r)
+    }
+
+    /// Whether the queue holds as many frames as its bound allows.
+    fn is_full(&self) -> bool {
+        self.bound.as_ref().is_some_and(|(n, cap)| n.load(Ordering::Acquire) >= *cap)
+    }
 }
 
 /// What the handles of a connection share: when the last one goes, the socket is shut down
@@ -1839,7 +1905,20 @@ impl Native {
                                 _ => {
                                     let tx = i2.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner).open.get(&stream).cloned();
                                     if let Some(tx) = tx {
-                                        let _ = tx.send(Received::Frame(o, flags, body, descs.clone()));
+                                        if tx.is_full() {
+                                            // A change stream whose reader is behind: end it (the
+                                            // frames queued stay readable) rather than grow.
+                                            let cap = tx.bound.as_ref().map_or(0, |b| b.1);
+                                            let _ = i2.out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).write_all(&frame(
+                                                op::CANCEL,
+                                                0,
+                                                &stream.to_be_bytes(),
+                                            ));
+                                            i2.release(stream);
+                                            let _ = tx.send(Received::Overflow(cap));
+                                        } else {
+                                            let _ = tx.send(Received::Frame(o, flags, body, descs.clone()));
+                                        }
                                     }
                                 }
                             }
@@ -1903,6 +1982,19 @@ impl Native {
     }
 
     fn send(h: &Arc<Handle>, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<(u32, Receiver<Received>)> {
+        Native::send_bounded(h, route, path, params, body, None).map(|(s, rx, _)| (s, rx))
+    }
+
+    /// As [`Native::send`]; with `bound` the stream's queue holds at most that many frames
+    /// (the counter of the frames queued is returned for the reader to count off).
+    fn send_bounded(
+        h: &Arc<Handle>,
+        route: u8,
+        path: &str,
+        params: &[(&str, &str)],
+        body: &[u8],
+        bound: Option<usize>,
+    ) -> Result<(u32, Receiver<Received>, Arc<AtomicUsize>)> {
         let b = encode_request(route, path, params, body);
         // A request the server would refuse as too large is refused here: nothing was sent, so
         // nothing was applied, and the connection (shared by every thread) is untouched.
@@ -1918,6 +2010,8 @@ impl Native {
             }));
         }
         let (tx, rx) = channel();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let tx = Tx { tx, bound: bound.map(|cap| (queued.clone(), cap)) };
         let s = {
             let mut st = h.inner.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             // At most `max_streams` requests in flight: wait for a slot (the wait ends with the
@@ -1938,7 +2032,7 @@ impl Native {
         if let Err(e) = write_or_end(&mut **out, &fr, &h.inner, s) {
             return Err(Error::io(e));
         }
-        Ok((s, rx))
+        Ok((s, rx, queued))
     }
 
     /// The next frame of a request's stream, waiting at most the timeout: a request that waited
@@ -2041,6 +2135,7 @@ impl Native {
                     Ok(Received::Frame(op::ERROR, _, b, _)) => break Err(problem(&b)),
                     Ok(Received::Frame(o, ..)) => break Err(Error::Decode(format!("opcode {o:#04x} in a result"))),
                     Ok(Received::Closed(why)) => break Err(Error::io(why)),
+                    Ok(Received::Overflow(_)) => break Err(Error::io("a stream overflowed")),
                     Err(e) => break Err(e),
                 }
             };
@@ -2093,6 +2188,7 @@ impl Native {
                 Ok(Received::Frame(op::ERROR, _, b, _)) => Err(problem(&b)),
                 Ok(Received::Frame(o, ..)) => Err(Error::Decode(format!("opcode {o:#04x} for a JSON response"))),
                 Ok(Received::Closed(why)) => Err(Error::io(why)),
+                Ok(Received::Overflow(_)) => Err(Error::io("a stream overflowed")),
                 Err(e) => Err(e),
             };
             h.inner.release(s);
@@ -2170,11 +2266,26 @@ impl Native {
 
     /// The change stream of native aggregates under `paths`, from a position (`start`,
     /// `now` or a record's), until the returned [`Changes`] is dropped.
+    ///
+    /// The queue of changes not yet read holds at most [`DEFAULT_CHANGE_BUFFER`] frames; a
+    /// reader that falls further behind gets an error (status 503, "change buffer full") and
+    /// the stream is cancelled. See [`Native::changes_buffered`].
     pub fn changes(&self, paths: &[&str], from: &str) -> Result<Changes> {
+        self.changes_buffered(paths, from, DEFAULT_CHANGE_BUFFER)
+    }
+
+    /// As [`Native::changes`] with a queue of at most `capacity` frames (at least 1). When the
+    /// reader is `capacity` frames behind, the frames queued are still delivered, then the next
+    /// read gives the error "change buffer full" (status 503) and the stream is over: the
+    /// server is told to cancel it, and the caller opens it again from the position of the
+    /// last change it read (`from`). There is no per-stream credit in the protocol yet, so
+    /// this is the client's own limit.
+    pub fn changes_buffered(&self, paths: &[&str], from: &str, capacity: usize) -> Result<Changes> {
         let joined = paths.join(" ");
+        let cap = capacity.max(1);
         self.request(false, |h| {
-            let (s, rx) = Native::send(h, 0x06, "", &[("path", &joined), ("from", from)], b"")?;
-            Ok(Changes { conn: h.clone(), stream: s, rx })
+            let (s, rx, queued) = Native::send_bounded(h, 0x06, "", &[("path", &joined), ("from", from)], b"", Some(cap))?;
+            Ok(Changes { conn: h.clone(), stream: s, rx, queued })
         })
     }
 }
@@ -2186,6 +2297,7 @@ pub struct Changes {
     conn: Arc<Handle>,
     stream: u32,
     rx: Receiver<Received>,
+    queued: Arc<AtomicUsize>,
 }
 
 /// One change record, its nodes borrowed from the frame.
@@ -2218,6 +2330,17 @@ impl Change {
                 }
             }
         }
+        if cflags & 4 != 0 {
+            // The data subject was erased: no node, so its identity follows `parent` (spec
+            // native-protocol.md 6.2: path, type, key as JSON text). The record is the HTTP
+            // stream's, with `"erased": true` and neither `before` nor `after`.
+            let path = r.str()?.to_string();
+            let ty = r.str()?.to_string();
+            let node_key: Value = serde_json::from_str(r.str()?).map_err(|e| Error::Decode(format!("an erased change's key: {e}")))?;
+            let collection = path.split('/').next().unwrap_or("");
+            return Ok(json!({"key": id, "position": position, "collection": collection, "path": path, "type": ty,
+                "node_key": node_key, "op": op, "version": int_json(version as i128), "layout": Value::Null, "erased": true}));
+        }
         let (_, last, (agg, ty)) = sides.last().ok_or_else(|| Error::Decode("a change without a node".into()))?;
         let mut rec = json!({"key": id, "position": position, "collection": agg, "path": last["path"], "type": ty,
             "node_key": last["key"], "op": op, "version": int_json(version as i128), "layout": last["layout"]});
@@ -2237,7 +2360,12 @@ impl Desc {
 impl Iterator for Changes {
     type Item = Result<Change>;
     fn next(&mut self) -> Option<Result<Change>> {
-        match self.rx.recv() {
+        let r = self.rx.recv();
+        if r.is_ok() {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+        }
+        match r {
+            Ok(Received::Overflow(cap)) => Some(Err(overflow_error(cap))),
             Ok(Received::Frame(op::CHANGE, _, body, descs)) => Some(Ok(Change { body, descs })),
             Ok(Received::Frame(op::END, ..)) => None,
             Ok(Received::Frame(op::ERROR, _, b, _)) => Some(Err(problem(&b))),
@@ -2392,6 +2520,95 @@ pub fn fuzz_frames(data: &[u8]) {
 mod tests {
     use super::*;
 
+    /// A CHANGE frame of an erased data subject (spec native-protocol.md 6.2: cflags bit 2, no
+    /// node, then path, type and key after `parent`) decodes as the HTTP stream's record with
+    /// `"erased": true`, not as "a change without a node" (OliviaDB/oliviadb#308: every
+    /// resubscribe failed at the same frame).
+    #[test]
+    fn an_erased_change_frame_decodes_with_its_identity() {
+        let mut b = vec![4u8];
+        put_lp(&mut b, b"agg_77_0");
+        b.extend_from_slice(&77u64.to_be_bytes());
+        b.push(3);
+        b.extend_from_slice(&[0xab; 16]);
+        put_lp(&mut b, b"");
+        put_lp(&mut b, b"Person/P1");
+        put_lp(&mut b, b"Person");
+        put_lp(&mut b, br#"{"id":"P1"}"#);
+        let c = Change { body: b, descs: Arc::new(HashMap::new()) };
+        let j = c.to_json().unwrap();
+        assert_eq!(
+            (j["op"].as_str(), j["erased"].as_bool(), j["path"].as_str(), j["type"].as_str(), j["collection"].as_str()),
+            (Some("delete"), Some(true), Some("Person/P1"), Some("Person"), Some("Person")),
+            "{j}"
+        );
+        assert_eq!((&j["node_key"], &j["key"], j["position"].as_str()), (&json!({"id": "P1"}), &json!("abababababababababababababababab"), Some("agg_77_0")));
+        assert!(j.get("before").is_none() && j.get("after").is_none());
+        // Without the flag and without a node it is still an error.
+        let mut b = vec![0u8];
+        put_lp(&mut b, b"p");
+        b.extend_from_slice(&1u64.to_be_bytes());
+        b.push(3);
+        b.extend_from_slice(&[0; 16]);
+        put_lp(&mut b, b"");
+        assert!(Change { body: b, descs: Arc::new(HashMap::new()) }.to_json().is_err());
+    }
+
+    /// Refs OliviaDB/oliviadb#304: a TLS answer larger than rustls' 16 KiB received-plaintext
+    /// buffer, read in small pieces, arrives whole. The reader used to feed all of one 16 KiB
+    /// socket read into rustls before it drained any plaintext, so a record that completed
+    /// bytes kept from the read before overflowed the buffer ("received plaintext buffer full").
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_tls_answer_larger_than_the_plaintext_buffer_is_read_whole() {
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let pem = std::env::temp_dir().join(format!("oliviadb-tlsread-{}.pem", std::process::id()));
+        std::fs::write(&pem, ck.cert.pem()).unwrap();
+        let key = rustls_pki_types::PrivateKeyDer::Pkcs8(ck.signing_key.serialize_der().into());
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![ck.cert.der().clone()], key)
+            .unwrap();
+        cfg.alpn_protocols = vec![b"oliviadb/1".to_vec()];
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("localhost:{}", l.local_addr().unwrap().port());
+        const TOTAL: usize = 1 << 20;
+        let h = std::thread::spawn(move || {
+            let (mut sock, _) = l.accept().unwrap();
+            let mut conn = rustls::ServerConnection::new(std::sync::Arc::new(cfg)).unwrap();
+            while conn.is_handshaking() {
+                conn.complete_io(&mut sock).unwrap();
+            }
+            let mut s = rustls::Stream::new(&mut conn, &mut sock);
+            let data: Vec<u8> = (0..TOTAL).map(|i| (i % 251) as u8).collect();
+            for c in data.chunks(3000) {
+                s.write_all(c).unwrap();
+                s.flush().unwrap();
+            }
+            // Keep the connection open until the client has read everything.
+            let mut b = [0u8; 1];
+            let _ = s.read(&mut b);
+        });
+        let tls = TlsOptions { ca_file: Some(pem.clone()), server_name: None };
+        let (mut rd, _wr, down) = tls::connect(&addr, &tls, Duration::from_secs(10)).unwrap();
+        // Let the socket fill, so that each socket read returns a full 16 KiB.
+        std::thread::sleep(Duration::from_millis(300));
+        let mut got = Vec::with_capacity(TOTAL);
+        let mut buf = [0u8; 700];
+        while got.len() < TOTAL {
+            let n = rd.read(&mut buf).expect("read");
+            assert!(n > 0, "closed after {} bytes", got.len());
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert!(got.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8));
+        let _ = down.shutdown(std::net::Shutdown::Both);
+        let _ = h.join();
+        let _ = std::fs::remove_file(pem);
+    }
+
     /// A peer that takes a little a call, ignores the socket limit (as a Windows send into
     /// auto-tuned buffers can) and is slow: a plain `write_all` of a large buffer outlasts any
     /// limit; the deadline writer fails after the timeout.
@@ -2454,8 +2671,8 @@ mod tests {
             max_streams: 8,
             slots: Condvar::new(),
         };
-        inner.streams.lock().unwrap().open.insert(1, channel().0);
-        inner.streams.lock().unwrap().open.insert(3, tx);
+        inner.streams.lock().unwrap().open.insert(1, Tx { tx: channel().0, bound: None });
+        inner.streams.lock().unwrap().open.insert(3, Tx { tx, bound: None });
         (inner, rx, down)
     }
 

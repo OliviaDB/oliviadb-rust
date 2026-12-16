@@ -70,6 +70,8 @@ fn generated_client_on_this_sdk() {
     std::fs::copy(here.join("tests/generated/async_load.rs"), dir.join("runner/src/bin/async_load.rs")).unwrap();
     std::fs::copy(here.join("tests/generated/bad_patch.rs"), dir.join("runner/src/bin/bad.rs")).unwrap();
     std::fs::copy(here.join("tests/generated/bad_put.rs"), dir.join("runner/src/bin/bad_put.rs")).unwrap();
+    std::fs::copy(here.join("tests/generated/bad_pattern.rs"), dir.join("runner/src/bin/bad_pattern.rs")).unwrap();
+    std::fs::copy(here.join("tests/generated/bad_after.rs"), dir.join("runner/src/bin/bad_after.rs")).unwrap();
     let target = here.join("../target/generated-clients");
     let r = dir.join("runner");
     ok(&cargo(&r, &target, &["clippy", "--bin", "runner", "--", "-D", "warnings"]), "cargo clippy (generated client)");
@@ -80,6 +82,12 @@ fn generated_client_on_this_sdk() {
     let o = cargo(&r, &target, &["check", "--bin", "bad_put"]);
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(!o.status.success() && err.contains("CanPut"), "bad_put.rs must not compile:\n{err}");
+    let o = cargo(&r, &target, &["check", "--bin", "bad_pattern"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && err.contains("CanDelete"), "bad_pattern.rs must not compile (a pattern is not a node path):\n{err}");
+    let o = cargo(&r, &target, &["check", "--bin", "bad_after"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && err.contains("IntoAfter"), "bad_after.rs must not compile (`after` of a &String):\n{err}");
     ok(&cargo(&r, &target, &["build", "--bin", "runner"]), "cargo build (generated client)");
     let o = Command::new(target.join("debug/runner"))
         .env("OLIVIADB_URL", url)
