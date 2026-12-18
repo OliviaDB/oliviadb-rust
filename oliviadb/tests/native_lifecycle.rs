@@ -130,6 +130,26 @@ fn admin_json_routes_use_the_documented_envelope() {
     assert!(matches!(native.admin_report("invalid"), Err(oliviadb::Error::Config(_))));
 }
 
+/// FIND (spec native-protocol.md, route 0x15): the type is the path, `by` and `key` are
+/// parameters (the key parts percent-encoded), the answer the HTTP route's JSON.
+#[test]
+fn find_is_route_0x15_with_by_and_key() {
+    let (addr, rx) = server(false);
+    let native = Native::connect_tcp(&addr, "token", "k").unwrap();
+    native.set_keepalive(None);
+    assert_eq!(native.find("Shelf/Book", &["isbn"], &["a,b"], &[("limit", "5")]).unwrap(), (200, json!({"ok": true})));
+    let mut want = vec![0x15, 10];
+    want.extend_from_slice(b"Shelf/Book");
+    want.push(3);
+    for t in ["by", "isbn", "key", "a%2Cb", "limit", "5"] {
+        want.push(t.len() as u8);
+        want.extend_from_slice(t.as_bytes());
+    }
+    want.push(0);
+    assert_eq!(next(&rx), Seen::Request(want));
+    assert!(matches!(native.find("Shelf", &["a", "b"], &["1"], &[]), Err(oliviadb::Error::Config(_))));
+}
+
 #[test]
 fn the_last_handle_closes_the_connection() {
     let (addr, rx) = server(false);

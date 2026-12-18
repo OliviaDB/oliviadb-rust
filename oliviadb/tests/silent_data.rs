@@ -125,7 +125,7 @@ fn update_checked_still_writes_a_granted_change_and_clears_an_optional_field() {
 #[test]
 fn an_empty_patch_is_refused_not_sent() {
     let (db, f) = mk(&[]);
-    let e = db.update(AcctPath, AcctPatch::default()).unwrap_err();
+    let e = db.update(AcctPath, AcctPatch::default()).send().unwrap_err();
     assert!(matches!(&e, Error::Config(m) if m.contains("no field")), "{e}");
     let e = db.txn(|t| t.update(AcctPath, AcctPatch::default())).unwrap_err();
     assert!(matches!(&e, Error::Config(_)), "{e}");

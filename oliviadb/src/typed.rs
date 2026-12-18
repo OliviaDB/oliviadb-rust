@@ -18,11 +18,22 @@ pub trait Transport {
     /// when one is given; the final status and body. An error status is an `Ok`: the
     /// caller turns it into [`Error::Api`].
     fn send(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, String)>;
+
+    /// [`Transport::send`] of a request that may be sent again when it got no answer (a lost
+    /// connection, a timeout): it carries an idempotency key, so the server answers a repeat with the
+    /// stored result and writes nothing (OliviaDB/oliviadb#322). The default is `send`, which never
+    /// sends a write again; [`crate::Client`] sends it again.
+    fn send_idempotent(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, String)> {
+        self.send(method, path, body)
+    }
 }
 
 impl<T: Transport + ?Sized> Transport for &T {
     fn send(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, String)> {
         (**self).send(method, path, body)
+    }
+    fn send_idempotent(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, String)> {
+        (**self).send_idempotent(method, path, body)
     }
 }
 
@@ -30,11 +41,17 @@ impl<T: Transport + ?Sized> Transport for Box<T> {
     fn send(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, String)> {
         (**self).send(method, path, body)
     }
+    fn send_idempotent(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, String)> {
+        (**self).send_idempotent(method, path, body)
+    }
 }
 
 impl<T: Transport + ?Sized> Transport for std::sync::Arc<T> {
     fn send(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, String)> {
         (**self).send(method, path, body)
+    }
+    fn send_idempotent(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, String)> {
+        (**self).send_idempotent(method, path, body)
     }
 }
 

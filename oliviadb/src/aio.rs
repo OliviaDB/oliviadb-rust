@@ -29,7 +29,7 @@
 //! typed builder has an `async` twin of `send`: `get(..).send_async().await`,
 //! `list(..).send_async()`, `insert`, `put`, `delete`, `lookup`, `search`, `get_many`,
 //! `insert_many(..).send_async()` (chunks in flight at once, no thread per chunk),
-//! [`crate::dsl::Db::update_async`], [`crate::dsl::Db::txn_async`] (the closure may read with
+//! [`crate::dsl::Update::send_async`], [`crate::dsl::Db::txn_async`] (the closure may read with
 //! `t.get_async(..).await`) and [`crate::dsl::Watch::stream_async`]. They are one body with the
 //! blocking `send`: the request is described and decoded by the same code, and only the executor
 //! differs (the blocking one polls it on the calling thread, the async one is awaited), so the two

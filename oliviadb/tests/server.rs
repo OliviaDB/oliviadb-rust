@@ -284,7 +284,7 @@ fn native_aggregates_reads_writes_and_transactions() {
         .txn(&[
             TxnOp::Unchanged { path: shelf.clone(), since: now },
             TxnOp::Insert { path: book3.clone(), fields: json!({"title": "Third", "price": "1"}), position: None },
-            TxnOp::Put { path: shelf.clone(), fields: json!({"count": 3}) },
+            TxnOp::Put { path: shelf.clone(), fields: json!({"label": "Rust books", "count": 3}) },
             TxnOp::Delete { path: shelf.clone().child("Book").key(["missing"]), if_exists: true },
         ])
         .unwrap();
@@ -294,6 +294,14 @@ fn native_aggregates_reads_writes_and_transactions() {
     let l = c.lookup("book_by_isbn", &[&i3], None).unwrap();
     assert_eq!(l.results.len(), 1);
     assert_eq!(l.results[0].record, shelf.as_str());
+    // Find by the field: the server chooses book_by_isbn (OliviaDB/oliviadb#114); a field with
+    // no index is refused 422, not scanned.
+    let f = c.find("Shelf/Book", &["isbn"], &[&i3], None).unwrap();
+    assert_eq!(f.index, "book_by_isbn");
+    assert_eq!(f.results.len(), 1);
+    assert_eq!(f.results[0].path, book3.as_str());
+    assert_eq!(c.find("Shelf/Book", &["price"], &["1"], None).unwrap_err().status(), Some(422));
+    assert!(matches!(c.find("Shelf/Book", &["isbn", "title"], &["x"], None), Err(oliviadb::Error::Config(_))));
     let hits = c.search("Shelf", "Rust books", None, Some(5)).unwrap();
     assert!(hits.results.iter().any(|h| h["path"].as_str() == Some(shelf.as_str())), "{hits:?}");
     // Delete the shelf and its subtree: the shelf, three books, two notes.
@@ -407,4 +415,28 @@ fn state_pages_read_more_than_a_page_through_cursors() {
     let first = c.state_list_page(&[&root, "items"], None, Some(10), false).unwrap().next.unwrap();
     let e = c.state_search_page(&s, Some(&first)).unwrap_err();
     assert!(e.to_string().contains("422"), "{e}");
+}
+
+/// FIND (OliviaDB/oliviadb#114) on the async native client against a live server: the same hit as
+/// the blocking client and the HTTP client, 422 for a field with no index, never a scan.
+#[cfg(feature = "async-tls")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_native_find_is_answered_by_the_servers_index() {
+    let Some(c) = client() else { return };
+    let (Some(addr), Some(key)) = (env("OLIVIADB_NATIVE_ADDR"), env("OLIVIADB_API_KEY")) else { return };
+    let s = uniq("a");
+    let shelf = AggPath::new("Shelf").key([&s]);
+    let isbn = format!("9{}", &s[1..]);
+    c.agg_insert(&shelf, json!({"label": "Async", "count": 1}), None).unwrap();
+    let book = shelf.clone().child("Book").key([&isbn]);
+    c.agg_insert(&book, json!({"title": "Found", "price": "2"}), None).unwrap();
+    let tls = oliviadb::native::TlsOptions { ca_file: env("OLIVIADB_CA_FILE").map(Into::into), server_name: None };
+    let n = oliviadb::native::AsyncNative::connect_tls(&addr, &tls, "token", &key).await.unwrap();
+    let (st, v) = n.find("Shelf/Book", &["isbn"], &[&isbn], &[]).await.unwrap();
+    assert_eq!(st, 200);
+    assert_eq!(v["index"], "book_by_isbn");
+    assert_eq!(v["results"][0]["path"], book.as_str());
+    let e = n.find("Shelf/Book", &["price"], &["2"], &[]).await.unwrap_err();
+    assert_eq!(e.status(), Some(422), "{e}");
+    assert!(matches!(n.find("Shelf/Book", &[], &[], &[]).await, Err(oliviadb::Error::Config(_))));
 }

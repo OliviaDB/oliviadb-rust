@@ -32,6 +32,7 @@ index entry_by_memo on Shelf/Entry(memo)
 
 profile sdk for service "sdk-agent" {
   consistency strong, as_of allowed
+  idempotency keep 1h
   txn scope cross max 4 records
 
   get    Shelf/{id}/**

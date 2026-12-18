@@ -53,6 +53,7 @@ mod op {
     pub const CHANGE: u8 = 0x15;
     pub const END: u8 = 0x16;
     pub const UNDESCRIBE: u8 = 0x17;
+    pub const STARTED: u8 = 0x18;
     pub const CANCEL: u8 = 0x20;
     pub const PING: u8 = 0x21;
 }
@@ -1212,6 +1213,8 @@ struct Inner {
     /// The requests in flight the server accepts on a connection (`max_streams` of READY); one
     /// more would be answered 429, so a request waits here for a free slot instead.
     max_streams: usize,
+    /// Whether the server sends STARTED first on a change stream (READY repeated `change_started=1`).
+    change_started: bool,
     /// Signalled when a stream ends or the connection does.
     slots: Condvar,
 }
@@ -1260,6 +1263,15 @@ enum Received {
     /// A change stream's queue reached its bound (the number of frames): the stream was
     /// cancelled; what was queued before is still delivered.
     Overflow(usize),
+}
+
+/// How long a request that the server answered 503 `busy` (no worker free; `retryable`, the
+/// request was not carried out) is sent again, with a growing pause of 50 ms up to 1 s
+/// (spec `server-limits.md` section 8). See [`Native::busy_retry`].
+pub const BUSY_RETRY: Duration = Duration::from_secs(10);
+
+fn is_busy(e: &Error) -> bool {
+    matches!(e, Error::Api(p) if p.status == 503 && p.retryable && (p.kind == "busy" || p.kind.ends_with("/busy")))
 }
 
 /// How many change frames a change stream keeps for a reader that has not read them yet
@@ -1358,6 +1370,7 @@ struct Cell {
     connector: Option<Connector>,
     timeout_ms: AtomicU64,
     keepalive_ms: AtomicU64,
+    busy_ms: AtomicU64,
     closed_by_client: AtomicBool,
     /// Tracing hooks ([`Native::observe`]).
     observe: RwLock<Observe>,
@@ -1507,6 +1520,7 @@ fn route_name(route: u8) -> String {
         0x09 => "VECTOR_SEARCH",
         0x0A => "LAYOUT_GET",
         0x12 => "BATCH_GET",
+        0x15 => "FIND",
         r => return format!("{r:#04x}"),
     }
     .to_string()
@@ -1531,6 +1545,7 @@ impl Native {
                 connector: None,
                 timeout_ms: AtomicU64::new(TIMEOUT.as_millis() as u64),
                 keepalive_ms: AtomicU64::new(KEEPALIVE.as_millis() as u64),
+                busy_ms: AtomicU64::new(BUSY_RETRY.as_millis() as u64),
                 closed_by_client: AtomicBool::new(false),
                 observe: RwLock::new(Observe::default()),
                 reconnect: Default::default(),
@@ -1566,6 +1581,7 @@ impl Native {
                 connector: Some(Box::new(connector)),
                 timeout_ms: AtomicU64::new(TIMEOUT.as_millis() as u64),
                 keepalive_ms: AtomicU64::new(KEEPALIVE.as_millis() as u64),
+                busy_ms: AtomicU64::new(BUSY_RETRY.as_millis() as u64),
                 closed_by_client: AtomicBool::new(false),
                 observe: RwLock::new(Observe::default()),
                 reconnect: Default::default(),
@@ -1700,6 +1716,30 @@ impl Native {
     /// One request on the current connection, and once more on a new one when the connection
     /// ended and the request could not have been applied (see [`Native::reconnecting`]).
     fn request<T>(&self, mutating: bool, f: impl Fn(&Arc<Handle>) -> Result<T>) -> Result<T> {
+        let limit = Duration::from_millis(self.c.busy_ms.load(Ordering::Relaxed));
+        let start = Instant::now();
+        let mut pause = Duration::from_millis(50);
+        loop {
+            match self.request_once(mutating, &f) {
+                Err(e) if is_busy(&e) && start.elapsed() + pause <= limit => {
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(Duration::from_secs(1));
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// How long a request is sent again while the server answers 503 `busy` (default
+    /// [`BUSY_RETRY`], 10 s; zero: not at all, the error is returned at once). The server did
+    /// not run such a request, so a write is sent again as well, as the other clients do
+    /// (OliviaDB/oliviadb#262). Returns the client.
+    pub fn busy_retry(self, wait: Duration) -> Native {
+        self.c.busy_ms.store(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX), Ordering::Relaxed);
+        self
+    }
+
+    fn request_once<T>(&self, mutating: bool, f: &impl Fn(&Arc<Handle>) -> Result<T>) -> Result<T> {
         let h = self.live()?;
         match f(&h) {
             Err(e) if self.c.connector.is_some() && !self.c.closed_by_client.load(Ordering::Relaxed) => {
@@ -1838,7 +1878,7 @@ impl Native {
         };
         wr.write_all(&both).map_err(|e| fail(Error::connect(e)))?;
         let mut buf = vec![];
-        let (mut max_frame, mut max_streams) = (1u32 << 20, 1024usize);
+        let (mut max_frame, mut max_streams, mut change_started) = (1u32 << 20, 1024usize, false);
         for want in [op::READY, op::AUTH_OK] {
             let (o, _, body) =
                 read_frame(&mut rd, &mut buf).map_err(|e| fail(Error::connect(e)))?.ok_or_else(|| fail(Error::connect("closed during the handshake")))?;
@@ -1850,8 +1890,9 @@ impl Native {
             }
             if o == op::READY {
                 // A READY this client cannot read leaves the documented defaults.
-                if let Ok((f, st)) = parse_ready(&body) {
+                if let Ok((f, st, cs)) = parse_ready(&body) {
                     max_frame = f;
+                    change_started = cs;
                     if let Some(n) = st.filter(|n| *n > 0) {
                         max_streams = n;
                     }
@@ -1867,6 +1908,7 @@ impl Native {
             keepalive_ms: AtomicU64::new(KEEPALIVE.as_millis() as u64),
             max_frame,
             max_streams,
+            change_started,
             slots: Condvar::new(),
         });
         let i2 = inner.clone();
@@ -1975,8 +2017,11 @@ impl Native {
     /// answer came).
     fn mutating(route: u8, params: &[(&str, &str)]) -> bool {
         match route {
-            0x01 | 0x02 | 0x03 | 0x06 | 0x0A | 0x0B | 0x0D | 0x0E | 0x12 => false,
+            0x01 | 0x02 | 0x03 | 0x06 | 0x0A | 0x0B | 0x0D | 0x0E | 0x12 | 0x15 => false,
             0x08 => params.iter().any(|(k, v)| *k == "method" && *v != "GET"),
+            // A transaction under an idempotency key may be sent again: the server answers a repeat
+            // with the stored result (OliviaDB/oliviadb#322).
+            0x04 => !params.iter().any(|(k, _)| *k == "idempotency-key"),
             _ => true,
         }
     }
@@ -2196,9 +2241,14 @@ impl Native {
         })
     }
 
-    /// `POST /v1/txn`: the HTTP route's status and answer.
+    /// `POST /v1/txn`: the HTTP route's status and answer. A body with an `idempotency_key` is also
+    /// sent as the request parameter `idempotency-key` and may then be sent again after a lost
+    /// connection (OliviaDB/oliviadb#322).
     pub fn txn(&self, body: &Value) -> Result<(u16, Value)> {
-        self.json(0x04, "", &[], body.to_string().as_bytes())
+        match body["idempotency_key"].as_str() {
+            Some(k) if !k.is_empty() => self.json(0x04, "", &[("idempotency-key", k)], body.to_string().as_bytes()),
+            _ => self.json(0x04, "", &[], body.to_string().as_bytes()),
+        }
     }
 
     /// `POST /v1/aggregates:batchGet` (route `BATCH_GET`): several nodes in one snapshot. A read:
@@ -2210,6 +2260,28 @@ impl Native {
     /// `POST`, `PATCH` or `DELETE /v1/aggregates/{path}`.
     pub fn write(&self, method: &str, path: &str, body: &Value) -> Result<(u16, Value)> {
         self.json(0x05, path, &[("method", method)], body.to_string().as_bytes())
+    }
+
+    /// `GET /v1/find/{type}`: ask a node type (its path, `Customer/Card`) by the value of the
+    /// fields `by`; the server chooses the index (no synchronous index of the type that starts
+    /// with those fields: 422 `no-index`, never a scan). The status and the JSON of a lookup,
+    /// whose `index` names the index used; `params` are those of [`Native::lookup`] (`limit`,
+    /// `after`, `from`, `to`, `prefix`, `count`).
+    pub fn find(&self, type_path: &str, by: &[&str], key: &[&str], params: &[(&str, &str)]) -> Result<(u16, Value)> {
+        let p = Native::find_params(by, key, params)?;
+        let p: Vec<(&str, &str)> = p.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        self.json(0x15, type_path, &p, b"")
+    }
+
+    /// The parameters of a FIND: `by` joined, `key` the values each percent-encoded and joined.
+    pub(crate) fn find_params(by: &[&str], key: &[&str], params: &[(&str, &str)]) -> Result<Vec<(String, String)>> {
+        if by.is_empty() || by.len() != key.len() {
+            return Err(Error::Config("find: one value in key for each field in by".into()));
+        }
+        let mut p: Vec<(String, String)> = params.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        p.push(("by".into(), by.join(",")));
+        p.push(("key".into(), key.iter().map(|k| crate::typed::enc(k)).collect::<Vec<_>>().join(",")));
+        Ok(p)
     }
 
     /// The numbered fields of a registered writer layout (read scope).
@@ -2285,7 +2357,21 @@ impl Native {
         let cap = capacity.max(1);
         self.request(false, |h| {
             let (s, rx, queued) = Native::send_bounded(h, 0x06, "", &[("path", &joined), ("from", from)], b"", Some(cap))?;
-            Ok(Changes { conn: h.clone(), stream: s, rx, queued })
+            let mut c = Changes { conn: h.clone(), stream: s, rx, queued, start: None };
+            if h.inner.change_started {
+                // The server fixes the start before it answers: a write sent after this call
+                // returns is on the stream (spec native-protocol.md 4, "Starting a change stream").
+                let r = self.wait(h, s, &c.rx)?;
+                c.queued.fetch_sub(1, Ordering::AcqRel);
+                match r {
+                    Received::Frame(op::STARTED, _, b, _) => c.start = Some(Rd::new(&b).str()?.to_string()),
+                    Received::Frame(op::ERROR, _, b, _) => return Err(problem(&b)),
+                    Received::Closed(why) => return Err(Error::io(why)),
+                    Received::Overflow(cap) => return Err(overflow_error(cap)),
+                    Received::Frame(o, ..) => return Err(Error::Decode(format!("opcode {o:#04x} before STARTED"))),
+                }
+            }
+            Ok(c)
         })
     }
 }
@@ -2298,6 +2384,23 @@ pub struct Changes {
     stream: u32,
     rx: Receiver<Received>,
     queued: Arc<AtomicUsize>,
+    start: Option<String>,
+}
+
+impl Changes {
+    /// The position the stream starts after, as the server fixed it before it answered
+    /// (`STARTED`): every change committed after this call returned is on the stream. `None`
+    /// when the server did not confirm it (a server older than the acknowledgement): the start
+    /// was then resolved when the server first read the log, and a write made right after the
+    /// call may fall before it.
+    pub fn start_position(&self) -> Option<&str> {
+        self.start.as_deref()
+    }
+
+    /// Whether the server confirmed the start ([`Changes::start_position`] is `Some`).
+    pub fn start_confirmed(&self) -> bool {
+        self.start.is_some()
+    }
 }
 
 /// One change record, its nodes borrowed from the frame.
@@ -2372,6 +2475,7 @@ impl Iterator for Changes {
             self.queued.fetch_sub(1, Ordering::AcqRel);
         }
         match r {
+            Ok(Received::Frame(op::STARTED, ..)) => self.next(),
             Ok(Received::Overflow(cap)) => Some(Err(overflow_error(cap))),
             Ok(Received::Frame(op::CHANGE, _, body, descs)) => Some(Ok(Change { body, descs })),
             Ok(Received::Frame(op::END, ..)) => None,
@@ -2391,28 +2495,37 @@ impl Drop for Changes {
 
 /// The body of READY (spec section 3): `version u16; server str; max_frame u32; options`; the
 /// largest frame and the `max_streams` option when it has one.
-fn parse_ready(body: &[u8]) -> Result<(u32, Option<usize>)> {
+fn parse_ready(body: &[u8]) -> Result<(u32, Option<usize>, bool)> {
     let mut r = Rd::new(&body[4.min(body.len())..]);
     r.u16()?;
     r.lp()?;
     let f = r.u32()?;
     let mut streams = None;
+    let mut started = false;
     for _ in 0..r.varint()? {
         let (k, v) = (r.str()?, r.str()?);
         if k == "max_streams" {
             streams = v.parse::<usize>().ok();
         }
+        // READY repeats the options the server chose (spec native-protocol.md 3, HELLO): a server
+        // that sends STARTED says so here; one that does not, never sends it.
+        if k == "change_started" {
+            started = v == "1";
+        }
     }
-    Ok((f, streams))
+    Ok((f, streams, started))
 }
 
 /// The HELLO and AUTH frames that open a connection (spec section 3), sent together.
 fn handshake_frames(scheme: &str, credential: &str) -> Vec<u8> {
     let mut hello = 1u16.to_be_bytes().to_vec();
     hello.extend_from_slice(&1u16.to_be_bytes());
-    put_varint(&mut hello, 1);
+    put_varint(&mut hello, 2);
     put_lp(&mut hello, b"client");
     put_lp(&mut hello, format!("oliviadb-rust {}", env!("CARGO_PKG_VERSION")).as_bytes());
+    // STARTED, the acknowledgement of a change stream with its start position (OliviaDB/oliviadb#379).
+    put_lp(&mut hello, b"change_started");
+    put_lp(&mut hello, b"1");
     let mut auth = vec![];
     put_lp(&mut auth, scheme.as_bytes());
     put_lp(&mut auth, credential.as_bytes());
@@ -2526,6 +2639,15 @@ pub fn fuzz_frames(data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// OliviaDB/oliviadb#322: a transaction under an idempotency key may be sent again after a lost
+    /// connection (the server answers a repeat with the stored result); one without may not.
+    #[test]
+    fn a_transaction_under_a_key_is_not_a_mutating_request() {
+        assert!(!Native::mutating(0x04, &[("idempotency-key", "k")]));
+        assert!(Native::mutating(0x04, &[]));
+        assert!(Native::mutating(0x05, &[("idempotency-key", "k")]));
+    }
 
     /// A CHANGE frame of an erased data subject (spec native-protocol.md 6.2: cflags bit 2, no
     /// node, then path, type and key after `parent`) decodes as the HTTP stream's record with
@@ -2687,6 +2809,7 @@ mod tests {
             keepalive_ms: AtomicU64::new(0),
             max_frame: 1 << 20,
             max_streams: 8,
+            change_started: false,
             slots: Condvar::new(),
         };
         inner.streams.lock().unwrap().open.insert(1, Tx { tx: channel().0, bound: None });

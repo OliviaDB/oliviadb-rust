@@ -43,7 +43,7 @@ opentelemetry = ["dep:opentelemetry"]
 testing = []
 
 [dependencies]
-oliviadb-derive = { version = "0.5.5", path = "../oliviadb-derive", optional = true }
+oliviadb-derive = { version = "0.6.0", path = "../oliviadb-derive", optional = true }
 tokio = { version = "1", optional = true, default-features = false, features = ["rt", "sync", "net", "io-util", "time", "macros"] }
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
 opentelemetry = { version = "0.33", optional = true, default-features = false, features = ["trace"] }
@@ -51,6 +51,8 @@ tracing = { version = "0.1", optional = true, default-features = false, features
 futures-core = { version = "0.3", optional = true, default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
+num-bigint = "0.4"
+num-traits = "0.2"
 ureq = { version = "3", optional = true, default-features = false, features = ["rustls"] }
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-native-certs = { version = "0.8", optional = true }
@@ -74,4 +76,8 @@ required-features = ["opentelemetry"]
 
 [[test]]
 name = "testing_container"
+required-features = ["testing", "http", "tls"]
+
+[[test]]
+name = "testing_server"
 required-features = ["testing", "http", "tls"]

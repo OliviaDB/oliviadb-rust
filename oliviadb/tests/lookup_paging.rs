@@ -51,3 +51,13 @@ fn a_next_that_does_not_advance_is_an_error_not_a_loop() {
     assert!(matches!(&e, Error::Decode(m) if m.contains("same next cursor")), "{e:?}");
     assert_eq!(f.seen.lock().unwrap().len(), 2);
 }
+
+/// OliviaDB/oliviadb#262: a range bound is a typed value (`Date::ymd(..)`, an integer), not only text.
+#[test]
+fn a_range_bound_can_be_a_date_or_a_number() {
+    use oliviadb::dsl::Date;
+    let (d, f) = db(vec![page(0, 1, None)]);
+    d.lookup(Many::<Note>::new("by_day", vec!["B1".into()])).from(Date::ymd(2026, 3, 1)).to(Date::ymd(2026, 3, 31)).page().unwrap();
+    let seen = f.seen.lock().unwrap();
+    assert!(seen[0].contains("from=2026-03-01") && seen[0].contains("to=2026-03-31"), "{seen:?}");
+}

@@ -49,6 +49,7 @@ pub mod sse;
 pub mod testing;
 pub mod trace;
 pub mod typed;
+pub mod v2;
 
 #[cfg(feature = "http")]
 pub mod aggregates;
@@ -59,7 +60,7 @@ mod client;
 #[cfg(feature = "http")]
 pub mod memory;
 
-pub use error::{Cause, Error, ErrorKind, Members, Problem, Result};
+pub use error::{Cause, Error, ErrorKind, Members, Problem, Refusal, Result};
 pub use num::{Int64, Uint64, Version};
 #[cfg(feature = "derive")]
 pub use oliviadb_derive::Node;

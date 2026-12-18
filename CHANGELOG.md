@@ -7,6 +7,51 @@ server releases).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-18
+
+### Added
+
+- `dsl::Ref::key()` gives the typed key of the target (`Keyed`, generated `<Type>Key`; `Result`), the decoded parts are `Ref::key_parts()`, and `dsl::Ref` no longer implements `Default`. Upgrade: rename `r.key()` to `r.key_parts()`; hold `Option<Ref<T>>` where a default is needed. Refs OliviaDB/oliviadb#344
+- `Ref::key()` (also on `v2::Ref`): the target's key parts decoded, in order across the levels, to compare with the target's own key without decoding by hand. `Ref::is_none` is deprecated: no reference is `None` of an optional field (the server writes null) and a required reference is never `""` (the server refuses it); an empty text is still read. Upgrade: replace `r.is_none()` by matching the `Option<Ref<T>>`. Refs OliviaDB/oliviadb#344
+- `Ref::to(&path)`: a reference built from a typed node path, whose key parts are percent-encoded, so it equals the reference read back and a key with a space, `,` or `/` needs no encoding by the caller (before, only `Ref::new(raw text)`, which over HTTP failed with `invalid uri character` for a raw `S 1`). `Ref<T>` no longer requires `T: Debug + Clone + PartialEq + Default` for its own `Debug`, `Clone`, `PartialEq` and `Default`. Refs OliviaDB/oliviadb#344
+- `StatePut::expected_revision` (the state document's counter is its revision); `expected_version` stays as the deprecated name and is sent as `expected_revision`; setting both is an error. Refs OliviaDB/oliviadb#257
+- `v2::Find`, `FindAnswer`, `FindHit`: the runtime of the typed `find` that generated v2 code (`oliviadb codegen --api 2`) builds for each index a profile may use; reads the answer of `GET /v1/find/{type}` into the generated model. Refs OliviaDB/oliviadb#114.
+- `Native::find(type, by, key, params)`: ask a node type by the value of its fields (native route `FIND`, `GET /v1/find/{type}`); the server chooses the index. Refs OliviaDB/oliviadb#114.
+- `Client::find` (HTTP, `GET /v1/find/{type}`) and `native::AsyncNative::find`: the same question on the HTTP client and the tokio native client; FIND is a read, so a request is sent again as any read is. Refs OliviaDB/oliviadb#114.
+- `dsl::Outcome` (`Inserted`, `Updated`, `Deleted`, `Unchanged`, `Checked`; non-exhaustive) with `Written::outcome()` and `Written::outcomes()`: what the operations of a write did, instead of comparing `w.op()` with a string; a word this client does not know is `None` (`ops` still holds it). Refs OliviaDB/oliviadb#356
+- `Db::insert_all(c, items)`: `insert_many` with chunks of `TXN_DEFAULT_RECORDS` (16, the records a transaction may write when the profile names no `max`), so a load into a default profile is not refused with 413 and sent again in halves; a profile with a larger `max` takes `.chunk(n)`. Reading the bound from the server's capabilities is not done yet. Refs OliviaDB/oliviadb#360
+- **Breaking:** `Db::update` returns an `Update` builder that sends at `.send()` / `.send_async()` (`update_async` is gone), with `.guards(Guards)`; the generated-code tests of the core call `db.update(..).send()`. Upgrade: add `.send()` to every `db.update(..)` call; the compiler flags the ones missed. Refs OliviaDB/oliviadb#360
+- `List::desc()` (reverse key order, kept by `next`), `List::from_key(..)`, and `List::group_by(&[fields])` / `group_sum(&[fields], field)` / `group_by_async`: the counts (and exact sums) per value of one to four fields in one read, pages merged, as `Group { key, count, sum }`. Refs OliviaDB/oliviadb#324
+- `Problem::op_index()` and `reason()` (also on `Error`): the place of the refused operation in a transaction and the server's stable word for why (`exists`, `unique-index`, `referenced`, `changed`, ...). `Members` has the two new public fields (`op_index`, `reason`): code that builds a `Members` with a struct literal adds `..Default::default()`. Refs OliviaDB/oliviadb#326, Refs OliviaDB/oliviadb#330
+- `as_of_time(SystemTime)` on `Db::get`, `get_many`, `list` (so on `count`, `sum`, `min`, `max`) and the untyped get: the instant is sent as RFC 3339 in UTC to the millisecond (`dsl::rfc3339_utc`), the server answers with the newest state at that time. Refs OliviaDB/oliviadb#325
+- `Db::txn_keyed(key, f)` and `txn_async_keyed`: a transaction under an idempotency key (1 to 255 characters, else `Error::Config` before a request): the key is in the body (and the native parameter `idempotency-key`), a request that got no answer is sent again under it (`Transport::send_idempotent`, new with a default of `send`; `Client` and the native client send it again), and `Written::replayed` (new field) says whether the server answered with the stored result. Refs OliviaDB/oliviadb#322
+- `Refusal` and `Error::refusal()` / `Problem::refusal()`: why a write was refused as an enum with typed members (`Condition { name, phase, op_index, path }`, `Stale`, `CheckFailed`, `Exists`, `Unique { index, existing, .. }`, `Referenced`, `IdempotencyConflict`, `NotFound`, `Forbidden`, `NotYetVisible`, `Gone`, `TooLarge`), and the accessors `op_index`, `path`, `reason`, `phase`, `condition_name`, `condition_index`, `since`, `scope` on `Problem`. `Db::txn` does not run its closure again after a `condition-failed`. Refs OliviaDB/oliviadb#326
+- Conditions stated in the write: `dsl::Guards` (`where_`, `where_named`, `after`, `after_named`, `if_version`, `aggregate`, `returning`, `returning_all`) with `Db::update_guarded`, `update_guarded_async`, `Txn::update_guarded`, `Txn::delete_guarded` and `Delete::guards`, and `dsl::Operand` (`field`, `lit`, `negated`, `minus`, `plus`, `coalesce`) for a comparison of a field with another; at most 16 conditions, faults are `Error::Config` before a request. Refs OliviaDB/oliviadb#321
+- `Native` sends a request again while the server answers 503 `busy` (no worker free; the request was not run), for 10 s by default with a pause of 50 ms growing to 1 s, as the Python, TypeScript and Java clients do; `Native::busy_retry(Duration)` changes the wait (zero: not at all). Refs OliviaDB/oliviadb#262.
+
+### Changed
+
+- **Upgrade note:** `dsl::Written` has a new public field `replayed: Option<bool>`; code that builds a `Written` with a struct literal, or matches it without `..`, must add it. `Transport` has a new provided method `send_idempotent`; an implementation that wraps another transport should forward it. Refs OliviaDB/oliviadb#322
+- **Upgrade note:** `Members` (the extra members of a `Problem`) has new public fields (`op_index`, `path`, `reason`, `phase`, `condition_name`, `condition_index`, `since`, `scope`); code that builds a `Members` with a struct literal must add them or use `..Default::default()`. Refs OliviaDB/oliviadb#326
+
+### Fixed
+
+- `Written::path` of a write of one operation (a `put`) is the path of its result instead of `None`. Refs OliviaDB/oliviadb#275.
+- The legacy `Decimal` (`oliviadb::dsl`) implements `Eq`, `Ord` and `Hash` by value (`1.5 == 1.50`, one hash for every scale), so it can be a key of a map or a set; comparison no longer fails for a pair whose scales cannot be brought together in 128 bits (it was `None`). `v2::Decimal` is the type with checked arithmetic. Refs OliviaDB/oliviadb#341
+
+- `Db::txn` (and `txn_async`) does not send again a request it just had refused: a closure that builds the same operations (a version the caller gave `unchanged_since`) returns the 412 after one request, not `TXN_RETRIES + 1`. Refs OliviaDB/oliviadb#262.
+- A lookup range bound (`from`, `to`) and a listing's `to`/`prefix` take a typed value: `.from(Date::ymd(2026, 3, 1))`, `.to(100_i64)`, also `Timestamp` and `Decimal`. Refs OliviaDB/oliviadb#262.
+- `insert_many` (and the async and testing paths that share its batching): a chunk above the profile's `txn scope ... max N` bound, refused with 413 `txn-too-large` and nothing applied, is sent again in halves instead of ending as `Ok` with every item failed. Refs OliviaDB/oliviadb#269.
+
+### Added
+
+- `testing::OliviaDbServer`: an `oliviadb-server` process in its ephemeral mode with the connection side of `OliviaDbContainer` (`http()`, `connect()`, `ca_file()`, `key()`), `port_range` and `name`, no Docker; `stop()` or a drop removes its directory. Refs OliviaDB/oliviadb#119
+- Code-first: `#[olv(field = N, optional)]` and a field of type `Option<T>` (`T` gives the type) declare an `optional` field; a key part cannot be optional. `schema::FieldDesc` has a new `optional` field. Refs OliviaDB/oliviadb#272
+- The typed `ChangeStream` of `Db::watch(..).stream()` / `stream_async()` has `start_position()` and `start_confirmed()`: where the server fixed the start; `None` against a server older than 0.6. Refs OliviaDB/oliviadb#379.
+- Change streams wait for the server's acknowledgement: HELLO offers `change_started=1`, `Native::changes` and `AsyncNative::changes` return after `STARTED` and expose `start_position()` / `start_confirmed()`; `Client::change_stream_started` does the same for the event stream's `started` event (waits `STARTED_WAIT` for a server that sends none). A write made after the call returns is on the stream; against a server without the acknowledgement the start is unconfirmed and the behaviour is as before. Refs OliviaDB/oliviadb#379.
+- `oliviadb::v2`, the start of the 0.6 typed facade, beside the unchanged `oliviadb::dsl`: `Version` (opaque, unsigned 64-bit, canonical text, no default; a JSON member is read without rounding: a string, or a number that `serde_json` holds as an exact unsigned integer), `Decimal` (exact, private arbitrary-precision backing up to the schema's 63 digits, value equality and normalised hash, checked arithmetic, no `i128`) and `Reported<T>` (a value of a write result that may be omitted, undecodable or unreported). The crate depends on `num-bigint` and `num-traits` for it. Refs OliviaDB/oliviadb#349, OliviaDB/oliviadb#341, OliviaDB/oliviadb#356
+- `oliviadb::v2::keytext` (key text: each part percent-encoded once by the RFC 3986 unreserved set with `~` also encoded, parts joined by `,`, levels by `/`, a parser that refuses text that does not round-trip), `oliviadb::v2::retry` (the single controlling retry layer of design 9.4: an `Attempt` a transport must hold before any send, one deadline, send ceiling, server delay as a floor, unknown write outcomes never replayed) and `Version::member` (a missing version is an error). Refs OliviaDB/oliviadb#344, OliviaDB/oliviadb#351.
+
 ## [0.5.5] - 2026-12-16
 
 ### Changed
@@ -23,7 +68,7 @@ server releases).
 - A patch that sets and adds the same field is refused with `Error::Config` before anything is sent (the server answered 422). Refs OliviaDB/oliviadb#338
 - `Timestamp` parsing accepts RFC 3339 offsets (`2026-12-16T10:00:00+02:00`) and normalises them to UTC. Refs OliviaDB/oliviadb#341
 - Generated models list their optional fields (`Model::OPTIONAL`, from the core's codegen of 0.5.5): a node written by a layout that lacks an optional field the code added reads it as `None`, not `Some("")`. Regenerate the code; code of an older generator keeps the old reading. Refs OliviaDB/oliviadb#316
-- Rust code generated by codegen before 0.5.4 reads an optional field an older layout lacks as `Some("")` until it is regenerated (OliviaDB/oliviadb#316).
+- Rust code generated by any codegen before 0.5.5 (0.5.4 included) reads an optional field an older layout lacks as `Some("")` until it is regenerated (OliviaDB/oliviadb#316).
 - The docs of `List::send` say that it returns one page, which can be empty and still have a `next` (an empty page is not the end). Refs OliviaDB/oliviadb#340
 - The Rust `live_server` tests wait until `instance.json` of the server they spawned parses as a whole (bounded at 30 s) instead of reading it as soon as it exists, which gave a serde EOF under load. Refs OliviaDB/oliviadb#347
 - A typed call refuses a path that does not name its model's type (`Path::require_type`, `Error::Config`, nothing sent): `Path::from_text(&hit.path)` of another type or level can no longer steer a get, update or delete. Refs OliviaDB/oliviadb#343

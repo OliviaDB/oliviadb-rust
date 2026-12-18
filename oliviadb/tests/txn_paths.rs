@@ -88,7 +88,7 @@ fn a_write_cannot_address_a_twin_by_position() {
     let by_pos = || At(Path::from_text("Customer/C1/Note/@0"));
     let e = db.delete(by_pos()).send().unwrap_err();
     assert!(matches!(&e, Error::Config(m) if m.contains("position")), "{e}");
-    assert!(db.update(by_pos(), NotePatch).is_err());
+    assert!(db.update(by_pos(), NotePatch).send().is_err());
     assert!(db.txn(|t| t.delete(by_pos())).is_err());
     assert!(f.seen.lock().unwrap().is_empty(), "nothing was sent");
     // By ordinal it is a normal delete.
@@ -102,7 +102,8 @@ fn retries_are_configuration_and_the_attempt_is_exposed() {
     let mut seen = vec![];
     let r = db.txn_with(1, |t| {
         seen.push(t.attempt());
-        t.unchanged_since(&At(Path::from_text("Customer/C1/Note/~0001")), oliviadb::typed::Version(1))
+        // A version read afresh by each run: a different request each time.
+        t.unchanged_since(&At(Path::from_text("Customer/C1/Note/~0001")), oliviadb::typed::Version(t.attempt() as u64))
     });
     assert!(r.is_err());
     assert_eq!(seen, vec![1, 2]);
@@ -114,4 +115,14 @@ fn retries_are_configuration_and_the_attempt_is_exposed() {
         t.unchanged_since(&At(Path::from_text("Customer/C1/Note/~0001")), oliviadb::typed::Version(1))
     });
     assert_eq!(n, 1);
+}
+
+/// OliviaDB/oliviadb#262: a closure that builds the refused request again (the version is the
+/// caller's) does not send it again: one request, where it used to be `TXN_RETRIES + 1`.
+#[test]
+fn a_version_the_caller_gave_is_not_sent_again() {
+    let (db, f) = mk(412);
+    let r = db.txn(|t| t.unchanged_since(&At(Path::from_text("Customer/C1/Note/~0001")), oliviadb::typed::Version(1)));
+    assert!(matches!(&r, Err(Error::Api(p)) if p.status == 412), "{r:?}");
+    assert_eq!(f.seen.lock().unwrap().len(), 1);
 }

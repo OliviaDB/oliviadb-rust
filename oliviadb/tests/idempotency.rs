@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: Apache-2.0
+//! OliviaDB/oliviadb#322: a transaction under an idempotency key (`network-api.md`, `POST /v1/txn`:
+//! `idempotency_key` in the body, 1 to 255 characters; a repeat answers the stored `results` with
+//! `"replayed": true`). A request that got no answer may be sent again under the key, and only then:
+//! the transport is asked through `send_idempotent`, never `send`.
+
+use oliviadb::dsl::doc_fixture::NotePath;
+use oliviadb::dsl::{Conn, Db};
+use oliviadb::{Result, Transport};
+use std::sync::{Arc, Mutex};
+
+struct Seen {
+    /// (method of the call, body)
+    calls: Mutex<Vec<(&'static str, String)>>,
+    answer: String,
+}
+
+impl Transport for Seen {
+    fn send(&self, _: &str, _: &str, body: Option<&str>) -> Result<(u16, String)> {
+        self.calls.lock().unwrap().push(("send", body.unwrap_or("").to_string()));
+        Ok((200, self.answer.clone()))
+    }
+    fn send_idempotent(&self, _: &str, _: &str, body: Option<&str>) -> Result<(u16, String)> {
+        self.calls.lock().unwrap().push(("send_idempotent", body.unwrap_or("").to_string()));
+        Ok((200, self.answer.clone()))
+    }
+}
+
+fn db(answer: &str) -> (Db, Arc<Seen>) {
+    let t = Arc::new(Seen { calls: Mutex::new(vec![]), answer: answer.to_string() });
+    (Db::new(Conn::Http(Box::new(t.clone()))), t)
+}
+
+#[test]
+fn the_key_is_in_the_body_the_request_may_be_sent_again_and_replayed_is_read() {
+    let (db, t) = db(r#"{"version":8,"results":[{"op":"delete"}],"replayed":true}"#);
+    let w = db.txn_keyed("pay-1", |tx| tx.delete(NotePath)).unwrap();
+    assert_eq!(w.replayed, Some(true));
+    let calls = t.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "send_idempotent");
+    let body: serde_json::Value = serde_json::from_str(&calls[0].1).unwrap();
+    assert_eq!(body["idempotency_key"], "pay-1");
+    assert_eq!(body["ops"][0]["op"], "delete");
+}
+
+#[test]
+fn without_a_key_there_is_no_member_no_resend_and_replayed_is_none() {
+    let (db, t) = db(r#"{"version":8,"results":[{"op":"delete"}]}"#);
+    let w = db.txn(|tx| tx.delete(NotePath)).unwrap();
+    assert_eq!(w.replayed, None);
+    let calls = t.calls.lock().unwrap();
+    assert_eq!(calls[0].0, "send");
+    assert!(!calls[0].1.contains("idempotency_key"));
+}
+
+#[test]
+fn a_key_of_another_length_is_refused_before_a_request() {
+    let (db, t) = db(r#"{"version":8}"#);
+    for bad in ["".to_string(), "x".repeat(256)] {
+        assert!(db.txn_keyed(&bad, |tx| tx.delete(NotePath)).is_err(), "{}", bad.len());
+    }
+    assert!(t.calls.lock().unwrap().is_empty());
+    assert!(db.txn_keyed(&"x".repeat(255), |tx| tx.delete(NotePath)).is_ok());
+}

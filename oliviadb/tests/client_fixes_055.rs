@@ -86,7 +86,7 @@ impl CanUpdate for AcctPath {
 #[test]
 fn a_patch_that_sets_and_adds_one_field_is_refused_before_anything_is_sent() {
     let (f, db) = db(vec![]);
-    let e = db.update(AcctPath, Both).unwrap_err();
+    let e = db.update(AcctPath, Both).send().unwrap_err();
     assert!(matches!(&e, Error::Config(m) if m.contains("balance") && m.contains("sets and adds")), "{e}");
     let e = db.txn(|t| t.update(AcctPath, Both)).unwrap_err();
     assert!(matches!(&e, Error::Config(_)), "{e}");

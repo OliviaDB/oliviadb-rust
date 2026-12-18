@@ -121,8 +121,19 @@ another type or level is `Error::Config`, nothing sent), and a write cannot addr
 child by position (`Twin::At(n)`): read the child and use `Twin::Ord`. `List::stream_async()` is
 a stream for async code (`next().await`), not an `Iterator`.
 
+Bulk loads: `db.insert_all(Customer::all(), customers).send()?` writes transactions of at most 16 nodes
+(`TXN_DEFAULT_RECORDS`, the bound of a profile that names no `max`) and says per node what happened
+(`failed()`, `all_inserted()`); `insert_many(..).chunk(n)` sets the size for a profile with a larger bound.
+
+`Written::outcome()` says what a one-operation write did (`Some(Outcome::Inserted)` after a `put` that created the node),
+`outcomes()` one entry per operation; the words stay in `ops`.
+
 A wildcard below the root is a pattern of the generated code (`Customer::any().accounts().any()`),
 which only `watch` takes.
+
+A change stream waits for the server's acknowledgement (HELLO `change_started=1`): `Native::changes`, `AsyncNative::changes` and `Client::change_stream_started` return after it, and the typed `Db::watch(..).stream()` has `start_position()` and `start_confirmed()`, so a write made after the call returns is on the stream. Against a server older than 0.6.0 the start is unconfirmed (no position, `start_confirmed` false) and the stream behaves as before; the [typed clients page](https://docs.olivia-db.com/latest/typed-clients/) has the same for the four clients.
+
+`List::desc()` reads in reverse key order, `List::from_key(..)` starts at a key, `List::group_by(&[fields])` and `group_sum(&[fields], field)` count (and sum exactly) per value of one to four fields in one read.
 
 ## Generated clients
 
@@ -139,20 +150,20 @@ token)`, or `Client::new(oliviadb_client)` for several nodes and other settings.
 
 With the feature `testing`, `oliviadb::testing::OliviaDbContainer` runs the server with your schema and keys in
 a Docker container (the `docker` command, no other crate): `http`, `connect`, `restart_with`, `cli`,
-restart-free `fresh_tenant` and NDJSON fixtures. Three ways to a server in a test (the core's
+restart-free `fresh_tenant` and NDJSON fixtures. Four ways to a server in a test (the core's
 [testing page](https://olivia-db.com/testing/) has the details):
 
 ```rust
 use oliviadb::testing::OliviaDbContainer;
 
 // 1. A container: data survives restart_with(...), for tests of a schema's evolution.
-let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.5.5").schema("ledger.olv");
+let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.6.0").schema("ledger.olv");
 db.add_key("teller")?;
 db.start()?;
 
 // 2. An ephemeral container (server 0.5.0 or newer): the store is a temporary directory, no syncs,
 //    thrown away when the server ends. restart_with is refused.
-let mut fast = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.5.5").schema("ledger.olv").ephemeral();
+let mut fast = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.6.0").schema("ledger.olv").ephemeral();
 fast.add_key("teller")?;
 fast.start()?;
 ```
@@ -161,7 +172,19 @@ Host ports are random (20000-29999) and the Docker container has no name unless 
 `.ports(21100, 21101)` (HTTP, native; on 127.0.0.1) or `.port_range(21100, 21200)`, and `.name("ledger-it-1")`
 (`docker create --name`), before `start()`.
 
-3. **In process:** the crate `oliviadb-embedded` runs the server's handlers for a schema in the test's own
+3. **A process, no Docker:** `OliviaDbServer` runs the release's `oliviadb-server` binary in its ephemeral mode (the
+   file is `OliviaDbServer::new(path)` or `from_env()` with `OLIVIADB_SERVER_BIN`; `openssl` makes the test
+   certificate). It is ready in a fraction of a second, has the connection side of the container (`http()`,
+   `connect()`, `ca_file()`, `key()`), a port range and a name; `stop()` or a drop stops it and removes its directory:
+
+   ```rust
+   use oliviadb::testing::OliviaDbServer;
+
+   let srv = OliviaDbServer::from_env()?.name("ledger-it-1").port_range(21100, 21200).schema("ledger.olv").principal("teller").start()?;
+   let http = srv.http()?;
+   ```
+
+4. **In process:** the crate `oliviadb-embedded` runs the server's handlers for a schema in the test's own
    process (no Docker, no socket; its own tenant per test, NDJSON fixtures):
 
    ```toml

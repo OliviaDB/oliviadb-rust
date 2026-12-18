@@ -7,7 +7,7 @@
 //! use oliviadb::testing::OliviaDbContainer;
 //!
 //! # fn main() -> oliviadb::Result<()> {
-//! let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.5.5").schema("ledger.olv");
+//! let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.6.0").schema("ledger.olv");
 //! db.add_key("teller")?;
 //! db.add_key_with("support", &[("branch", "B1")], &["read", "memory"])?;
 //! db.start()?;
@@ -745,6 +745,264 @@ impl Drop for OliviaDbContainer {
     }
 }
 
+/// An `oliviadb-server` process in its ephemeral mode, for tests on a machine without Docker or
+/// where the Docker daemon is the slow part (OliviaDB/oliviadb#119): the store is a temporary
+/// directory (nothing is synced), the server is ready in a fraction of a second, and
+/// [`stop`](Self::stop) (or dropping the value) stops it and removes the directory. It has the
+/// connection side of [`OliviaDbContainer`] ([`http`](Self::http), [`connect`](Self::connect),
+/// [`ca_file`](Self::ca_file), [`key`](Self::key)) for one tenant (`test`) and one principal. The
+/// binary is the one given to [`new`](Self::new) or the file named by `OLIVIADB_SERVER_BIN`
+/// ([`from_env`](Self::from_env)); `openssl` on the path makes the test certificate.
+///
+/// ```no_run
+/// use oliviadb::testing::OliviaDbServer;
+///
+/// # fn main() -> oliviadb::Result<()> {
+/// let mut srv = OliviaDbServer::from_env()?.name("ledger-it-1").port_range(21100, 21200).schema("bank.olv").start()?;
+/// let http = srv.http()?;
+/// srv.stop();
+/// # let _ = http; Ok(()) }
+/// ```
+pub struct OliviaDbServer {
+    binary: PathBuf,
+    schema: Option<PathBuf>,
+    name: String,
+    port_range: (u16, u16),
+    principal: String,
+    profiles: Vec<String>,
+    key: String,
+    dir: Option<PathBuf>,
+    child: Option<std::process::Child>,
+    http_port: u16,
+    native_port: u16,
+}
+
+impl OliviaDbServer {
+    /// A server that runs `binary` (the `oliviadb-server` file) once started.
+    pub fn new(binary: impl AsRef<Path>) -> Self {
+        OliviaDbServer {
+            binary: binary.as_ref().to_path_buf(),
+            schema: None,
+            name: "oliviadb-test".into(),
+            port_range: (20000, 30000),
+            principal: "tester".into(),
+            profiles: vec!["read".into(), "memory".into()],
+            key: format!("olv-test-{}", random_hex(18)),
+            dir: None,
+            child: None,
+            http_port: 0,
+            native_port: 0,
+        }
+    }
+
+    /// As [`new`](Self::new) with the file named by the environment variable `OLIVIADB_SERVER_BIN`.
+    pub fn from_env() -> Result<Self> {
+        match std::env::var("OLIVIADB_SERVER_BIN") {
+            Ok(v) if !v.is_empty() => Ok(Self::new(v)),
+            _ => Err(sio("binary", "give the oliviadb-server file to new() or set OLIVIADB_SERVER_BIN")),
+        }
+    }
+
+    /// The schema (`.olv` file) the server loads.
+    pub fn schema(mut self, path: impl AsRef<Path>) -> Self {
+        self.schema = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    /// Names the temporary directory, for a CI that tells its servers apart.
+    pub fn name(mut self, name: &str) -> Self {
+        self.name = name.to_string();
+        self
+    }
+
+    /// Picks both ports at random from `[from, to)` (free when picked) instead of 20000-29999.
+    pub fn port_range(mut self, from: u16, to: u16) -> Self {
+        self.port_range = (from, to);
+        self
+    }
+
+    /// The principal of the key: for a typed schema, the service its profile is written for
+    /// (default `tester`).
+    pub fn principal(mut self, principal: &str) -> Self {
+        self.principal = principal.to_string();
+        self
+    }
+
+    /// The configuration file: the ephemeral store, one key (as a digest) of the tenant `test`.
+    pub fn config_json(&self) -> serde_json::Value {
+        let mut cfg = serde_json::json!({
+            "listen": format!("127.0.0.1:{}", self.http_port),
+            "dir": ":memory:",
+            "ephemeral": true,
+            "native_listen": format!("127.0.0.1:{}", self.native_port),
+            "tls": {"cert": "server.pem", "key": "server.key"},
+            "api_keys": [{
+                "sha256": sha256_hex(self.key.as_bytes()),
+                "tenant": "test",
+                "principal": self.principal,
+                "profiles": self.profiles,
+                "attrs": {},
+            }],
+        });
+        if self.schema.is_some() {
+            cfg["schema"] = "schema.olv".into();
+        }
+        cfg
+    }
+
+    fn check(&self) -> Result<()> {
+        let (a, b) = self.port_range;
+        if a < 1 || a >= b {
+            return Err(sio("port_range", format!("[{a}, {b}): need 1 <= from < to")));
+        }
+        if self.name.is_empty() || !self.name.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)) {
+            return Err(sio("name", format!("{:?}: letters, digits, '_', '.' and '-' only", self.name)));
+        }
+        Ok(())
+    }
+
+    /// Starts the server and waits until both ports answer; a failed start leaves no directory.
+    pub fn start(mut self) -> Result<Self> {
+        self.check()?;
+        let dir = std::env::temp_dir().join(format!("{}-{}", self.name, random_hex(6)));
+        std::fs::create_dir_all(&dir).map_err(|e| sio("directory", e))?;
+        self.dir = Some(dir.clone());
+        match self.launch(&dir) {
+            Ok(()) => Ok(self),
+            Err(e) => {
+                self.stop();
+                Err(e)
+            }
+        }
+    }
+
+    fn launch(&mut self, dir: &Path) -> Result<()> {
+        self.http_port = free_port(self.port_range.0, self.port_range.1, 0)?;
+        self.native_port = free_port(self.port_range.0, self.port_range.1, self.http_port)?;
+        let ssl = Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:P-256",
+                "-nodes",
+                "-days",
+                "2",
+                "-subj",
+                "/CN=localhost",
+                "-addext",
+                "subjectAltName=DNS:localhost,IP:127.0.0.1",
+                "-addext",
+                "basicConstraints=critical,CA:FALSE",
+                "-keyout",
+                "server.key",
+                "-out",
+                "server.pem",
+            ])
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| sio("openssl", e))?;
+        if !ssl.success() {
+            return Err(sio("openssl", "did not make the certificate"));
+        }
+        if let Some(s) = &self.schema {
+            std::fs::copy(s, dir.join("schema.olv")).map_err(|e| sio("schema", format!("{}: {e}", s.display())))?;
+        }
+        std::fs::write(dir.join("config.json"), self.config_json().to_string()).map_err(|e| sio("config", e))?;
+        let log = std::fs::File::create(dir.join("server.log")).map_err(|e| sio("log", e))?;
+        let err = log.try_clone().map_err(|e| sio("log", e))?;
+        let child = Command::new(&self.binary)
+            .args(["--config", "config.json"])
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(log)
+            .stderr(err)
+            .spawn()
+            .map_err(|e| sio("the server binary", format!("{}: {e}", self.binary.display())))?;
+        self.child = Some(child);
+        let end = Instant::now() + Duration::from_secs(20);
+        let log_text = || std::fs::read_to_string(dir.join("server.log")).unwrap_or_else(|_| "(no log)".into());
+        loop {
+            if let Some(st) = self.child.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
+                return Err(sio("start", format!("the server ended with {st}:\n{}", log_text())));
+            }
+            if port_open(self.http_port) && port_open(self.native_port) {
+                if !log_text().contains("EPHEMERAL mode") {
+                    return Err(sio("start", format!("the server did not start in its ephemeral mode (it needs OliviaDB 0.5.0 or newer):\n{}", log_text())));
+                }
+                return Ok(());
+            }
+            if Instant::now() > end {
+                return Err(sio("start", format!("not listening after 20 s:\n{}", log_text())));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Stops the server and removes its directory; safe to call twice.
+    pub fn stop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if let Some(d) = self.dir.take() {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// The API key of the principal.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// The server's certificate (PEM): the trust anchor of [`http`](Self::http) and [`connect`](Self::connect).
+    pub fn ca_file(&self) -> Result<PathBuf> {
+        self.dir.as_ref().map(|d| d.join("server.pem")).ok_or_else(|| sio("ca_file", "the server is not started"))
+    }
+
+    /// The network API's base URL.
+    pub fn http_url(&self) -> String {
+        format!("https://localhost:{}", self.http_port)
+    }
+
+    /// The native protocol's port on this host.
+    pub fn native_port(&self) -> u16 {
+        self.native_port
+    }
+
+    /// An HTTP client of the principal, trusting the server's certificate.
+    #[cfg(feature = "http")]
+    pub fn http(&self) -> Result<crate::Client> {
+        crate::Client::builder([self.http_url()]).api_key(self.key()).ca_file(self.ca_file()?)?.build()
+    }
+
+    /// A native connection of the principal over TLS, trusting the server's certificate.
+    #[cfg(feature = "tls")]
+    pub fn connect(&self) -> Result<crate::native::Native> {
+        let tls = crate::native::TlsOptions { ca_file: Some(self.ca_file()?), server_name: Some("localhost".into()) };
+        crate::native::Native::connect_tls(&format!("localhost:{}", self.native_port), &tls, "token", self.key())
+    }
+}
+
+impl Drop for OliviaDbServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn sio(what: &str, e: impl std::fmt::Display) -> Error {
+    Error::Config(format!("OliviaDbServer: {what}: {e}"))
+}
+
+fn port_open(port: u16) -> bool {
+    std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(200)).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -855,5 +1113,30 @@ mod tests {
         assert!(cfg.contains(&sha256_hex(k.as_bytes())) && cfg.contains("B1") && cfg.contains("schema.olv"));
         assert_eq!(db.key("support").unwrap().len(), k.len());
         assert!(db.key("nobody").is_err());
+    }
+
+    // OliviaDB/oliviadb#119: the process harness; no server needed for these.
+    #[test]
+    fn the_server_configuration_is_ephemeral_with_the_digest_of_the_key() {
+        let mut srv = OliviaDbServer::new("bin").principal("sdk-agent").schema("x.olv");
+        (srv.http_port, srv.native_port) = (21100, 21101);
+        let cfg = srv.config_json();
+        assert_eq!((cfg["dir"].as_str(), cfg["ephemeral"].as_bool()), (Some(":memory:"), Some(true)));
+        assert!(!cfg.to_string().contains(srv.key()));
+        assert_eq!(cfg["api_keys"][0]["principal"], "sdk-agent");
+        assert_eq!(cfg["schema"], "schema.olv");
+        assert_eq!(OliviaDbServer::new("bin").config_json()["api_keys"][0]["principal"], "tester");
+    }
+
+    #[test]
+    fn bad_ranges_names_and_a_missing_binary_are_refused_and_leave_no_directory() {
+        assert!(OliviaDbServer::new("bin").port_range(30, 20).start().is_err());
+        assert!(OliviaDbServer::new("bin").name("/bad name").start().is_err());
+        let before =
+            |n: &str| std::fs::read_dir(std::env::temp_dir()).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(n)).count();
+        let n = before("olv-missing-");
+        let e = OliviaDbServer::new("/nonexistent/oliviadb-server").name("olv-missing").start().err().unwrap();
+        assert!(e.to_string().contains("OliviaDbServer"), "{e}");
+        assert_eq!(before("olv-missing-"), n);
     }
 }

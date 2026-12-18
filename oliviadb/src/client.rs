@@ -495,4 +495,9 @@ impl Transport for Client {
         let r = Req { method, path: path.to_string(), body: body.map(String::from), headers: vec![], read: method == "GET" };
         self.execute(&r)
     }
+
+    fn send_idempotent(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, String)> {
+        let r = Req { method, path: path.to_string(), body: body.map(String::from), headers: vec![], read: true };
+        self.execute(&r)
+    }
 }

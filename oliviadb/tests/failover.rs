@@ -348,6 +348,17 @@ fn refusals_have_a_kind_and_their_problem_members() {
     let a = Stub::start(|_, _| Act::Answer(404, vec![], problem(404, "not-found", false)));
     let e = client(&[&a.url]).txn(&[]).unwrap_err();
     assert!(e.is_not_found() && !e.is_conflict() && e.index().is_none() && e.limit().is_none());
+    // The operation a refusal came from and why (spec native-protocol.md 4.11): `op_index`, `reason`.
+    let a = Stub::start(|_, _| {
+        Act::Answer(409, vec![], r#"{"type":"https://olivia-db.com/problems/conflict","status":409,"detail":"d","op_index":2,"reason":"unique-index"}"#.into())
+    });
+    let e = client(&[&a.url]).txn(&[]).unwrap_err();
+    assert_eq!((e.op_index(), e.reason()), (Some(2), Some("unique-index")), "{e:?}");
+    let a = Stub::start(|_, _| {
+        Act::Answer(409, vec![], r#"{"type":"https://olivia-db.com/problems/conflict","status":409,"detail":"d","op_index":-1,"reason":7}"#.into())
+    });
+    let e = client(&[&a.url]).txn(&[]).unwrap_err();
+    assert!(e.is_conflict() && e.op_index().is_none() && e.reason().is_none(), "{e:?}");
     // A member of another type does not make the problem unreadable.
     let a = Stub::start(|_, _| {
         Act::Answer(409, vec![], r#"{"type":"https://olivia-db.com/problems/conflict","status":409,"detail":"d","limit":{"x":1},"index":5}"#.into())

@@ -25,7 +25,8 @@
 //! `ordered`, `duplicate`, `unique`, `subject = "KEY"`, `history = "7y"`. On a field: `key` (with
 //! `desc`) or `field = N` (its number), `ty = "string(80)"` (the schema language's type; only
 //! `bool`, the integer types and `f64` may leave it out), `pii` or `pii = "class"`, `label = "..."`,
-//! `description = "..."`. Nothing is guessed: a field without a number or a needed type is a
+//! `description = "..."`, `optional` (the field may have no value; a field of type `Option<T>` is
+//! optional too, and `T` is what gives the type). A key part cannot be optional. Nothing is guessed: a field without a number or a needed type is a
 //! compile error naming it.
 
 use proc_macro::TokenStream;
@@ -36,6 +37,20 @@ use syn::{parse_macro_input, spanned::Spanned, Data, DeriveInput, Error, Fields,
 pub fn node(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     expand(&input).unwrap_or_else(|e| e.to_compile_error()).into()
+}
+
+/// `Some(T)` for `Option<T>`.
+fn option_inner(ty: &syn::Type) -> Option<&syn::Type> {
+    let syn::Type::Path(p) = ty else { return None };
+    let seg = p.path.segments.last()?;
+    if seg.ident != "Option" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(a) = &seg.arguments else { return None };
+    match a.args.first()? {
+        syn::GenericArgument::Type(t) => Some(t),
+        _ => None,
+    }
 }
 
 fn infer(ty: &syn::Type) -> Option<&'static str> {
@@ -96,7 +111,7 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         let fname = f.ident.as_ref().expect("named").to_string();
         let (mut is_key, mut desc, mut number, mut ty) = (false, false, None::<LitInt>, None::<String>);
         let (mut pii, mut label, mut description) = (quote!(None), quote!(None), quote!(None));
-        let mut seen = false;
+        let (mut seen, mut optional) = (false, false);
         for a in f.attrs.iter().filter(|a| a.path().is_ident("olv")) {
             seen = true;
             a.parse_nested_meta(|m| {
@@ -104,6 +119,7 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 match id.as_str() {
                     "key" => is_key = true,
                     "desc" => desc = true,
+                    "optional" => optional = true,
                     "field" => number = Some(m.value()?.parse()?),
                     "ty" => ty = Some(m.value()?.parse::<LitStr>()?.value()),
                     "pii" => {
@@ -130,19 +146,24 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         if !seen {
             return Err(Error::new(f.span(), format!("{fname}: add #[olv(key, ty = \"..\")] or #[olv(field = N)]")));
         }
-        let ty = match ty.or_else(|| infer(&f.ty).map(String::from)) {
+        let inner = option_inner(&f.ty);
+        optional |= inner.is_some();
+        let ty = match ty.or_else(|| infer(inner.unwrap_or(&f.ty)).map(String::from)) {
             Some(t) => t,
             None => return Err(Error::new(f.span(), format!("{fname}: give its schema type, #[olv(.., ty = \"string(80)\")]"))),
         };
         if is_key == number.is_some() {
             return Err(Error::new(f.span(), format!("{fname}: exactly one of `key` and `field = N`")));
         }
+        if is_key && optional {
+            return Err(Error::new(f.span(), format!("{fname}: a key part cannot be optional")));
+        }
         if is_key {
             keys.push(quote!(::oliviadb::schema::KeyPart { name: #fname.to_string(), ty: #ty.to_string(), desc: #desc }));
         } else {
             let n: u32 = number.expect("checked").base10_parse()?;
             fields.push(quote!(::oliviadb::schema::FieldDesc {
-                number: #n, name: #fname.to_string(), ty: #ty.to_string(), pii: #pii, label: #label, description: #description
+                number: #n, name: #fname.to_string(), ty: #ty.to_string(), pii: #pii, label: #label, description: #description, optional: #optional
             }));
         }
     }

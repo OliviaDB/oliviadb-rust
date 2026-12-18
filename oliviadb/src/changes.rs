@@ -62,6 +62,38 @@ pub struct EventStream {
     reconnects: u32,
     /// Give up a resume after this many reconnections without an event; `None`: never.
     max_reconnects: Option<u32>,
+    /// The position the server fixed as the start (the `started` event), when it said.
+    start: Option<String>,
+}
+
+/// How long [`Client::change_stream_started`] waits for the `started` event of a server that
+/// may be too old to send one (it sends nothing until the first change).
+pub const STARTED_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// A stream body read on a thread, so that the wait for the first event has a limit.
+struct ChanReader {
+    rx: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    cur: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for ChanReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.cur.len() {
+            match self.rx.recv() {
+                Ok(Ok(c)) => {
+                    self.cur = c;
+                    self.pos = 0;
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Ok(0),
+            }
+        }
+        let n = out.len().min(self.cur.len() - self.pos);
+        out[..n].copy_from_slice(&self.cur[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
 }
 
 impl EventStream {
@@ -75,7 +107,68 @@ impl EventStream {
             reader: None,
             reconnects: 0,
             max_reconnects: Some(10),
+            start: None,
         }
+    }
+
+    /// The position the stream starts after, fixed by the server before it answered (the
+    /// `started` event; see [`Client::change_stream_started`]). `None`: the server did not say.
+    pub fn start_position(&self) -> Option<&str> {
+        self.start.as_deref()
+    }
+
+    /// Whether the server confirmed the start.
+    pub fn start_confirmed(&self) -> bool {
+        self.start.is_some()
+    }
+
+    /// Opens the stream and waits up to `wait` for its first event; `started` is taken as the
+    /// start position and not delivered.
+    fn wait_started(&mut self, wait: std::time::Duration) -> Result<()> {
+        let mut r = self.client.open_stream(&self.path, None)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut b = [0u8; 8192];
+            loop {
+                match r.read(&mut b) {
+                    Ok(0) => {
+                        let _ = tx.send(Ok(vec![]));
+                        break;
+                    }
+                    Ok(n) => {
+                        if tx.send(Ok(b[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            if let Some(e) = self.pending.front() {
+                if e.kind == "started" {
+                    let e = self.pending.pop_front().unwrap();
+                    self.start = Some(e.json::<Value>()?["position"].as_str().unwrap_or_default().to_string());
+                }
+                break;
+            }
+            match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+                Ok(Ok(c)) if !c.is_empty() => {
+                    for l in self.lines.push(&c) {
+                        if let Some(e) = self.parser.line(&l) {
+                            self.pending.push_back(e);
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        self.reader = Some(Box::new(ChanReader { rx, cur: vec![], pos: 0 }));
+        Ok(())
     }
 
     /// The id of the last event delivered (what a resume sends as `Last-Event-ID`).
@@ -103,6 +196,10 @@ impl Iterator for EventStream {
         let mut buf = [0u8; 8192];
         loop {
             if let Some(e) = self.pending.pop_front() {
+                if e.kind == "started" {
+                    // A resumed stream says it again; the start is the first one's.
+                    continue;
+                }
                 self.reconnects = 0;
                 return Some(Ok(e));
             }
@@ -165,6 +262,23 @@ impl Client {
     /// position, its data the record.
     pub fn change_stream(&self, paths: &[&str], from: &Since) -> EventStream {
         EventStream::new(self.clone(), changes_path(paths, from, None), None)
+    }
+
+    /// As [`Client::change_stream`], and returns when the server has fixed the stream's start
+    /// (its `started` event), so a write made after this returns is on the stream; the start is
+    /// [`EventStream::start_position`]. A server that sends no `started` event (older than the
+    /// acknowledgement) sends nothing until the first change: after [`STARTED_WAIT`] the stream is
+    /// returned with the start unconfirmed ([`EventStream::start_confirmed`] is false), as
+    /// `change_stream` is. See [`Client::change_stream_started_within`] for another wait.
+    pub fn change_stream_started(&self, paths: &[&str], from: &Since) -> Result<EventStream> {
+        self.change_stream_started_within(paths, from, STARTED_WAIT)
+    }
+
+    /// As [`Client::change_stream_started`] with the wait for the `started` event given.
+    pub fn change_stream_started_within(&self, paths: &[&str], from: &Since, wait: std::time::Duration) -> Result<EventStream> {
+        let mut s = self.change_stream(paths, from);
+        s.wait_started(wait)?;
+        Ok(s)
     }
 
     /// A watch on memory entities or layer-1 paths.

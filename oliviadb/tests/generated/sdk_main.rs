@@ -30,8 +30,8 @@ fn main() {
     assert_eq!((t.books[0].isbn.as_str(), t.books[0].price.to_string()), (isbn.as_str(), "3.50".to_string()));
     assert_eq!(t.logs.iter().map(|n| n.note.as_str()).collect::<Vec<_>>(), ["first", "second"]);
 
-    db.update(Shelf::key(&id), ShelfPatch::new().set_count(2)).unwrap();
-    db.update(Shelf::key(&id).book(&isbn), BookPatch::new().set_price(dec("4"))).unwrap();
+    db.update(Shelf::key(&id), ShelfPatch::new().set_count(2)).send().unwrap();
+    db.update(Shelf::key(&id).book(&isbn), BookPatch::new().set_price(dec("4"))).send().unwrap();
     let p = db.list(Shelf::key(&id).books()).send().unwrap();
     assert_eq!(p.nodes[0].price.to_string(), "4.00");
     assert_eq!(db.get(Shelf::key(&id)).tree().as_of(before).send().unwrap().count, 1);
@@ -54,7 +54,7 @@ fn main() {
     // #32: a model read carries its path; node() addresses it (here a child listed from a tree).
     let book = db.list(Shelf::key(&id).books()).send().unwrap().nodes.remove(0);
     assert_eq!(book.path.as_ref().map(|p| p.as_str()), Some(format!("Shelf/{id}/Book/{isbn}").as_str()));
-    db.update(book.node().unwrap(), BookPatch::new().set_price(dec("4"))).unwrap();
+    db.update(book.node().unwrap(), BookPatch::new().set_price(dec("4"))).send().unwrap();
 
     // #34: the profile's limit (100) is what a listing without limit asks for; above it is refused
     // before sending.
@@ -217,11 +217,21 @@ fn main() {
     let none = bk().where_(BookWhere::default().price_cmp(Cmp::Ge, dec("9999")));
     assert_eq!(none.sum(BookFields::price()).unwrap(), None);
     // An integer field's sum is the wide integer.
+    // A listing's `prefix` is the leading key PARTS (Shelf has one part, its id), not a string
+    // prefix: `prefix(&id)` lists the shelf with exactly that key, though the shelves `{id}-m0..`
+    // and `{id}z` (written above and below, whose ids start with the same text) exist. Were the
+    // prefix ignored, the page would be full of other shelves; were it a string prefix, the
+    // `{id}-m*` shelves would come too. The sum is worked out from that one shelf's own count.
     let shelves = db.list(Shelf::all()).prefix(&id).limit(100).send().unwrap().nodes;
-    assert_eq!(
-        db.list(Shelf::all()).prefix(&id).limit(100).sum(ShelfFields::count()).unwrap(),
-        Some(shelves.iter().map(|s| s.count as i128).sum::<i128>())
-    );
+    assert_eq!(shelves.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [id.as_str()]);
+    assert_eq!(db.list(Shelf::all()).prefix(&id).limit(100).sum(ShelfFields::count()).unwrap(), Some(shelves[0].count as i128));
+    // The same shelf by the key of another shelf that shares the text: only that one.
+    let m0 = format!("{id}-m0");
+    let one = db.list(Shelf::all()).prefix(&m0).limit(100).send().unwrap().nodes;
+    assert_eq!(one.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [m0.as_str()]);
+    // A key that does not exist lists nothing, though ids start with it as text.
+    let stem = format!("{id}-m");
+    assert!(db.list(Shelf::all()).prefix(&stem).limit(100).send().unwrap().nodes.is_empty());
     // A handle built by hand for a field the type lacks is the server's 422 (a masked field's is
     // 403: the core's tests/native_aggregate.rs; the generated code has no handle for either).
     let lacking: Field<Book, String> = Field::new("no_such_field");
@@ -251,7 +261,7 @@ fn main() {
     let e = db.insert(Shelf::all(), too_long).send().unwrap_err();
     assert_eq!((e.status(), e.field()), (Some(422), Some("label")), "{e}");
     assert_eq!(db.get(Shelf::key(format!("{id}z"))).send().unwrap_err().status(), Some(404), "nothing was written");
-    let e = db.update(Shelf::key(&id), ShelfPatch::new().set_label("x".repeat(41))).unwrap_err();
+    let e = db.update(Shelf::key(&id), ShelfPatch::new().set_label("x".repeat(41))).send().unwrap_err();
     assert_eq!((e.status(), e.field()), (Some(422), Some("label")), "{e}");
 
     // Not found is an error with the status.

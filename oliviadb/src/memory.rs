@@ -75,7 +75,11 @@ pub struct StatePut {
     pub value: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ttl_ms: Option<u64>,
-    /// `Some(Version(0))`: only if absent; else only if the document is at this version (409 otherwise).
+    /// `Some(Version(0))`: only if absent; else only if the document is at this revision (409
+    /// otherwise). The state document's counter is its `revision` (OliviaDB/oliviadb#257).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<Version>,
+    /// The deprecated name of `expected_revision`: sent as it. Setting both is an error.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_version: Option<Version>,
     /// Fields to index for search (`Some(vec![])`: none).
@@ -135,6 +139,19 @@ pub struct StateSearch {
     /// Rank a text query by the server embedder's cosine only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub semantic: Option<bool>,
+}
+
+/// The request body of [`Client::state_put`]: the deprecated `expected_version` is sent as
+/// `expected_revision`; both set is an error.
+fn state_put_body(p: &StatePut) -> Result<Value> {
+    if p.expected_revision.is_some() && p.expected_version.is_some() {
+        return Err(Error::Config("StatePut: set expected_revision or its deprecated alias expected_version, not both".into()));
+    }
+    let mut v = body(p)?;
+    if let Some(old) = v.as_object_mut().and_then(|o| o.remove("expected_version")) {
+        v["expected_revision"] = old;
+    }
+    Ok(v)
 }
 
 fn body<T: Serialize>(v: &T) -> Result<Value> {
@@ -229,9 +246,10 @@ impl Client {
 
     // ---- agent state ----------------------------------------------------------------
 
-    /// Write a document; `{"version"}`.
+    /// Write a document; `{"revision", "version"}` (the document's counter, under its name and the
+    /// deprecated one).
     pub fn state_put(&self, p: &StatePut) -> Result<Value> {
-        self.post("/v1/state/put", body(p)?, false)
+        self.post("/v1/state/put", state_put_body(p)?, false)
     }
 
     /// Change one document atomically (an optimistic transaction on the server).
@@ -339,5 +357,24 @@ fn items(v: Value, k: &str) -> Result<Vec<Value>> {
     match v.get(k) {
         Some(Value::Array(a)) => Ok(a.clone()),
         _ => Err(Error::Decode(format!("no {k} in {v}"))),
+    }
+}
+
+#[cfg(test)]
+mod state_revision_tests {
+    use super::*;
+
+    fn put() -> StatePut {
+        StatePut { namespace: vec!["n".into()], key: "k".into(), value: json!({}), ..Default::default() }
+    }
+
+    /// OliviaDB/oliviadb#257: the revision is sent under its name; the old field maps to it.
+    #[test]
+    fn expected_revision_is_sent_and_the_old_name_maps_to_it() {
+        let b = state_put_body(&StatePut { expected_revision: Some(Version(3)), ..put() }).unwrap();
+        assert_eq!((b["expected_revision"].clone(), b.get("expected_version")), (json!(3), None));
+        let b = state_put_body(&StatePut { expected_version: Some(Version(0)), ..put() }).unwrap();
+        assert_eq!((b["expected_revision"].clone(), b.get("expected_version")), (json!(0), None));
+        assert!(state_put_body(&StatePut { expected_revision: Some(Version(1)), expected_version: Some(Version(1)), ..put() }).is_err());
     }
 }

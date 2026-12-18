@@ -49,6 +49,8 @@ pub struct FieldDesc {
     pub pii: Option<String>,
     pub label: Option<String>,
     pub description: Option<String>,
+    /// The field may have no value (`optional`).
+    pub optional: bool,
 }
 
 /// A record type as `#[derive(Node)]` describes it.
@@ -228,6 +230,9 @@ impl Schema {
         }
         for f in &n.fields {
             write!(out, "{ind}  {} {}: {}", f.number, ident(&f.name), f.ty).unwrap();
+            if f.optional {
+                out.push_str(" optional");
+            }
             match f.pii.as_deref() {
                 None => {}
                 Some("") => out.push_str(" pii"),

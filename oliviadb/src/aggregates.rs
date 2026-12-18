@@ -224,6 +224,24 @@ impl Client {
         self.call(Req::get(format!("/v1/lookup/{}{}", enc(index), q.as_str())))
     }
 
+    /// `GET /v1/find/{type}`: ask a node type (its path, `Shelf/Book`) by the value of the fields
+    /// `by`; the server chooses the index (none that starts with those fields: 422 `no-index`,
+    /// never a scan). `key` lists the values in the order of `by`; the answer is a lookup's and
+    /// its `index` names the index used (OliviaDB/oliviadb#114).
+    pub fn find(&self, type_path: &str, by: &[&str], key: &[&str], limit: Option<u32>) -> Result<Lookup<AnyNode>> {
+        if by.is_empty() || by.len() != key.len() {
+            return Err(Error::Config("find: one value in key for each field in by".into()));
+        }
+        let mut q = Query::default();
+        if let Some(l) = limit {
+            q.add("limit", &l.to_string());
+        }
+        q.add("by", &by.join(","));
+        q.add("key", &key.iter().map(|x| enc(x)).collect::<Vec<_>>().join(","));
+        let path = type_path.split('/').map(enc).collect::<Vec<_>>().join("/");
+        self.call(Req::get(format!("/v1/find/{path}{}", q.as_str())))
+    }
+
     /// Ranked text search within a token budget.
     pub fn search(&self, aggregate: &str, query: &str, budget: Option<u64>, limit: Option<u32>) -> Result<Search<Value>> {
         let mut b = json!({"query": query});

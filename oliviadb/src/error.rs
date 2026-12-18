@@ -22,6 +22,15 @@ fn lenient_number<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result
     })
 }
 
+/// A member that is text or a number (a version, `since`), kept as text.
+fn lenient_scalar<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) => Some(s),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    })
+}
+
 /// A refusal or failure as the server describes it (`application/problem+json`, RFC 9457,
 /// with OliviaDB's members `retryable` and `version`).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -74,6 +83,65 @@ pub struct Members {
     /// The target a reference points to that does not exist, or that blocks a delete.
     #[serde(default, deserialize_with = "lenient_text")]
     pub target: Option<String>,
+    /// The place in the transaction's `ops` of the operation the problem is about (a single write is
+    /// operation 0; OliviaDB/oliviadb#326).
+    #[serde(default, deserialize_with = "lenient_number")]
+    pub op_index: Option<u64>,
+    /// The node the problem is about.
+    #[serde(default, deserialize_with = "lenient_text")]
+    pub path: Option<String>,
+    /// What the problem is, in a word, where its status says too little (`node-missing`,
+    /// `parent-missing`, `exists`, `unique-index`, `referenced`, `alias`, `changed`).
+    #[serde(default, deserialize_with = "lenient_text")]
+    pub reason: Option<String>,
+    /// `where` or `after`: which condition list of the operation failed.
+    #[serde(default, deserialize_with = "lenient_text")]
+    pub phase: Option<String>,
+    /// The name the caller gave the condition that failed.
+    #[serde(default, deserialize_with = "lenient_text")]
+    pub condition_name: Option<String>,
+    /// The place, in its `where` or `after` list (`phase`), of the condition that failed.
+    #[serde(default, deserialize_with = "lenient_number", rename = "condition")]
+    pub condition_index: Option<u64>,
+    /// The version an `if_version` guard named (`reason` `changed`).
+    #[serde(default, deserialize_with = "lenient_scalar")]
+    pub since: Option<String>,
+    /// `node` or `aggregate`: what the version guard covered.
+    #[serde(default, deserialize_with = "lenient_text")]
+    pub scope: Option<String>,
+}
+
+/// Why a write was refused, by the problem's type and `reason` (OliviaDB/oliviadb#326). Match on it
+/// with [`Error::refusal`]; an answer that is none of these gives `None` (use [`Error::kind`]).
+/// The members borrow from the problem.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Refusal<'a> {
+    /// 412 `condition-failed`: a `where` or `after` of the operation did not hold.
+    Condition { name: Option<&'a str>, phase: Option<&'a str>, op_index: Option<u64>, path: Option<&'a str> },
+    /// 412 `precondition-failed`, reason `changed`: the node (or with scope `aggregate` its subtree)
+    /// changed since the version `since`.
+    Stale { since: Option<&'a str>, scope: Option<&'a str>, op_index: Option<u64>, path: Option<&'a str> },
+    /// 412 `precondition-failed` of a `check` or an `unchanged` that names a field.
+    CheckFailed { field: Option<&'a str>, op_index: Option<u64>, path: Option<&'a str> },
+    /// 412 `not-yet-visible`: the `as_of` is still to come; ask again once it has passed.
+    NotYetVisible,
+    /// 410: the version is older than the history kept.
+    Gone,
+    /// 409, reason `exists`: a node with this key is there already.
+    Exists { existing: Option<&'a str>, op_index: Option<u64>, path: Option<&'a str> },
+    /// 409, reason `unique-index`: a unique index holds the key.
+    Unique { index: Option<&'a str>, existing: Option<&'a str>, op_index: Option<u64> },
+    /// 409, reason `referenced`: a reference blocks the delete.
+    Referenced { target: Option<&'a str>, op_index: Option<u64> },
+    /// 409 `idempotency-conflict`: the key was used with another request.
+    IdempotencyConflict,
+    /// 404: the node (`reason` `node-missing`) or its parent (`parent-missing`) is not there.
+    NotFound { reason: Option<&'a str>, op_index: Option<u64>, path: Option<&'a str> },
+    /// 403: no grant covers the request.
+    Forbidden { grant: Option<&'a str> },
+    /// 413 `txn-too-large`.
+    TooLarge { limit: Option<u64> },
 }
 
 /// What kind of refusal or failure a call ended in: the cases a caller handles apart.
@@ -142,6 +210,68 @@ impl Problem {
     /// The target a reference points to that does not exist, or that blocks a delete.
     pub fn target(&self) -> Option<&str> {
         self.members.as_deref().and_then(|m| m.target.as_deref())
+    }
+
+    /// The place of the refused operation in a transaction (`op_index`), when the problem names one.
+    pub fn op_index(&self) -> Option<usize> {
+        self.member(|m| m.op_index).and_then(|n| usize::try_from(n).ok())
+    }
+
+    /// The node the problem is about.
+    pub fn path(&self) -> Option<&str> {
+        self.members.as_deref().and_then(|m| m.path.as_deref())
+    }
+
+    /// Why the server refused, in its stable word (`reason`; a word this client does not know is
+    /// returned as it is). Branch on the problem type and this, never on the detail.
+    pub fn reason(&self) -> Option<&str> {
+        self.members.as_deref().and_then(|m| m.reason.as_deref())
+    }
+
+    /// `where` or `after`: which condition list failed (412 `condition-failed`).
+    pub fn phase(&self) -> Option<&str> {
+        self.members.as_deref().and_then(|m| m.phase.as_deref())
+    }
+
+    /// The name the caller gave the condition that failed.
+    pub fn condition_name(&self) -> Option<&str> {
+        self.members.as_deref().and_then(|m| m.condition_name.as_deref())
+    }
+
+    /// The place, in its `where` or `after` list ([`Problem::phase`]), of the condition that failed.
+    pub fn condition_index(&self) -> Option<u64> {
+        self.member(|m| m.condition_index)
+    }
+
+    /// The version an `if_version` guard named (412 `changed`).
+    pub fn since(&self) -> Option<&str> {
+        self.members.as_deref().and_then(|m| m.since.as_deref())
+    }
+
+    /// What the version guard covered: `node` or `aggregate`.
+    pub fn scope(&self) -> Option<&str> {
+        self.members.as_deref().and_then(|m| m.scope.as_deref())
+    }
+
+    /// Why the write was refused, when the status, type and `reason` say it ([`Refusal`]).
+    pub fn refusal(&self) -> Option<Refusal<'_>> {
+        let (op_index, path) = (self.member(|m| m.op_index), self.path());
+        let reason = self.reason();
+        Some(match (self.status, self.short_kind(), reason) {
+            (412, "condition-failed", _) => Refusal::Condition { name: self.condition_name(), phase: self.phase(), op_index, path },
+            (412, "not-yet-visible", _) => Refusal::NotYetVisible,
+            (412, _, Some("changed")) => Refusal::Stale { since: self.since(), scope: self.scope(), op_index, path },
+            (412, _, _) => Refusal::CheckFailed { field: self.field(), op_index, path },
+            (410, _, _) => Refusal::Gone,
+            (409, "idempotency-conflict", _) => Refusal::IdempotencyConflict,
+            (409, _, Some("exists")) => Refusal::Exists { existing: self.existing(), op_index, path },
+            (409, _, Some("unique-index")) => Refusal::Unique { index: self.index(), existing: self.existing(), op_index },
+            (409, _, Some("referenced")) => Refusal::Referenced { target: self.target(), op_index },
+            (404, _, _) => Refusal::NotFound { reason, op_index, path },
+            (403, _, _) => Refusal::Forbidden { grant: self.grant() },
+            (413, "txn-too-large", _) => Refusal::TooLarge { limit: self.limit() },
+            _ => return None,
+        })
     }
 
     /// The kind of this problem, from its status and type.
@@ -318,6 +448,12 @@ impl Error {
         self.kind() == ErrorKind::PreconditionFailed
     }
 
+    /// Why the write was refused ([`Problem::refusal`]); `None` for an answer that is none of the
+    /// refusals of [`Refusal`] and for a failure that is not an answer.
+    pub fn refusal(&self) -> Option<Refusal<'_>> {
+        self.problem().and_then(|p| p.refusal())
+    }
+
     /// The index the problem names (`Problem::index`).
     pub fn index(&self) -> Option<&str> {
         self.problem().and_then(|p| p.index())
@@ -346,6 +482,16 @@ impl Error {
     /// The reference target the problem names (`Problem::target`).
     pub fn target(&self) -> Option<&str> {
         self.problem().and_then(|p| p.target())
+    }
+
+    /// The place of the refused operation in the transaction (`Problem::op_index`).
+    pub fn op_index(&self) -> Option<usize> {
+        self.problem().and_then(|p| p.op_index())
+    }
+
+    /// The server's stable word for why it refused (`Problem::reason`).
+    pub fn reason(&self) -> Option<&str> {
+        self.problem().and_then(|p| p.reason())
     }
 
     /// Whether sending the same request again cannot apply it twice: a retryable answer

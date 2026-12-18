@@ -68,6 +68,7 @@ fn generated_client_on_this_sdk() {
     .unwrap();
     std::fs::copy(here.join("tests/generated/sdk_main.rs"), dir.join("runner/src/main.rs")).unwrap();
     std::fs::copy(here.join("tests/generated/async_load.rs"), dir.join("runner/src/bin/async_load.rs")).unwrap();
+    std::fs::copy(here.join("tests/generated/readme_examples.rs"), dir.join("runner/src/bin/readme_examples.rs")).unwrap();
     std::fs::copy(here.join("tests/generated/bad_patch.rs"), dir.join("runner/src/bin/bad.rs")).unwrap();
     std::fs::copy(here.join("tests/generated/bad_put.rs"), dir.join("runner/src/bin/bad_put.rs")).unwrap();
     std::fs::copy(here.join("tests/generated/bad_pattern.rs"), dir.join("runner/src/bin/bad_pattern.rs")).unwrap();
@@ -97,6 +98,25 @@ fn generated_client_on_this_sdk() {
         .output()
         .unwrap();
     ok(&o, "the generated client's program");
+    // The README's examples of the 0.6 reads, writes and refusals (as_of_time, txn_keyed, desc, group_by,
+    // Refusal, Guards, the start of a change stream), on the live server over HTTP and native.
+    ok(&cargo(&r, &target, &["clippy", "--bin", "readme_examples", "--", "-D", "warnings"]), "cargo clippy (README examples)");
+    ok(&cargo(&r, &target, &["build", "--bin", "readme_examples"]), "cargo build (README examples)");
+    if let Some(addr) = env("OLIVIADB_NATIVE_ADDR") {
+        let o = Command::new(target.join("debug/readme_examples"))
+            .env("OLIVIADB_URL", env("OLIVIADB_SERVER_URL").unwrap())
+            .env("OLIVIADB_NATIVE_ADDR", addr)
+            .env("OLIVIADB_NATIVE_TLS", env("OLIVIADB_NATIVE_TLS").unwrap_or_default())
+            .env("OLIVIADB_KEY", env("OLIVIADB_API_KEY").unwrap())
+            .env("OLIVIADB_CA_FILE", env("OLIVIADB_CA_FILE").unwrap_or_default())
+            .env("OLIVIADB_TAG", &tag)
+            .output()
+            .unwrap();
+        ok(&o, "the README examples");
+    } else {
+        assert!(env("OLIVIADB_REQUIRE_SERVER").as_deref() != Some("1"), "OLIVIADB_REQUIRE_SERVER=1 without OLIVIADB_NATIVE_ADDR");
+        eprintln!("OLIVIADB_NATIVE_ADDR not set: the README examples are NOT run");
+    }
     // OliviaDB/oliviadb#105: 1000 concurrent typed async calls, two workers, a dead blocking pool.
     ok(&cargo(&r, &target, &["build", "--bin", "async_load"]), "cargo build (generated client, async)");
     if let Some(addr) = env("OLIVIADB_NATIVE_ADDR") {

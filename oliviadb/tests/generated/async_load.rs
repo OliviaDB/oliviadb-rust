@@ -47,7 +47,7 @@ fn main() {
                 let w = db.insert(Shelf::all(), NewShelf { id: id.clone(), label: format!("n{i}"), count: 1 }).send_async().await.unwrap();
                 assert!(w.version.0 > 0);
                 db.insert(Shelf::key(&id).books(), NewBook { isbn: format!("{i:013}"), title: "T".into(), price: dec("1.5") }).send_async().await.unwrap();
-                db.update_async(Shelf::key(&id), ShelfPatch::new().set_count(2)).await.unwrap();
+                db.update(Shelf::key(&id), ShelfPatch::new().set_count(2)).send_async().await.unwrap();
                 let (s, _v) = db.get(Shelf::key(&id)).tree().send_versioned_async().await.unwrap();
                 assert_eq!((s.label.as_str(), s.count, s.books.len()), (format!("n{i}").as_str(), 2, 1));
                 let missing = db.get(Shelf::key(format!("{id}x"))).send_async().await.unwrap_err();

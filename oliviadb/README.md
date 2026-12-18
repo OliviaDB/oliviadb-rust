@@ -102,13 +102,13 @@ restart-free `fresh_tenant` and NDJSON fixtures. Three ways to a server in a tes
 use oliviadb::testing::OliviaDbContainer;
 
 // 1. A container: data survives restart_with(...), for tests of a schema's evolution.
-let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.5.5").schema("ledger.olv");
+let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.6.0").schema("ledger.olv");
 db.add_key("teller")?;
 db.start()?;
 
 // 2. An ephemeral container (server 0.5.0 or newer): the store is a temporary directory, no syncs,
 //    thrown away when the server ends. restart_with is refused.
-let mut fast = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.5.5").schema("ledger.olv").ephemeral();
+let mut fast = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.6.0").schema("ledger.olv").ephemeral();
 fast.add_key("teller")?;
 fast.start()?;
 ```
@@ -132,8 +132,116 @@ Host ports are random (20000-29999) and the Docker container has no name unless 
    let a = s.get("/v1/aggregates/Account/A1")?;
    ```
 
+## Reading as of a time
+
+<!-- The examples of this and the next sections (as of a time, idempotency keys, desc and group_by, refusals,
+     conditions in the write, the start of a change stream, busy retry) run on a live server in
+     tests/generated/readme_examples.rs (cargo test --test generated, with tools/test-server.sh). -->
+
+`get`, `get_many` and `list` read at a version (`.as_of(version)`, the `version` of an earlier answer) or
+at a time: `.as_of_time(SystemTime)` sends the instant as RFC 3339 in UTC to the millisecond, and the server
+answers with the newest state at that time (also for a time after the last commit; the profile must say
+`as_of allowed`).
+
+```rust
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+let then: SystemTime = UNIX_EPOCH + Duration::from_secs(1_796_000_000);
+let page = db.list(Customers).as_of_time(then).limit(50).send()?;
+```
+
+## Idempotency keys
+
+`db.txn_keyed("pay-42", |t| ...)` (and `txn_async_keyed`) sends the transaction under a key of 1 to 255
+characters; the profile must say `idempotency keep <duration>`. A repeat of the same request within that time
+answers the stored result with `Written::replayed` `Some(true)` and writes nothing; the same key with another
+request is 409 `idempotency-conflict`. A request that got no answer (a lost connection, a timeout) is sent
+again under the key, on HTTP and on the native protocol; without a key a write is never sent again.
+A custom [`Transport`] gets the request through `send_idempotent` (default: `send`, never sent again).
+
+```rust
+let w = db.txn_keyed("pay-42", |t| t.update(account, patch))?;
+assert_eq!(w.replayed, Some(false));
+```
+
+## Newest first, ranges and totals per group
+
+`db.list(c).desc().limit(20)` lists in reverse key order (`after` and `next` continue in that direction),
+`.from_key(parts)` starts at these first key parts (inclusive; the lower end of a descending listing).
+`db.list(c).group_by(&["kind"])` gives the counts per value of one to four fields in one read, and
+`group_sum(&["kind"], Posting::AMOUNT)` the exact sums too; the pages of a big listing are merged, so a group is
+never cut. A server lists `list.desc` and `list.from` in `GET /v1/capabilities`; an older one refuses the
+parameter. Several comparisons on one field are one condition of `where_`.
+
+## Refusals
+
+`Error::refusal()` says why a write was refused, as an enum with typed members, in a transaction and outside one:
+
+```rust
+use oliviadb::Refusal;
+
+match db.txn(|t| post(t)) {
+    Ok(written) => println!("posted at {}", written.version),
+    Err(e) => match e.refusal() {
+        Some(Refusal::Condition { name: Some("funds"), .. }) => println!("insufficient funds"),
+        Some(Refusal::Unique { index: Some("posting_by_ref"), .. }) => println!("posted already"),
+        _ => return Err(e),
+    },
+}
+```
+
+`op_index` is the place of the operation in the transaction. `Refusal` is `#[non_exhaustive]`: add a `_` arm.
+`Db::txn` does not run its closure again after a `condition-failed` (the condition would fail again).
+
+## Conditions stated in the write
+
+An update or delete can say what must hold, in the same transaction, with no read before it: `Guards` holds
+`where` (the node as it is), `after` (the node as the update leaves it), `if_version` (refuses a lost update;
+`aggregate()` also a change below the node) and `returning` (the values after the update, in `Written::values`).
+`Operand` compares a field with another field of the node (`field`, `negated`, `minus`, `plus`, `coalesce`). A
+refusal is a 412 that names the operation and the condition (`Refusal::Condition`, `Refusal::Stale`).
+
+```rust
+use oliviadb::dsl::{Cmp, Guards, Operand, Where};
+
+let floor = Operand::coalesce([Operand::field("overdraft"), Operand::lit(&"0.00".to_string())])?.negated();
+let g = Guards::new()
+    .where_named("open", Where::default().with("status", Cmp::Eq, &"open".to_string()))
+    .after_named("funds", Where::default().with("balance", Cmp::Ge, &floor))
+    .returning(["balance"]);
+let w = db.update_guarded(account, debit, g)?;
+// a transaction: t.update_guarded(account, debit, g)?   a delete: db.delete(account).guards(g).send()?
+```
+
+## Change streams: where the stream starts
+
+`Db::watch(..).stream()` / `stream_async()` return after the server has fixed the start of the stream, so a write
+made after the call returns is on the stream. `start_position()` is that position (`None` against a server
+older than 0.6) and `start_confirmed()` says whether the server acknowledged it. The same holds one level
+down: `Native::changes` and `AsyncNative::changes` return after `STARTED`, and `Client::change_stream_started`
+(HTTP, `change_stream_started_within` for a wait of your own) returns after the event stream's `started` event,
+waiting `STARTED_WAIT` (3 s) for a server that sends none and then going on unconfirmed.
+
+```rust
+let mut stream = db.watch(Customer::any().accounts()).stream()?;
+let from = stream.start_position().map(str::to_owned); // None before 0.6
+// a write made now is on the stream
+```
+
+## Busy servers
+
+`Native` sends a request again while the server answers 503 `busy` (no worker was free, so the request was not
+run and a write is safe to send again), for 10 s by default (`BUSY_RETRY`), pausing 50 ms growing to 1 s.
+`Native::busy_retry(Duration)` changes the wait; `Duration::ZERO` turns it off and the refusal is returned.
+
+## Reading the cause of a refusal
+
+`Error::op_index()` and `Error::reason()` (also on `Problem`) give the place of the refused operation in the
+transaction (`Option<usize>`; a single write is operation 0) and the server's stable word for why (`exists`,
+`unique-index`, `referenced`, `changed`, ...). Branch on them, not on `detail`; `Refusal` (above) is the typed form.
+
 ## Links
 
+* Moving to 0.6 (what to change, the typed API): <https://docs.olivia-db.com/upgrade-0.6/#client-libraries>, <https://docs.olivia-db.com/migration-0.6/>
 * Documentation: <https://docs.olivia-db.com/>
 * Repository: <https://github.com/OliviaDB/oliviadb-rust>
 * API documentation: <https://docs.rs/oliviadb>

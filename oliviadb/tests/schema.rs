@@ -281,3 +281,29 @@ fn the_command_line_emits_and_plans() {
     assert_eq!(oliviadb::schema::cli::run(&bank(1), &["--bogus".into()]), 3);
     std::fs::remove_dir_all(d).unwrap();
 }
+
+#[derive(oliviadb::Node)]
+#[olv(aggregate)]
+struct Person {
+    #[olv(key, ty = "string(4)")]
+    id: String,
+    #[olv(field = 1, ty = "string(20)", optional, pii)]
+    nick: String,
+    // Option<T>: optional, and T gives the type when `ty` is left out.
+    #[olv(field = 2)]
+    age: Option<i64>,
+    #[olv(field = 3, ty = "text")]
+    note: Option<String>,
+    #[olv(field = 4, ty = "text")]
+    name: String,
+}
+
+// The keyword follows the type, before `pii` (docs/schema-language.md "Optional fields"; the layout
+// is the one `oliviadb schema fmt` writes).
+#[test]
+fn optional_fields_are_emitted_with_the_keyword() {
+    let text = Schema::new("p", 1).node::<Person>().olv().unwrap();
+    for line in ["1 nick: string(20) optional pii", "2 age: int64 optional", "3 note: text optional", "4 name: text\n"] {
+        assert!(text.contains(&format!("  {line}")), "{line} missing in\n{text}");
+    }
+}

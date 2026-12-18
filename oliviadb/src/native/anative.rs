@@ -46,6 +46,8 @@ struct AInner {
     streams: Mutex<AStreams>,
     next: AtomicU32,
     max_frame: u32,
+    /// Whether the server sends STARTED first on a change stream (see the sync client).
+    change_started: bool,
     /// One permit per request the server accepts in flight; closed when the connection ends.
     slots: Arc<Semaphore>,
     /// Ends the reader (and with it the connection) when the writer failed.
@@ -304,7 +306,7 @@ impl AsyncNative {
         wr.write_all(&handshake_frames(scheme, credential)).await.map_err(Error::connect)?;
         wr.flush().await.map_err(Error::connect)?;
         let mut buf = vec![];
-        let (mut max_frame, mut max_streams) = (1u32 << 20, 1024usize);
+        let (mut max_frame, mut max_streams, mut change_started) = (1u32 << 20, 1024usize, false);
         for want in [op::READY, op::AUTH_OK] {
             let (o, _, body) =
                 read_frame_async(&mut rd, &mut buf).await.map_err(Error::connect)?.ok_or_else(|| Error::connect("closed during the handshake"))?;
@@ -315,8 +317,9 @@ impl AsyncNative {
                 return Err(Error::Decode(format!("opcode {o:#04x} in the handshake")));
             }
             if o == op::READY {
-                if let Ok((f, st)) = parse_ready(&body) {
+                if let Ok((f, st, cs)) = parse_ready(&body) {
                     max_frame = f;
+                    change_started = cs;
                     if let Some(n) = st.filter(|n| *n > 0) {
                         max_streams = n;
                     }
@@ -329,6 +332,7 @@ impl AsyncNative {
             streams: Mutex::new(AStreams::default()),
             next: AtomicU32::new(3),
             max_frame,
+            change_started,
             slots: Arc::new(Semaphore::new(max_streams)),
             kill: Notify::new(),
             layouts: Mutex::new(HashMap::new()),
@@ -732,6 +736,14 @@ impl AsyncNative {
         self.rows(0x02, index, params, b"").await
     }
 
+    /// `GET /v1/find/{type}`: see [`Native::find`]; FIND is a read, so a connection that ended is
+    /// replaced and the request sent again.
+    pub async fn find(&self, type_path: &str, by: &[&str], key: &[&str], params: &[(&str, &str)]) -> Result<(u16, Value)> {
+        let p = Native::find_params(by, key, params)?;
+        let p: Vec<(&str, &str)> = p.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        self.json(0x15, type_path, &p, b"").await
+    }
+
     /// `POST /v1/search/{aggregate}`.
     pub async fn search(&self, aggregate: &str, body: &Value) -> Result<Rows> {
         self.rows(0x03, aggregate, &[], body.to_string().as_bytes()).await
@@ -739,7 +751,10 @@ impl AsyncNative {
 
     /// `POST /v1/txn`: the HTTP route's status and answer.
     pub async fn txn(&self, body: &Value) -> Result<(u16, Value)> {
-        self.json(0x04, "", &[], body.to_string().as_bytes()).await
+        match body["idempotency_key"].as_str() {
+            Some(k) if !k.is_empty() => self.json(0x04, "", &[("idempotency-key", k)], body.to_string().as_bytes()).await,
+            _ => self.json(0x04, "", &[], body.to_string().as_bytes()).await,
+        }
     }
 
     /// `POST /v1/aggregates:batchGet`: several nodes in one snapshot.
@@ -782,8 +797,24 @@ impl AsyncNative {
         self.request(false, |h| {
             let joined = &joined;
             async move {
-                let (p, queued) = AsyncNative::send_bounded(&h, 0x06, "", &[("path", joined), ("from", from)], b"", Some(cap)).await?;
-                Ok(AsyncChanges { p, finished: false, queued })
+                let (mut p, queued) = AsyncNative::send_bounded(&h, 0x06, "", &[("path", joined), ("from", from)], b"", Some(cap)).await?;
+                let mut start = None;
+                if h.inner.change_started {
+                    let ms = self.c.timeout_ms.load(Ordering::Relaxed);
+                    let r = p.next(ms).await?;
+                    queued.fetch_sub(1, Ordering::AcqRel);
+                    match r {
+                        Received::Frame(op::STARTED, _, b, _) => start = Some(Rd::new(&b).str()?.to_string()),
+                        Received::Frame(op::ERROR, _, b, _) => {
+                            p.done = true;
+                            return Err(problem(&b));
+                        }
+                        Received::Closed(why) => return Err(Error::io(why)),
+                        Received::Overflow(cap) => return Err(overflow_error(cap)),
+                        Received::Frame(o, ..) => return Err(Error::Decode(format!("opcode {o:#04x} before STARTED"))),
+                    }
+                }
+                Ok(AsyncChanges { p, finished: false, queued, start })
             }
         })
         .await
@@ -796,6 +827,20 @@ pub struct AsyncChanges {
     p: Pending,
     finished: bool,
     queued: Arc<AtomicUsize>,
+    start: Option<String>,
+}
+
+impl AsyncChanges {
+    /// The position the stream starts after, fixed by the server before it answered (`STARTED`);
+    /// `None` when the server did not confirm it (see [`crate::native::Changes::start_position`]).
+    pub fn start_position(&self) -> Option<&str> {
+        self.start.as_deref()
+    }
+
+    /// Whether the server confirmed the start.
+    pub fn start_confirmed(&self) -> bool {
+        self.start.is_some()
+    }
 }
 
 impl Stream for AsyncChanges {
@@ -813,6 +858,10 @@ impl Stream for AsyncChanges {
         }
         let item = match r {
             Some(Received::Frame(op::CHANGE, _, body, descs)) => return Poll::Ready(Some(Ok(Change { body, descs }))),
+            Some(Received::Frame(op::STARTED, ..)) => {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
             Some(Received::Frame(op::END, ..)) => None,
             Some(Received::Frame(op::ERROR, _, b, _)) => Some(Err(problem(&b))),
             Some(Received::Frame(o, ..)) => return Poll::Ready(Some(Err(Error::Decode(format!("opcode {o:#04x} in a change stream"))))),
