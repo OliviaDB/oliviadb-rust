@@ -122,7 +122,7 @@ Host ports are random (20000-29999) and the Docker container has no name unless 
 
    ```toml
    [dev-dependencies]
-   oliviadb-embedded = "0.5"
+   oliviadb-embedded = "0.6"
    ```
 
    ```rust
