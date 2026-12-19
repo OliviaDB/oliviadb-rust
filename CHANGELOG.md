@@ -7,6 +7,16 @@ server releases).
 
 ## [Unreleased]
 
+### Fixed
+
+- `Native::reconnecting*`: a transaction under an `idempotency_key` whose answer was lost (the connection ended after the request) and that could not be sent again (the new connection failed) was `Error::Connect` ("nothing was sent") though the first copy may have committed. It is `Error::Io` now (`outcome_unknown()`), with both causes in the message. A request that never left stays `Error::Connect`. Refs OliviaDB/oliviadb#659
+
+### Fixed
+
+- The test server helper `tools/spawn-server.py` wrote `instance.json` in place, so a test that read it under load could see half of it; it is now written to a temporary file and renamed (a test in `tools/test_spawn_server.py` stops the writer half way and looks at the file).
+- `Written::outcome()` / `outcomes()` / `op()` and `ops` were empty for the plain `db.insert(..).send()`, `db.update(..).send()` and `db.delete(..).send()`: those routes answer `{"path", "version"}` or `{"deleted", ...}` with no `results[].op`. `ops` now holds the operation the client sent (`insert`, `update`, `delete`) when the answer names none; an answer that names its results (a transaction, a guarded write) is read as before. Refs OliviaDB/oliviadb#569
+- `testing::OliviaDbServer`: `port_range(from, to)` includes `to`, as the error message read (`port_range(18596, 18597)`, two ports, starts a server; the pick was from `[from, to)` and failed with `no free port in 18596-18596`), `to` may be 65535; the error of a range without free ports names `OliviaDbServer`, not `OliviaDbContainer`. `stop()` and drop end the server with SIGTERM (and a kill after 10 s) instead of a kill, so the server removes its own ephemeral directory with its `master.key` from `$TMPDIR` (a kill left `oliviadb-ephemeral-<pid>-<hex>` behind after every run). `OliviaDbContainer::port_range` stays `[from, to)`, as its documentation says. Refs OliviaDB/oliviadb#571
+
 ## [0.6.0] - 2026-12-18
 
 ### Added

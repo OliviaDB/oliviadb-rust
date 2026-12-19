@@ -1715,12 +1715,12 @@ impl Native {
 
     /// One request on the current connection, and once more on a new one when the connection
     /// ended and the request could not have been applied (see [`Native::reconnecting`]).
-    fn request<T>(&self, mutating: bool, f: impl Fn(&Arc<Handle>) -> Result<T>) -> Result<T> {
+    fn request<T>(&self, mutating: bool, keyed: bool, f: impl Fn(&Arc<Handle>) -> Result<T>) -> Result<T> {
         let limit = Duration::from_millis(self.c.busy_ms.load(Ordering::Relaxed));
         let start = Instant::now();
         let mut pause = Duration::from_millis(50);
         loop {
-            match self.request_once(mutating, &f) {
+            match self.request_once(mutating, keyed, &f) {
                 Err(e) if is_busy(&e) && start.elapsed() + pause <= limit => {
                     std::thread::sleep(pause);
                     pause = (pause * 2).min(Duration::from_secs(1));
@@ -1739,7 +1739,7 @@ impl Native {
         self
     }
 
-    fn request_once<T>(&self, mutating: bool, f: &impl Fn(&Arc<Handle>) -> Result<T>) -> Result<T> {
+    fn request_once<T>(&self, mutating: bool, keyed: bool, f: &impl Fn(&Arc<Handle>) -> Result<T>) -> Result<T> {
         let h = self.live()?;
         match f(&h) {
             Err(e) if self.c.connector.is_some() && !self.c.closed_by_client.load(Ordering::Relaxed) => {
@@ -1751,8 +1751,20 @@ impl Native {
                 if !again {
                     return Err(e);
                 }
-                let h2 = self.replace(&h)?;
-                f(&h2)
+                // A transaction under an idempotency key is sent again under its key, but its first copy
+                // was sent and got no answer: if the new connection cannot be made, or the second copy
+                // fails to connect, the outcome is unknown, not "not done" (OliviaDB/oliviadb#659).
+                let lost = |second: Error| Error::io(format!("{e}; the first copy got no answer and sending it again failed: {second}"));
+                let first_sent = keyed && matches!(e, Error::Io(_));
+                let h2 = match self.replace(&h) {
+                    Ok(h2) => h2,
+                    Err(second) if first_sent && !matches!(second, Error::Closed) => return Err(lost(second)),
+                    Err(second) => return Err(second),
+                };
+                match f(&h2) {
+                    Err(second @ Error::Connect(_)) if first_sent => Err(lost(second)),
+                    r => r,
+                }
             }
             r => r,
         }
@@ -2026,6 +2038,12 @@ impl Native {
         }
     }
 
+    /// A transaction under an idempotency key: sent again under it, yet a copy that was sent and got no
+    /// answer may have been committed (OliviaDB/oliviadb#659).
+    fn keyed(route: u8, params: &[(&str, &str)]) -> bool {
+        route == 0x04 && params.iter().any(|(k, _)| *k == "idempotency-key")
+    }
+
     fn send(h: &Arc<Handle>, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<(u32, Receiver<Received>)> {
         Native::send_bounded(h, route, path, params, body, None).map(|(s, rx, _)| (s, rx))
     }
@@ -2161,7 +2179,7 @@ impl Native {
     }
 
     fn rows0(&self, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<Rows> {
-        self.request(Native::mutating(route, params), |h| {
+        self.request(Native::mutating(route, params), Native::keyed(route, params), |h| {
             let (s, rx) = Native::send(h, route, path, params, body)?;
             let mut rows = Rows { frames: vec![], version: None, next: None, base: String::new(), applied_through: None, tokens: None, cuts: BTreeMap::new() };
             let r = loop {
@@ -2218,7 +2236,7 @@ impl Native {
     }
 
     fn json0(&self, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<(u16, Value)> {
-        self.request(Native::mutating(route, params), |h| {
+        self.request(Native::mutating(route, params), Native::keyed(route, params), |h| {
             let (s, rx) = Native::send(h, route, path, params, body)?;
             let r = match self.wait(h, s, &rx) {
                 Ok(Received::Frame(op::JSON, _, b, _)) => (|| {
@@ -2355,7 +2373,7 @@ impl Native {
     pub fn changes_buffered(&self, paths: &[&str], from: &str, capacity: usize) -> Result<Changes> {
         let joined = paths.join(" ");
         let cap = capacity.max(1);
-        self.request(false, |h| {
+        self.request(false, false, |h| {
             let (s, rx, queued) = Native::send_bounded(h, 0x06, "", &[("path", &joined), ("from", from)], b"", Some(cap))?;
             let mut c = Changes { conn: h.clone(), stream: s, rx, queued, start: None };
             if h.inner.change_started {

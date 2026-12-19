@@ -1966,7 +1966,7 @@ impl Db {
         let (f, a) = patch_parts(&patch)?;
         check_limits(patch.limits(), &f)?;
         let v = self.conn.write("PATCH", &stable_path(&p)?, &write_body(f, a)).await?;
-        Written::of(&v)
+        Written::of_sent(&v, "update")
     }
 
     /// Delete a node. Nothing is deleted until `.send()` (`#[must_use]`).
@@ -2215,7 +2215,8 @@ pub struct Written {
     /// result; `None` for a transaction of several operations.
     pub path: Option<String>,
     /// What each operation did, as the server answered: `"insert"` or `"update"` (a `put` says
-    /// which), `"delete"`, `"unchanged"`, `"check"`.
+    /// which), `"delete"`, `"unchanged"`, `"check"`. A single `insert`, `update` or `delete` (their
+    /// routes name no operation) holds the one the client sent.
     pub ops: Vec<String>,
     /// The write committed but its answer did not fit a frame of the native protocol, so the
     /// server left the per-operation results out (`results_omitted`; spec native-protocol.md 4):
@@ -2241,6 +2242,18 @@ impl Written {
             results_omitted: v["results_omitted"].as_bool().unwrap_or(false),
             replayed: v["replayed"].as_bool(),
         })
+    }
+
+    /// The answer of a single-write route (`POST` of an insert, `PATCH`, `DELETE`): those answer
+    /// `{"path", "version"}` or `{"deleted", ...}` without `results[].op`, so the operation is the one
+    /// the client sent (OliviaDB/oliviadb#569). An answer that does name its results is kept as it is.
+    fn of_sent(v: &Value, op: &str) -> Result<Written> {
+        let mut w = Written::of(v)?;
+        if w.ops.is_empty() && !w.results_omitted {
+            w.ops = vec![op.to_string()];
+            w.values = vec![Map::new()];
+        }
+        Ok(w)
     }
 
     /// What the one operation of this write did (`ops[0]`); `None` when it had several.
@@ -3752,7 +3765,7 @@ impl<C: CanInsert> Insert<'_, C> {
     }
     async fn run(self) -> Result<Written> {
         let (path, body) = insert_op(&self.c, &self.new, self.position.as_ref())?;
-        Written::of(&self.db.conn.write("POST", &path, &body).await?)
+        Written::of_sent(&self.db.conn.write("POST", &path, &body).await?, "insert")
     }
 }
 
@@ -3862,7 +3875,7 @@ impl<P: CanDelete> Delete<'_, P> {
             let v = self.db.conn.txn(&json!({"ops": [op]})).await?;
             return Written::of(&v);
         }
-        Written::of(&self.db.conn.write("DELETE", &path, &json!({})).await?)
+        Written::of_sent(&self.db.conn.write("DELETE", &path, &json!({})).await?, "delete")
     }
 }
 
@@ -4805,6 +4818,19 @@ mod tests {
         let w = super::Written::of(&serde_json::json!({"version": 9, "results": [{"op": "insert"}]})).unwrap();
         assert!(!w.results_omitted);
         assert_eq!(w.op(), Some("insert"));
+    }
+
+    /// OliviaDB/oliviadb#569: a single PATCH answers `{"path", "version"}`: the operation is the one sent;
+    /// an answer that names its results keeps them.
+    #[test]
+    fn a_single_write_answer_without_results_has_the_operation_the_client_sent() {
+        let v = serde_json::json!({"path": "Note/N1", "version": "5"});
+        let w = super::Written::of_sent(&v, "update").unwrap();
+        assert_eq!((w.outcome(), w.ops.as_slice()), (Some(super::Outcome::Updated), ["update".to_string()].as_slice()));
+        let w = super::Written::of_sent(&serde_json::json!({"version": 9, "results": [{"op": "unchanged"}]}), "update").unwrap();
+        assert_eq!(w.outcome(), Some(super::Outcome::Unchanged));
+        let w = super::Written::of_sent(&serde_json::json!({"version": 9, "results": [], "results_omitted": true}), "insert").unwrap();
+        assert!(w.ops.is_empty() && w.outcome().is_none());
     }
 
     #[test]

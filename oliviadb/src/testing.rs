@@ -120,15 +120,17 @@ fn random_hex(bytes: usize) -> String {
 }
 
 /// A port of `[low, high)` (by default below the system's ephemeral range), free on 127.0.0.1 and
-/// not `not`.
-fn free_port(low: u16, high: u16, not: u16) -> Result<u16> {
+/// not `not`. `high` is a `u32` so that a range up to port 65535 can be given with its upper bound
+/// included (`high` = that bound + 1); `who` names the helper in the error.
+fn free_port(low: u16, high: u32, not: u16, who: &str) -> Result<u16> {
     for _ in 0..200 {
-        let p = low + u16::from_str_radix(&random_hex(2), 16).unwrap_or(0) % (high - low);
+        let r = u32::from(u16::from_str_radix(&random_hex(2), 16).unwrap_or(0));
+        let p = (u32::from(low) + r % (high - u32::from(low))) as u16;
         if p != not && std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() {
             return Ok(p);
         }
     }
-    Err(io("ports", format!("no free port in {low}-{}", high - 1)))
+    Err(Error::Config(format!("{who}: ports: no free port in {low}-{}", high - 1)))
 }
 
 /// SHA-256 (FIPS 180-4), for the digests of the configuration's API keys.
@@ -403,8 +405,8 @@ impl OliviaDbContainer {
             self.native_port = n;
         } else {
             let (from, to) = self.port_range;
-            self.http_port = free_port(from, to, 0)?;
-            self.native_port = free_port(from, to, self.http_port)?;
+            self.http_port = free_port(from, u32::from(to), 0, "OliviaDbContainer")?;
+            self.native_port = free_port(from, u32::from(to), self.http_port, "OliviaDbContainer")?;
         }
         let args = self.create_args();
         let id = docker_ok(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
@@ -784,7 +786,7 @@ impl OliviaDbServer {
             binary: binary.as_ref().to_path_buf(),
             schema: None,
             name: "oliviadb-test".into(),
-            port_range: (20000, 30000),
+            port_range: (20000, 29999),
             principal: "tester".into(),
             profiles: vec!["read".into(), "memory".into()],
             key: format!("olv-test-{}", random_hex(18)),
@@ -815,7 +817,8 @@ impl OliviaDbServer {
         self
     }
 
-    /// Picks both ports at random from `[from, to)` (free when picked) instead of 20000-29999.
+    /// Picks both ports at random from `from` to `to`, both included (free when picked), instead of
+    /// 20000-29999: `port_range(18596, 18597)` is a range of exactly two ports.
     pub fn port_range(mut self, from: u16, to: u16) -> Self {
         self.port_range = (from, to);
         self
@@ -853,7 +856,7 @@ impl OliviaDbServer {
     fn check(&self) -> Result<()> {
         let (a, b) = self.port_range;
         if a < 1 || a >= b {
-            return Err(sio("port_range", format!("[{a}, {b}): need 1 <= from < to")));
+            return Err(sio("port_range", format!("{a}-{b} (both bounds included): need 1 <= from < to")));
         }
         if self.name.is_empty() || !self.name.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)) {
             return Err(sio("name", format!("{:?}: letters, digits, '_', '.' and '-' only", self.name)));
@@ -877,8 +880,10 @@ impl OliviaDbServer {
     }
 
     fn launch(&mut self, dir: &Path) -> Result<()> {
-        self.http_port = free_port(self.port_range.0, self.port_range.1, 0)?;
-        self.native_port = free_port(self.port_range.0, self.port_range.1, self.http_port)?;
+        // The server's range includes its upper bound (OliviaDB/oliviadb#571): `[from, to + 1)`.
+        let (from, upper) = (self.port_range.0, u32::from(self.port_range.1) + 1);
+        self.http_port = free_port(from, upper, 0, "OliviaDbServer")?;
+        self.native_port = free_port(from, upper, self.http_port, "OliviaDbServer")?;
         let ssl = Command::new("openssl")
             .args([
                 "req",
@@ -947,8 +952,7 @@ impl OliviaDbServer {
     /// Stops the server and removes its directory; safe to call twice.
     pub fn stop(&mut self) {
         if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
+            terminate(&mut c);
         }
         if let Some(d) = self.dir.take() {
             let _ = std::fs::remove_dir_all(d);
@@ -995,6 +999,27 @@ impl Drop for OliviaDbServer {
     }
 }
 
+/// Ends the server the way a service manager does: SIGTERM first, so that the server removes its own
+/// ephemeral directory (with its `master.key`) from the temporary directory; after 10 s, or where there
+/// is no SIGTERM, a kill (OliviaDB/oliviadb#571: a kill leaves `oliviadb-ephemeral-<pid>-<hex>` behind).
+fn terminate(c: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let asked = Command::new("kill").arg("-TERM").arg(c.id().to_string()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        if asked.map(|s| s.success()).unwrap_or(false) {
+            let end = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < end {
+                if matches!(c.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    let _ = c.kill();
+    let _ = c.wait();
+}
+
 fn sio(what: &str, e: impl std::fmt::Display) -> Error {
     Error::Config(format!("OliviaDbServer: {what}: {e}"))
 }
@@ -1025,11 +1050,44 @@ mod tests {
     #[test]
     fn both_host_ports_come_from_the_given_range() {
         for _ in 0..20 {
-            let (from, to) = (21100, 21200);
-            let h = free_port(from, to, 0).unwrap();
-            let n = free_port(from, to, h).unwrap();
-            assert!((from..to).contains(&h) && (from..to).contains(&n) && h != n);
+            let (from, to) = (21100u16, 21200u32);
+            let h = free_port(from, to, 0, "OliviaDbContainer").unwrap();
+            let n = free_port(from, to, h, "OliviaDbContainer").unwrap();
+            assert!((from..to as u16).contains(&h) && (from..to as u16).contains(&n) && h != n);
         }
+    }
+
+    // OliviaDB/oliviadb#571: a server that is stopped gets SIGTERM first and so can remove what it wrote
+    // (the stub removes a directory in its TERM trap, as the real server does), and the upper bound of
+    // the server's range is a candidate.
+    #[cfg(unix)]
+    #[test]
+    fn stop_asks_the_server_to_end_before_it_kills_it() {
+        let dir = std::env::temp_dir().join(format!("olv-stub-{}", random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = format!("trap 'rm -rf {0}/leftover; exit 0' TERM; mkdir -p {0}/leftover; while :; do sleep 0.05; done", dir.display());
+        let child = Command::new("sh").arg("-c").arg(script).spawn().unwrap();
+        for _ in 0..200 {
+            if dir.join("leftover").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(dir.join("leftover").exists(), "the stub is running");
+        let mut srv = OliviaDbServer::new("unused");
+        srv.child = Some(child);
+        srv.stop();
+        assert!(!dir.join("leftover").exists(), "SIGTERM ran the stub's clean-up");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_upper_bound_of_the_servers_range_is_a_candidate() {
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let q = l.local_addr().unwrap().port();
+        drop(l);
+        // a one-port range [q, q] is `[q, q + 1)` for free_port
+        assert_eq!(free_port(q, u32::from(q) + 1, 0, "OliviaDbServer").unwrap(), q);
     }
 
     #[test]

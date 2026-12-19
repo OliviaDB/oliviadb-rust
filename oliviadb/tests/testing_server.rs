@@ -16,7 +16,7 @@ fn starts_in_the_given_range_answers_and_leaves_nothing_behind() {
     };
     let schema = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/sdk.olv");
     let mut srv = OliviaDbServer::new(bin).name("olv-server-it").port_range(21100, 21200).schema(&schema).principal("sdk-agent").start().unwrap();
-    assert!((21100..21200).contains(&srv.native_port()));
+    assert!((21100..=21200).contains(&srv.native_port()));
     let ca = srv.ca_file().unwrap();
     assert!(ca.parent().unwrap().file_name().unwrap().to_string_lossy().starts_with("olv-server-it-"));
     srv.http().unwrap();

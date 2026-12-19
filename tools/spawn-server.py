@@ -9,7 +9,8 @@ Needs what tools/test-server.sh exports when it started a server from a core bui
 OLIVIADB_TEST_DIR (the first server's configuration, certificate and schema) and
 OLIVIADB_SERVER_BIN. The first call for a DIR copies those, picks two free ports (HTTPS and the
 native protocol over TLS, same certificate and keys as the first server) and writes
-DIR/instance.json ({"url", "native_addr", "ca"}); every call then becomes the server (exec: the
+DIR/instance.json ({"url", "native_addr", "ca"}) whole or not at all (it is written to a file of
+the same directory and renamed, so a test that sees the file sees all of it); every call then becomes the server (exec: the
 process id of this command is the server's). The server's log is DIR/server.log. DL/I is left out.
 Exit 2 when the test server was not started from a core build (an image or a URL was given).
 """
@@ -21,6 +22,20 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from free_port import free_port
+
+
+def write_json_atomic(path: str, value: object) -> None:
+    """Writes `value` as JSON to `path` so that no reader sees a part of it: the text goes to a
+    temporary file of the same directory (the same file system), which then replaces `path`."""
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(value, f)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
 
 
 def main(argv: list[str]) -> int:
@@ -51,15 +66,14 @@ def main(argv: list[str]) -> int:
             cfg["native_limits"] = {"max_frame": max_frame}
         with open(cfg_path, "w") as f:
             json.dump(cfg, f)
-        with open(os.path.join(d, "instance.json"), "w") as f:
-            json.dump(
-                {
-                    "url": f"https://localhost:{port}",
-                    "native_addr": f"localhost:{nport}",
-                    "ca": os.path.join(d, os.path.basename(os.environ.get("OLIVIADB_CA_FILE") or "ca.pem")),
-                },
-                f,
-            )
+        write_json_atomic(
+            os.path.join(d, "instance.json"),
+            {
+                "url": f"https://localhost:{port}",
+                "native_addr": f"localhost:{nport}",
+                "ca": os.path.join(d, os.path.basename(os.environ.get("OLIVIADB_CA_FILE") or "ca.pem")),
+            },
+        )
     os.chdir(d)
     log = os.open("server.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     os.dup2(log, 2)

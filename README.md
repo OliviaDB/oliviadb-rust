@@ -126,7 +126,7 @@ Bulk loads: `db.insert_all(Customer::all(), customers).send()?` writes transacti
 (`failed()`, `all_inserted()`); `insert_many(..).chunk(n)` sets the size for a profile with a larger bound.
 
 `Written::outcome()` says what a one-operation write did (`Some(Outcome::Inserted)` after a `put` that created the node),
-`outcomes()` one entry per operation; the words stay in `ops`.
+`outcomes()` one entry per operation; the words stay in `ops`. A plain `insert`, `update` or `delete` (the routes of a single write) answer no operation: `ops` then holds the one the client sent.
 
 A wildcard below the root is a pattern of the generated code (`Customer::any().accounts().any()`),
 which only `watch` takes.
