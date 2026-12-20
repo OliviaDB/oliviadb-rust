@@ -7,6 +7,7 @@
   <a href="https://github.com/OliviaDB/oliviadb-rust/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/OliviaDB/oliviadb-rust/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://github.com/OliviaDB/oliviadb-rust/releases"><img alt="Release" src="https://img.shields.io/github/v/release/OliviaDB/oliviadb-rust?include_prereleases&sort=semver"></a>
   <a href="LICENSE"><img alt="Licence: Apache-2.0" src="https://img.shields.io/badge/licence-Apache--2.0-blue"></a>
+  <a href="https://api.reuse.software/info/github.com/OliviaDB/oliviadb-rust"><img alt="REUSE status" src="https://api.reuse.software/badge/github.com/OliviaDB/oliviadb-rust"></a>
   <a href="https://docs.olivia-db.com/"><img alt="Docs" src="https://img.shields.io/badge/docs-docs.olivia--db.com-informational"></a>
   <img alt="MSRV 1.88" src="https://img.shields.io/badge/MSRV-1.88-orange">
 </p>
@@ -157,13 +158,13 @@ restart-free `fresh_tenant` and NDJSON fixtures. Four ways to a server in a test
 use oliviadb::testing::OliviaDbContainer;
 
 // 1. A container: data survives restart_with(...), for tests of a schema's evolution.
-let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.6.0").schema("ledger.olv");
+let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.6.1").schema("ledger.olv");
 db.add_key("teller")?;
 db.start()?;
 
 // 2. An ephemeral container (server 0.5.0 or newer): the store is a temporary directory, no syncs,
 //    thrown away when the server ends. restart_with is refused.
-let mut fast = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.6.0").schema("ledger.olv").ephemeral();
+let mut fast = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.6.1").schema("ledger.olv").ephemeral();
 fast.add_key("teller")?;
 fast.start()?;
 ```

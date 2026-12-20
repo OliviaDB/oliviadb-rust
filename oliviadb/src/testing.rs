@@ -7,7 +7,7 @@
 //! use oliviadb::testing::OliviaDbContainer;
 //!
 //! # fn main() -> oliviadb::Result<()> {
-//! let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.6.0").schema("ledger.olv");
+//! let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.6.1").schema("ledger.olv");
 //! db.add_key("teller")?;
 //! db.add_key_with("support", &[("branch", "B1")], &["read", "memory"])?;
 //! db.start()?;

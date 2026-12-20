@@ -7,6 +7,12 @@ server releases).
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-20
+
+### Changed
+
+- The repository is REUSE 3.3 compliant (`REUSE.toml`, `LICENSES/`, a `reuse lint` step in `check.sh` and CI) and has a REUSE badge.
+
 ### Fixed
 
 - `Native::reconnecting*`: a transaction under an `idempotency_key` whose answer was lost (the connection ended after the request) and that could not be sent again (the new connection failed) was `Error::Connect` ("nothing was sent") though the first copy may have committed. It is `Error::Io` now (`outcome_unknown()`), with both causes in the message. A request that never left stays `Error::Connect`. Refs OliviaDB/oliviadb#659

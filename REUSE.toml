@@ -1,0 +1,7 @@
+version = 1
+
+[[annotations]]
+path = "**"
+precedence = "closest"
+SPDX-FileCopyrightText = "The OliviaDB Authors"
+SPDX-License-Identifier = "Apache-2.0"

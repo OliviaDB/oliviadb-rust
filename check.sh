@@ -8,6 +8,10 @@
 set -eu
 cd "$(dirname "$0")"
 step() { printf '\n== %s\n' "$*"; }
+step "REUSE compliance"
+if command -v reuse >/dev/null 2>&1; then reuse lint
+elif command -v uvx >/dev/null 2>&1; then uvx --from 'reuse[charset-normalizer]' reuse lint
+else echo "reuse not installed: skipped here (CI runs it)"; fi
 step build
 cargo build --locked --all-targets
 cargo build --locked --no-default-features -p oliviadb

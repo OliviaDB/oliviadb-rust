@@ -103,6 +103,15 @@ jobs:
           persist-credentials: false
       - uses: crate-ci/typos@530a344fe896d73d3051f14d9985d10463c95fba # v1.53.0
 
+  reuse:
+    # REUSE 3.3 compliance: every file has a licence and a copyright (REUSE.toml, LICENSES/).
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: fsfe/reuse-action@676e2d560c9a403aa252096d99fcab3e1132b0f5 # v6.0.0
+
   workflows:
     # The workflows themselves: actionlint (syntax, expressions, shell) and zizmor (security).
     runs-on: ubuntu-24.04
