@@ -7,6 +7,17 @@ server releases).
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-21
+
+0.6.4 is the release of 0.6.2, 0.6.3 and 0.6.4 together: their changes are listed below.
+
+### Fixed
+
+- The `Error::Io` of a keyed transaction whose resend failed names each cause once (it repeated `connection failed after sending:` and `not sent:`). Test: `oliviadb/tests/native_lost_answer.rs`. Refs OliviaDB/oliviadb#659
+
+### Added
+
+- `Client::state_clear(namespace)` (OliviaDB/oliviadb#538): deletes exactly one namespace (not the ones below it) in one request and all or nothing on a 0.6.2 server (`state_delete` with `all`), as `state_clear` of the Python client; a server that answers 422 `unknown argument` gets the per-document delete. Test: `oliviadb/tests/state_clear.rs`.
 ## [0.6.1] - 2026-12-20
 
 ### Changed
@@ -15,6 +26,7 @@ server releases).
 
 ### Fixed
 
+- `testing`: the keys of `OliviaDbServer` and `OliviaDbContainer::add_key`/`add_key_with` are written with the 0.6 member `scopes` and default to `read`, `write` (they were `profiles: ["read", "memory"]`, the deprecated names). New `OliviaDbServer::scopes(&[..])` and `ready_timeout(Duration)` (default 20 s, was fixed; the message names it). The ephemeral server and container now say they need OliviaDB 0.6.0. Refs OliviaDB/oliviadb#571
 - `Native::reconnecting*`: a transaction under an `idempotency_key` whose answer was lost (the connection ended after the request) and that could not be sent again (the new connection failed) was `Error::Connect` ("nothing was sent") though the first copy may have committed. It is `Error::Io` now (`outcome_unknown()`), with both causes in the message. A request that never left stays `Error::Connect`. Refs OliviaDB/oliviadb#659
 
 ### Fixed

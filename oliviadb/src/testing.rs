@@ -7,9 +7,9 @@
 //! use oliviadb::testing::OliviaDbContainer;
 //!
 //! # fn main() -> oliviadb::Result<()> {
-//! let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.6.1").schema("ledger.olv");
+//! let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.6.4").schema("ledger.olv");
 //! db.add_key("teller")?;
-//! db.add_key_with("support", &[("branch", "B1")], &["read", "memory"])?;
+//! db.add_key_with("support", &[("branch", "B1")], &["read", "write"])?;
 //! db.start()?;
 //! let http = db.http("teller")?; // oliviadb::Client, trusts the container's certificate
 //! let native = db.connect("teller")?; // oliviadb::native::Native over TLS
@@ -55,7 +55,7 @@ struct Key {
     tenant: String,
     principal: String,
     attrs: Vec<(String, String)>,
-    profiles: Vec<String>,
+    scopes: Vec<String>,
     secret: String,
 }
 
@@ -268,7 +268,7 @@ impl OliviaDbContainer {
 
     /// Runs the server in its ephemeral mode for faster tests: the store is a temporary directory
     /// inside the container, not synced to disk and thrown away when the server ends. Needs
-    /// OliviaDB 0.5.0 or newer ([`start`](Self::start) fails with the server's log otherwise).
+    /// OliviaDB 0.6.0 or newer ([`start`](Self::start) fails with the server's log otherwise).
     /// Data does not survive a restart, so [`restart_with`](Self::restart_with) is refused; use a
     /// normal container for tests of a schema's evolution.
     pub fn ephemeral(mut self) -> Self {
@@ -309,13 +309,14 @@ impl OliviaDbContainer {
         self
     }
 
-    /// A random key (profiles `read` and `memory`, no attributes) for a principal; returns it.
+    /// A random key (scopes `read` and `write`, no attributes) for a principal; returns it.
     pub fn add_key(&mut self, principal: &str) -> Result<String> {
-        self.add_key_with(principal, &[], &["read", "memory"])
+        self.add_key_with(principal, &[], &["read", "write"])
     }
 
-    /// A random key for a principal with attributes and profiles; returns it. Keys are part of
-    /// the configuration: give them before `start`.
+    /// A random key for a principal with attributes and key scopes (`read`, `write`, `admin`; the
+    /// configuration member `scopes` of 0.6); returns it. Keys are part of the configuration: give
+    /// them before `start`.
     pub fn add_key_with(&mut self, principal: &str, attrs: &[(&str, &str)], profiles: &[&str]) -> Result<String> {
         if self.id.is_some() {
             return Err(io("add_key", "the container is started; keys are configuration"));
@@ -329,7 +330,7 @@ impl OliviaDbContainer {
             tenant: self.tenant.clone(),
             principal: principal.to_string(),
             attrs: attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
-            profiles: profiles.iter().map(|p| p.to_string()).collect(),
+            scopes: profiles.iter().map(|p| p.to_string()).collect(),
             secret: secret.clone(),
         });
         Ok(secret)
@@ -358,7 +359,7 @@ impl OliviaDbContainer {
                 "sha256": sha256_hex(k.secret.as_bytes()),
                 "tenant": k.tenant,
                 "principal": k.principal,
-                "profiles": k.profiles,
+                "scopes": k.scopes,
                 "attrs": k.attrs.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
             })).collect::<Vec<_>>(),
         });
@@ -416,7 +417,7 @@ impl OliviaDbContainer {
             docker_ok(&["start", &id])?;
             self.wait()?;
             if self.ephemeral && !self.logs().contains("EPHEMERAL mode") {
-                return Err(io("ephemeral", format!("the server did not start in its ephemeral mode (it needs OliviaDB 0.5.0 or newer):\n{}", self.logs())));
+                return Err(io("ephemeral", format!("the server did not start in its ephemeral mode (it needs OliviaDB 0.6.0 or newer):\n{}", self.logs())));
             }
             let dir = std::env::temp_dir().join(format!("oliviadb-test-{}", random_hex(6)));
             std::fs::create_dir_all(&dir).map_err(|e| io("temporary directory", e))?;
@@ -771,7 +772,8 @@ pub struct OliviaDbServer {
     name: String,
     port_range: (u16, u16),
     principal: String,
-    profiles: Vec<String>,
+    scopes: Vec<String>,
+    ready_timeout: Duration,
     key: String,
     dir: Option<PathBuf>,
     child: Option<std::process::Child>,
@@ -788,7 +790,8 @@ impl OliviaDbServer {
             name: "oliviadb-test".into(),
             port_range: (20000, 29999),
             principal: "tester".into(),
-            profiles: vec!["read".into(), "memory".into()],
+            scopes: vec!["read".into(), "write".into()],
+            ready_timeout: Duration::from_secs(20),
             key: format!("olv-test-{}", random_hex(18)),
             dir: None,
             child: None,
@@ -831,6 +834,18 @@ impl OliviaDbServer {
         self
     }
 
+    /// The scopes of the key (default `read` and `write`; also `admin`).
+    pub fn scopes(mut self, scopes: &[&str]) -> Self {
+        self.scopes = scopes.iter().map(|s| s.to_string()).collect();
+        self
+    }
+
+    /// How long [`start`](Self::start) waits for both ports (default 20 s).
+    pub fn ready_timeout(mut self, d: Duration) -> Self {
+        self.ready_timeout = d;
+        self
+    }
+
     /// The configuration file: the ephemeral store, one key (as a digest) of the tenant `test`.
     pub fn config_json(&self) -> serde_json::Value {
         let mut cfg = serde_json::json!({
@@ -843,7 +858,7 @@ impl OliviaDbServer {
                 "sha256": sha256_hex(self.key.as_bytes()),
                 "tenant": "test",
                 "principal": self.principal,
-                "profiles": self.profiles,
+                "scopes": self.scopes,
                 "attrs": {},
             }],
         });
@@ -930,7 +945,7 @@ impl OliviaDbServer {
             .spawn()
             .map_err(|e| sio("the server binary", format!("{}: {e}", self.binary.display())))?;
         self.child = Some(child);
-        let end = Instant::now() + Duration::from_secs(20);
+        let end = Instant::now() + self.ready_timeout;
         let log_text = || std::fs::read_to_string(dir.join("server.log")).unwrap_or_else(|_| "(no log)".into());
         loop {
             if let Some(st) = self.child.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
@@ -938,12 +953,12 @@ impl OliviaDbServer {
             }
             if port_open(self.http_port) && port_open(self.native_port) {
                 if !log_text().contains("EPHEMERAL mode") {
-                    return Err(sio("start", format!("the server did not start in its ephemeral mode (it needs OliviaDB 0.5.0 or newer):\n{}", log_text())));
+                    return Err(sio("start", format!("the server did not start in its ephemeral mode (it needs OliviaDB 0.6.0 or newer):\n{}", log_text())));
                 }
                 return Ok(());
             }
             if Instant::now() > end {
-                return Err(sio("start", format!("not listening after 20 s:\n{}", log_text())));
+                return Err(sio("start", format!("not listening after {} s:\n{}", self.ready_timeout.as_secs_f64(), log_text())));
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -1079,6 +1094,26 @@ mod tests {
         srv.stop();
         assert!(!dir.join("leftover").exists(), "SIGTERM ran the stub's clean-up");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The 0.6 names (core docs/identity-access.md): the key's scopes are `scopes` (read, write, admin); `profiles`
+    // and `memory` are deprecated aliases that the helpers no longer write (OliviaDB/oliviadb#571).
+    #[test]
+    fn the_servers_key_is_written_with_scopes_and_the_ready_wait_is_an_option() {
+        let cfg = OliviaDbServer::new("unused").config_json();
+        assert_eq!(cfg["api_keys"][0]["scopes"], serde_json::json!(["read", "write"]));
+        assert!(cfg["api_keys"][0].get("profiles").is_none());
+        let cfg = OliviaDbServer::new("unused").scopes(&["read"]).config_json();
+        assert_eq!(cfg["api_keys"][0]["scopes"], serde_json::json!(["read"]));
+        assert_eq!(OliviaDbServer::new("unused").ready_timeout, Duration::from_secs(20));
+        assert_eq!(OliviaDbServer::new("unused").ready_timeout(Duration::from_secs(90)).ready_timeout, Duration::from_secs(90));
+        let mut db = OliviaDbContainer::new("img");
+        db.add_key("a").unwrap();
+        db.add_key_with("b", &[], &["read", "write", "admin"]).unwrap();
+        let keys = db.config_json()["api_keys"].clone();
+        assert_eq!(keys[0]["scopes"], serde_json::json!(["read", "write"]));
+        assert_eq!(keys[1]["scopes"], serde_json::json!(["read", "write", "admin"]));
+        assert!(keys[0].get("profiles").is_none());
     }
 
     #[test]

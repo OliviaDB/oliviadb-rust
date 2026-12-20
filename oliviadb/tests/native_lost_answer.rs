@@ -57,6 +57,10 @@ fn a_keyed_transaction_whose_answer_was_lost_is_an_unknown_outcome_when_the_rese
     let body = json!({"idempotency_key": "pay-1", "ops": [{"op": "insert", "path": "Note/N1", "fields": {"text": "x"}}]});
     let e = n.txn(&body).unwrap_err();
     assert!(matches!(e, Error::Io(_)) && e.outcome_unknown(), "{e:?}");
+    // The message names each cause once (the owner's re-check of 659: the prefix was repeated).
+    let m = e.to_string();
+    assert_eq!(m.matches("connection failed after sending").count(), 1, "{m}");
+    assert_eq!(m.matches("not sent").count(), 0, "{m}");
 }
 
 #[test]

@@ -282,6 +282,36 @@ impl Client {
         v["deleted"].as_u64().ok_or_else(|| Error::Decode(format!("state_delete: {v}")))
     }
 
+    /// Delete every document of this namespace and of no other (`state_delete` with no key
+    /// also deletes the namespaces below it): one request and all or nothing on a 0.6.4
+    /// server (`state_delete` with `all`); the number deleted. A server that refuses the
+    /// argument (422, `unknown argument`) gets one request per document instead, which is not
+    /// atomic (OliviaDB/oliviadb#538).
+    pub fn state_clear(&self, namespace: &[&str]) -> Result<u64> {
+        match self.post::<Value>("/v1/state/delete", json!({"namespace": namespace, "all": true}), false) {
+            Ok(v) => return v["deleted"].as_u64().ok_or_else(|| Error::Decode(format!("state_clear: {v}"))),
+            Err(e) if e.status() == Some(422) && e.problem().is_some_and(|p| p.detail.contains("unknown argument")) => {}
+            Err(e) => return Err(e),
+        }
+        let mut keys = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let p = self.state_list_page(namespace, after.as_deref(), Some(1000), false)?;
+            for d in &p.items {
+                keys.push(d["key"].as_str().ok_or_else(|| Error::Decode(format!("state_clear: no key in {d}")))?.to_string());
+            }
+            match p.next {
+                Some(n) => after = Some(n),
+                None => break,
+            }
+        }
+        let mut n = 0;
+        for k in &keys {
+            n += self.state_delete(namespace, Some(k))?;
+        }
+        Ok(n)
+    }
+
     /// Documents of a namespace in key order.
     pub fn state_list(&self, namespace: &[&str], after: Option<&str>, limit: Option<u32>, reverse: bool) -> Result<Vec<Value>> {
         let v: Value = self.post(

@@ -1754,7 +1754,13 @@ impl Native {
                 // A transaction under an idempotency key is sent again under its key, but its first copy
                 // was sent and got no answer: if the new connection cannot be made, or the second copy
                 // fails to connect, the outcome is unknown, not "not done" (OliviaDB/oliviadb#659).
-                let lost = |second: Error| Error::io(format!("{e}; the first copy got no answer and sending it again failed: {second}"));
+                // The causes, not the displays: Display of an `Io` or `Connect` carries its own prefix, which
+                // the `Io` made here adds again.
+                let cause = |x: &Error| match x {
+                    Error::Io(c) | Error::Connect(c) => c.to_string(),
+                    o => o.to_string(),
+                };
+                let lost = |second: Error| Error::io(format!("{}; the first copy got no answer and sending it again failed: {}", cause(&e), cause(&second)));
                 let first_sent = keyed && matches!(e, Error::Io(_));
                 let h2 = match self.replace(&h) {
                     Ok(h2) => h2,
