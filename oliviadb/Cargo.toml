@@ -43,7 +43,7 @@ opentelemetry = ["dep:opentelemetry"]
 testing = []
 
 [dependencies]
-oliviadb-derive = { version = "0.6.5", path = "../oliviadb-derive", optional = true }
+oliviadb-derive = { version = "0.6.6", path = "../oliviadb-derive", optional = true }
 tokio = { version = "1", optional = true, default-features = false, features = ["rt", "sync", "net", "io-util", "time", "macros"] }
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
 opentelemetry = { version = "0.33", optional = true, default-features = false, features = ["trace"] }
