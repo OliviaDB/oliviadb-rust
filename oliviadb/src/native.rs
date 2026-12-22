@@ -105,7 +105,7 @@ impl<'a> Rd<'a> {
         Err(Error::Decode("a varint longer than 10 bytes".into()))
     }
     fn lp(&mut self) -> Result<&'a [u8]> {
-        let n = self.varint()? as usize;
+        let n = usize::try_from(self.varint()?).map_err(|_| short())?;
         self.take(n)
     }
     fn str(&mut self) -> Result<&'a str> {
@@ -169,7 +169,9 @@ fn parse_type(t: &str) -> Result<Type> {
     } else if let Some(n) = t.strip_prefix("bytes(").and_then(|x| x.strip_suffix(')')) {
         Type::Bytes(n.parse().map_err(|_| bad())?)
     } else if let Some(s) = t.strip_prefix("decimal(").and_then(|x| x.strip_suffix(')')) {
-        Type::Decimal { scale: s.split(',').nth(1).unwrap_or("0").trim().parse().map_err(|_| bad())? }
+        // Spec native-protocol.md section 5 encodes field scale as u8.
+        let scale: u8 = s.split(',').nth(1).unwrap_or("0").trim().parse().map_err(|_| bad())?;
+        Type::Decimal { scale: u32::from(scale) }
     } else if t.starts_with("int") {
         Type::Int { signed: true }
     } else if t.starts_with("uint") {
@@ -264,8 +266,8 @@ fn read_field_raw(r: &mut Rd) -> Result<Field> {
         type_text: r.str()?.to_string(),
         ty: Type::Bool,
         tail: r.u8()? == 1,
-        offset: r.varint()? as usize,
-        length: r.varint()? as usize,
+        offset: usize::try_from(r.varint()?).map_err(|_| Error::Decode("a field offset that overflows".into()))?,
+        length: usize::try_from(r.varint()?).map_err(|_| Error::Decode("a field length that overflows".into()))?,
         scale: r.u8()? as u32,
         shown: r.u8()?,
         case: None,
@@ -292,7 +294,7 @@ fn describe(body: &[u8]) -> Result<(u64, Desc)> {
         }
         key.push((n, t, desc));
     }
-    let fixed = r.varint()? as usize;
+    let fixed = usize::try_from(r.varint()?).map_err(|_| Error::Decode("a fixed length that overflows".into()))?;
     let mut fields = vec![];
     for _ in 0..r.varint()? {
         fields.push(read_field(&mut r)?);
@@ -320,7 +322,14 @@ fn describe(body: &[u8]) -> Result<(u64, Desc)> {
     // fields ends after `children`.
     if !r.at_end() {
         for _ in 0..r.varint()? {
-            let (number, byte, bit) = (r.varint()? as u32, r.varint()? as usize, r.u8()?);
+            let number = r.varint()? as u32;
+            let byte = usize::try_from(r.varint()?).map_err(|_| Error::Decode("a presence offset that overflows".into()))?;
+            let bit = r.u8()?;
+            // Spec native-protocol.md section 5 and schema.md 4.1 ("Presence bytes"): bit is
+            // i mod 8 (0..8). A bit outside a byte is a malformed descriptor.
+            if bit >= 8 {
+                return Err(Error::Decode(format!("presence bit {bit} outside 0..8")));
+            }
             if let Some(f) = fields.iter_mut().find(|f| f.number == number) {
                 f.presence = Some((byte, bit));
             }
@@ -351,16 +360,16 @@ fn packed(b: &[u8]) -> Option<i128> {
         if hi > 9 {
             return None;
         }
-        v = v * 10 + hi as i128;
+        v = v.checked_mul(10)?.checked_add(i128::from(hi))?;
         if i + 1 < b.len() {
             if lo > 9 {
                 return None;
             }
-            v = v * 10 + lo as i128;
+            v = v.checked_mul(10)?.checked_add(i128::from(lo))?;
         } else {
             return match lo {
                 0xC | 0xF | 0xA | 0xE => Some(v),
-                0xD | 0xB => Some(-v),
+                0xD | 0xB => v.checked_neg(),
                 _ => None,
             };
         }
@@ -386,7 +395,7 @@ pub fn decimal_text(unscaled: i128, scale: u32) -> String {
 }
 
 fn civil(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
+    let z = i128::from(z) + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -394,7 +403,7 @@ fn civil(z: i64) -> (i64, u32, u32) {
     let mp = (5 * doy + 2) / 153;
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
+    ((yoe + era * 400 + i128::from(m <= 2)) as i64, m, d)
 }
 
 /// `YYYY-MM-DD` of days since 1970-01-01.
@@ -458,21 +467,22 @@ impl<'a> Node<'a> {
     /// range where the strings before it leave it in `data`.
     fn span(&self, off: usize, len: usize) -> Option<&'a [u8]> {
         if self.trim.is_empty() {
-            return self.data.get(off..off + len);
+            return self.data.get(off..off.checked_add(len)?);
         }
         if let Some(&(_, _, wo, k)) = self.trim.iter().find(|t| t.0 == off && t.1 == len) {
-            return self.data.get(wo..wo + k);
+            return self.data.get(wo..wo.checked_add(k)?);
         }
         let at = self.wire_at(off)?;
-        self.data.get(at..at + len)
+        self.data.get(at..at.checked_add(len)?)
     }
 
     /// The offset in `data` of a layout offset outside the fixed strings.
     fn wire_at(&self, off: usize) -> Option<usize> {
         let mut at = off;
         for &(lo, n, wo, k) in &self.trim {
-            if lo + n <= off {
-                at = off - (lo + n) + wo + k;
+            let lo_end = lo.checked_add(n)?;
+            if lo_end <= off {
+                at = (off - lo_end).checked_add(wo)?.checked_add(k)?;
             } else if lo < off {
                 return None;
             }
@@ -514,7 +524,7 @@ impl<'a> Node<'a> {
 
     /// An optional field without a value in this node.
     fn absent(&self, f: &Field) -> bool {
-        f.presence.is_some_and(|(byte, bit)| self.span(byte, 1).is_none_or(|b| b[0] >> bit & 1 == 0))
+        f.presence.is_some_and(|(byte, bit)| self.span(byte, 1).is_none_or(|b| b[0].checked_shr(u32::from(bit)).is_none_or(|v| v & 1 == 0)))
     }
 
     fn bytes_of(&self, f: &Field) -> Option<&'a [u8]> {
@@ -733,13 +743,25 @@ fn key_part(b: &[u8], p: &mut usize, t: &Type, desc: bool) -> Result<KeyValue> {
         Type::Int { .. } | Type::Decimal { .. } | Type::Date | Type::Timestamp => {
             let h = byte(*p)?;
             let n = if h >= 0x80 { (h - 0x80) as usize } else { (0x80 - h) as usize };
+            // Spec path-keys.md (format 2, "Part encodings"): signed/unsigned integers up to
+            // 128 bits encode in at most 16 bytes.
+            if n > 16 {
+                return Err(Error::Decode(format!("an integer key part of {n} bytes (at most 16)")));
+            }
             let mut m = 0u128;
             for i in 0..n {
                 let x = byte(*p + 1 + i)?;
                 m = (m << 8) | if h >= 0x80 { x } else { !x } as u128;
             }
             *p += 1 + n;
-            Ok(KeyValue::Int(if h >= 0x80 { m as i128 } else { -(m as i128) }))
+            let v = if h >= 0x80 {
+                i128::try_from(m).map_err(|_| Error::Decode("an integer key part outside i128".into()))?
+            } else if m == i128::MIN.unsigned_abs() {
+                i128::MIN
+            } else {
+                -i128::try_from(m).map_err(|_| Error::Decode("an integer key part outside i128".into()))?
+            };
+            Ok(KeyValue::Int(v))
         }
         Type::Float64 => {
             let mut a = [0u8; 8];
@@ -756,8 +778,11 @@ fn key_part(b: &[u8], p: &mut usize, t: &Type, desc: bool) -> Result<KeyValue> {
             Ok(KeyValue::Bool(x != 0))
         }
         Type::Bytes(n) => {
+            if *n > b.len().saturating_sub(*p) {
+                return Err(bad());
+            }
             let v = (0..*n).map(|i| byte(*p + i)).collect::<Result<Vec<_>>>()?;
-            *p += n;
+            *p += *n;
             Ok(KeyValue::Bytes(v))
         }
         Type::String | Type::Text | Type::Enum(_) => {
@@ -789,7 +814,7 @@ fn node<'a>(r: &mut Rd<'a>, descs: &Descs) -> Result<std::result::Result<Node<'a
         return Ok(Err((r.str()?, r.str()?)));
     }
     let desc = descs.get(&id).cloned().ok_or_else(|| Error::Decode(format!("descriptor {id} not held (protocol error P10)")))?;
-    let depth = r.varint()? as usize;
+    let depth = usize::try_from(r.varint()?).map_err(|_| Error::Decode("a node depth that overflows".into()))?;
     let key = r.lp()?;
     let data = r.lp()?;
     let trim = trimmed(&desc, data)?;
@@ -824,13 +849,13 @@ fn trimmed(desc: &Desc, data: &[u8]) -> Result<Vec<(usize, usize, usize, usize)>
         if off < end || off.checked_add(n).is_none() {
             return Err(bad("fixed strings that overlap"));
         }
-        p += off - end;
-        let mut k = 0usize;
+        p = p.checked_add(off - end).ok_or_else(|| bad("a fixed string offset that overflows"))?;
+        let mut k = 0u64;
         let mut i = 0;
         loop {
             let x = *data.get(p).ok_or_else(|| bad("a value that ends before a fixed string"))?;
             p += 1;
-            k |= ((x & 0x7F) as usize) << (7 * i);
+            k |= u64::from(x & 0x7F) << (7 * i);
             i += 1;
             if x & 0x80 == 0 {
                 break;
@@ -839,17 +864,19 @@ fn trimmed(desc: &Desc, data: &[u8]) -> Result<Vec<(usize, usize, usize, usize)>
                 return Err(bad("a varint longer than 10 bytes"));
             }
         }
+        let k = usize::try_from(k).map_err(|_| bad("a trimmed length above the field's"))?;
         if k > n {
             return Err(bad("a trimmed length above the field's"));
         }
-        if p + k > data.len() {
+        let next_p = p.checked_add(k).ok_or_else(|| bad("a value that ends inside a fixed string"))?;
+        if next_p > data.len() {
             return Err(bad("a value that ends inside a fixed string"));
         }
         out.push((off, n, p, k));
-        p += k;
+        p = next_p;
         end = off + n;
     }
-    if data.len() < p + desc.fixed.saturating_sub(end) {
+    if p.checked_add(desc.fixed.saturating_sub(end)).is_none_or(|need| data.len() < need) {
         return Err(bad("a value that ends inside the fixed area"));
     }
     Ok(out)
@@ -2598,8 +2625,9 @@ fn read_frame(rd: &mut dyn Read, buf: &mut Vec<u8>) -> std::io::Result<Option<(u
             if len < 6 {
                 return Err(std::io::Error::other("a frame shorter than its header"));
             }
-            if buf.len() >= 4 + len {
-                let f: Vec<u8> = buf.drain(..4 + len).collect();
+            let total = 4usize.checked_add(len).ok_or_else(|| std::io::Error::other("a frame length that overflows"))?;
+            if buf.len() >= total {
+                let f: Vec<u8> = buf.drain(..total).collect();
                 return Ok(Some((f[4], f[5], f[6..].to_vec())));
             }
         }
@@ -2993,5 +3021,127 @@ mod tests {
         let name = node.desc().field("name").unwrap();
         assert_eq!(node.str(&name), Some("Ann"));
         assert_eq!(node.key_parts().unwrap().len(), 1);
+    }
+
+    /// Malformed DESCRIBE and ROWS frames must return an error, never panic:
+    /// - presence bit >= 8 (spec native-protocol.md section 5, schema.md 4.1: bit in 0..8)
+    /// - field offset + length or presence offset + 1 overflowing usize
+    /// - fixed-string trimmed offsets / lengths / fixed_len overflowing usize
+    /// - packed decimal wider than i128, decimal scale outside u8
+    /// - extreme date days (i64::MAX) in civil()
+    /// - format-2 key parts: integer > 16 bytes, negative i128::MIN, huge bytes(n)
+    #[test]
+    fn malformed_frames_are_errors_never_panics() {
+        let mut seed = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../fuzz/seeds/frames/describe-rows")).unwrap();
+        let n = u16::from_be_bytes([seed[1], seed[2]]) as usize;
+        let desc_body = seed[3..3 + n].to_vec();
+        let rows_chunk = seed[3 + n..].to_vec();
+
+        // 1. Presence bit >= 8 (reproduces the shift-right overflow at absent()).
+        let mut bad_presence = desc_body.clone();
+        put_varint(&mut bad_presence, 1); // 1 presence entry
+        put_varint(&mut bad_presence, 1); // field number 1
+        put_varint(&mut bad_presence, 0); // byte offset 0
+        bad_presence.push(8); // bit 8 (invalid; valid bits are 0..8)
+        assert!(describe(&bad_presence).is_err(), "presence bit >= 8 must be rejected");
+        let mut input = vec![0u8];
+        input.extend_from_slice(&(bad_presence.len() as u16).to_be_bytes());
+        input.extend_from_slice(&bad_presence);
+        input.extend_from_slice(&rows_chunk);
+        fuzz_frames(&input);
+
+        // Even if a Field carries bit >= 8 directly, absent() must not panic.
+        let mut f_bad_bit = field(1, Type::Int { signed: true }, false, 0, 1, 1);
+        f_bad_bit.presence = Some((0, 8));
+        let desc_min = Arc::new(Desc {
+            layout: String::new(),
+            type_path: "A".into(),
+            bucket: 0,
+            ordinal: false,
+            key: vec![],
+            fixed: 1,
+            strs: vec![],
+            fields: vec![f_bad_bit.clone()],
+            defaults: vec![],
+            children: HashMap::new(),
+        });
+        let n_min = Node { desc: desc_min, depth: 0, key: &[], data: &[0xff], trim: vec![], masks: vec![], lists: None, hit: None, parent: None, score: None };
+        assert!(n_min.absent(&f_bad_bit));
+
+        // 2. Field offset + length overflow and string(0) wire_at(usize::MAX) overflow.
+        let mut f_ovf = field(1, Type::Int { signed: true }, false, usize::MAX, 1, 1);
+        f_ovf.presence = Some((usize::MAX, 0));
+        let desc_ovf = Arc::new(Desc {
+            layout: String::new(),
+            type_path: "A".into(),
+            bucket: 0,
+            ordinal: false,
+            key: vec![],
+            fixed: 0,
+            strs: vec![(0, 0)],
+            fields: vec![field(2, Type::String, false, 0, 0, 1), f_ovf.clone()],
+            defaults: vec![],
+            children: HashMap::new(),
+        });
+        let trim = trimmed(&desc_ovf, &[0]).unwrap();
+        let n_ovf = Node { desc: desc_ovf, depth: 0, key: &[], data: &[0], trim, masks: vec![], lists: None, hit: None, parent: None, score: None };
+        assert_eq!(n_ovf.span(usize::MAX, 1), None);
+        assert_eq!(n_ovf.int(&f_ovf), None);
+
+        // 3. trimmed() overflows: string(0) followed by offset usize::MAX, and fixed = usize::MAX.
+        let desc_trim_ovf = Desc {
+            layout: String::new(),
+            type_path: "A".into(),
+            bucket: 0,
+            ordinal: false,
+            key: vec![],
+            fixed: usize::MAX,
+            strs: vec![(0, 0), (usize::MAX, 0)],
+            fields: vec![],
+            defaults: vec![],
+            children: HashMap::new(),
+        };
+        assert!(trimmed(&desc_trim_ovf, &[0, 0]).is_err());
+
+        let desc_fixed_ovf = Desc {
+            layout: String::new(),
+            type_path: "A".into(),
+            bucket: 0,
+            ordinal: false,
+            key: vec![],
+            fixed: usize::MAX,
+            strs: vec![(0, 0)],
+            fields: vec![],
+            defaults: vec![],
+            children: HashMap::new(),
+        };
+        assert!(trimmed(&desc_fixed_ovf, &[0]).is_err());
+
+        // 4. packed() with > 38 digits (overflows i128) and decimal with huge scale.
+        let mut huge_packed = vec![0x99; 20];
+        huge_packed.push(0x9C);
+        assert_eq!(packed(&huge_packed), None);
+        assert!(parse_type("decimal(18,4294967295)").is_err());
+
+        // 5. Extreme date value (i64::MAX) in civil() / date_text().
+        let _ = date_text(i64::MAX);
+        let _ = date_text(i64::MIN);
+
+        // 6. Format-2 key_part edge cases: negative i128::MIN, integer > 16 bytes, huge bytes(n).
+        let mut p = 0;
+        let mut neg_min = vec![0x70]; // 0x80 - 16
+        neg_min.push(!0x80);
+        neg_min.extend_from_slice(&[!0x00; 15]);
+        assert_eq!(key_part(&neg_min, &mut p, &Type::Int { signed: true }, false).unwrap(), KeyValue::Int(i128::MIN));
+
+        let mut p = 0;
+        let too_wide = vec![0x91; 20]; // 0x80 + 17 bytes
+        assert!(key_part(&too_wide, &mut p, &Type::Int { signed: true }, false).is_err());
+
+        let mut p = 0;
+        assert!(key_part(&[], &mut p, &Type::Bytes(usize::MAX), false).is_err());
+
+        // Keep seed used so clippy is happy.
+        seed.clear();
     }
 }

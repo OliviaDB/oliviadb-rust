@@ -7,6 +7,12 @@ server releases).
 
 ## [Unreleased]
 
+## [0.6.7] - 2026-12-22
+
+### Fixed
+
+- Native protocol frame decoding rejects malformed descriptors and field/key encodings (including out-of-range presence bit positions, overflowing field or fixed-string offsets, over-wide packed decimals and format-2 integer keys, and out-of-range decimal scales) as `Error::Decode` or `None` instead of arithmetic or shift overflow.
+
 ## [0.6.6] - 2026-12-22
 
 No functional change. Released with the 0.6.6 server, whose `oliviadb codegen` and documentation name client version

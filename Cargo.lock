@@ -335,7 +335,7 @@ dependencies = [
 
 [[package]]
 name = "oliviadb"
-version = "0.6.6"
+version = "0.6.7"
 dependencies = [
  "futures-core",
  "num-bigint",
@@ -356,7 +356,7 @@ dependencies = [
 
 [[package]]
 name = "oliviadb-derive"
-version = "0.6.6"
+version = "0.6.7"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "oliviadb-dli"
-version = "0.6.6"
+version = "0.6.7"
 dependencies = [
  "libloading",
  "serde_json",

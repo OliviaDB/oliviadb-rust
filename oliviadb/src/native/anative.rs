@@ -155,8 +155,9 @@ async fn read_frame_async<R: AsyncRead + Unpin>(rd: &mut R, buf: &mut Vec<u8>) -
             if len < 6 {
                 return Err(std::io::Error::other("a frame shorter than its header"));
             }
-            if buf.len() >= 4 + len {
-                let f: Vec<u8> = buf.drain(..4 + len).collect();
+            let total = 4usize.checked_add(len).ok_or_else(|| std::io::Error::other("a frame length that overflows"))?;
+            if buf.len() >= total {
+                let f: Vec<u8> = buf.drain(..total).collect();
                 return Ok(Some((f[4], f[5], f[6..].to_vec())));
             }
         }
