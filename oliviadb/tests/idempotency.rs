@@ -44,6 +44,17 @@ fn the_key_is_in_the_body_the_request_may_be_sent_again_and_replayed_is_read() {
     assert_eq!(body["ops"][0]["op"], "delete");
 }
 
+/// spec schema.md 6.4: a repeat after an erasure is a success without values; operations and
+/// paths stay.
+#[test]
+fn a_replay_after_an_erasure_is_a_success_without_values() {
+    let (db, t) =
+        db(r#"{"version":8,"results":[{"op":"delete","path":"Note/N1"}],"replayed":true,"erased":true,"results_omitted":true,"request_compared":false}"#);
+    let w = db.txn_keyed("pay-1", |tx| tx.delete(NotePath)).unwrap();
+    assert_eq!((w.replayed, w.results_omitted, w.version.0), (Some(true), true, 8));
+    assert_eq!(t.calls.lock().unwrap().len(), 1, "it is not sent again");
+}
+
 #[test]
 fn without_a_key_there_is_no_member_no_resend_and_replayed_is_none() {
     let (db, t) = db(r#"{"version":8,"results":[{"op":"delete"}]}"#);

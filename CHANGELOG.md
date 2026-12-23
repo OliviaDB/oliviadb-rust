@@ -7,6 +7,20 @@ server releases).
 
 ## [Unreleased]
 
+## [0.6.9] - 2026-12-23
+
+Released with the server 0.6.9. The DL/I library that `oliviadb-dli` loads and the engine behind
+`oliviadb-embedded` are the 0.6.9 core: what it refuses and
+does differently is in the [core's notes](https://github.com/OliviaDB/oliviadb/blob/v0.6.9/CHANGELOG.md) and
+[upgrade notes](https://docs.olivia-db.com/latest/upgrade-0.6/). The client code changes only in the
+dependency below.
+
+### Fixed (fresh installs)
+
+- `ureq` is taken below 3.6. Since ureq 3.6.0 a fresh install of 0.6.8 also built `aws-lc-rs` (C
+  code), and rustls then had two crypto providers: a program's own `rustls::ClientConfig::builder()`
+  with `ring` alone panicked, unless the program installed a default provider.
+
 ## [0.6.8] - 2026-12-23
 
 ### Fixed (high availability behind one address)

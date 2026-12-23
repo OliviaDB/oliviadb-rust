@@ -43,7 +43,7 @@ opentelemetry = ["dep:opentelemetry"]
 testing = []
 
 [dependencies]
-oliviadb-derive = { version = "0.6.8", path = "../oliviadb-derive", optional = true }
+oliviadb-derive = { version = "0.6.9", path = "../oliviadb-derive", optional = true }
 tokio = { version = "1", optional = true, default-features = false, features = ["rt", "sync", "net", "io-util", "time", "macros"] }
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
 opentelemetry = { version = "0.33", optional = true, default-features = false, features = ["trace"] }
@@ -53,7 +53,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
 num-bigint = "0.4"
 num-traits = "0.2"
-ureq = { version = "3", optional = true, default-features = false, features = ["rustls"] }
+# Below 3.6: from 3.6.0 the feature "rustls" adds a second crypto provider (aws-lc-rs) to rustls.
+# From 3.5: `timeout_per_read`.
+ureq = { version = ">=3.5, <3.6", optional = true, default-features = false, features = ["rustls"] }
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-native-certs = { version = "0.8", optional = true }
 rustls-pki-types = { version = "1", optional = true, features = ["std"] }
