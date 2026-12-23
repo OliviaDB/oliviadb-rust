@@ -3,6 +3,8 @@
 
 A release is a tag `vX.Y.Z` on `main`, the same version as the core release it goes with.
 
+This repository is tagged **first**, before the core: code that `oliviadb codegen` X.Y.Z writes names this version of the crate, so it must be on crates.io when the server arrives. The workflow first waits for the `ci` run of that commit on `main` (job `ci-green`) and publishes nothing if it did not succeed.
+
 1. `./check.sh` green on `main` against the core release it goes with (`OLIVIADB_CORE`; the
    DL/I tests take `liboliviadb_dli` from it, `tools/dli-lib.sh`).
 2. Set the version to X.Y.Z (`version` in `Cargo.toml` `[workspace.package]`) and move the `[Unreleased]` section of `CHANGELOG.md`

@@ -68,6 +68,7 @@ fn generated_client_on_this_sdk() {
     .unwrap();
     std::fs::copy(here.join("tests/generated/sdk_main.rs"), dir.join("runner/src/main.rs")).unwrap();
     std::fs::copy(here.join("tests/generated/async_load.rs"), dir.join("runner/src/bin/async_load.rs")).unwrap();
+    std::fs::copy(here.join("tests/generated/node_origin.rs"), dir.join("runner/src/bin/node_origin.rs")).unwrap();
     std::fs::copy(here.join("tests/generated/readme_examples.rs"), dir.join("runner/src/bin/readme_examples.rs")).unwrap();
     std::fs::copy(here.join("tests/generated/bad_patch.rs"), dir.join("runner/src/bin/bad.rs")).unwrap();
     std::fs::copy(here.join("tests/generated/bad_put.rs"), dir.join("runner/src/bin/bad_put.rs")).unwrap();
@@ -98,6 +99,17 @@ fn generated_client_on_this_sdk() {
         .output()
         .unwrap();
     ok(&o, "the generated client's program");
+    // OliviaDB/oliviadb#557: a model whose key was changed is not written to the record of its path.
+    ok(&cargo(&r, &target, &["clippy", "--bin", "node_origin", "--", "-D", "warnings"]), "cargo clippy (node origin)");
+    ok(&cargo(&r, &target, &["build", "--bin", "node_origin"]), "cargo build (node origin)");
+    let o = Command::new(target.join("debug/node_origin"))
+        .env("OLIVIADB_URL", env("OLIVIADB_SERVER_URL").unwrap())
+        .env("OLIVIADB_KEY", env("OLIVIADB_API_KEY").unwrap())
+        .env("OLIVIADB_CA_FILE", env("OLIVIADB_CA_FILE").unwrap_or_default())
+        .env("OLIVIADB_TAG", &tag)
+        .output()
+        .unwrap();
+    ok(&o, "the node origin program");
     // The README's examples of the 0.6 reads, writes and refusals (as_of_time, txn_keyed, desc, group_by,
     // Refusal, Guards, the start of a change stream), on the live server over HTTP and native.
     ok(&cargo(&r, &target, &["clippy", "--bin", "readme_examples", "--", "-D", "warnings"]), "cargo clippy (README examples)");

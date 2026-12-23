@@ -8,7 +8,7 @@
 //! processed the record, and drops a change record whose `key` it has seen.
 
 use crate::client::{Client, Req};
-use crate::error::{Error, Result};
+use crate::error::{Error, Problem, Result};
 use crate::sse::{Event, Lines, Parser};
 use crate::typed::{enc, Changes, Query};
 use serde::Deserialize;
@@ -200,6 +200,19 @@ impl Iterator for EventStream {
                     // A resumed stream says it again; the start is the first one's.
                     continue;
                 }
+                if e.kind == "error" {
+                    // The server ends the stream with its problem (a drain at SIGTERM, a lost
+                    // credential): it is not a change. A retryable one is resumed like a dropped
+                    // connection, after the last event.
+                    self.reader = None;
+                    self.pending.clear();
+                    let status = e.json::<Value>().ok().and_then(|v| v["status"].as_u64()).unwrap_or(503);
+                    let error = Error::Api(Problem::from_response(status as u16, &e.data));
+                    if error.retryable() {
+                        continue;
+                    }
+                    return Some(Err(error));
+                }
                 self.reconnects = 0;
                 return Some(Ok(e));
             }
@@ -210,7 +223,8 @@ impl Iterator for EventStream {
                 }
                 // A fresh connection: what was buffered of the old one is not an event.
                 self.lines = Lines::default();
-                let last = self.parser.last_id().map(String::from);
+                // Before the first event, the start the server fixed: not a later "now".
+                let last = self.parser.last_id().map(String::from).or_else(|| self.start.clone().filter(|p| !p.is_empty()));
                 self.parser = Parser::new(last.clone());
                 match self.client.open_stream(&self.path, last.as_deref()) {
                     Ok(r) => self.reader = Some(r),

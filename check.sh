@@ -44,5 +44,7 @@ step rustfmt
 cargo fmt --check
 step licences
 python3 tools/licenses.py
+step "crates carry LICENSE and NOTICE"
+python3 tools/check-crate-files.py
 echo
 echo "check.sh: all checks passed"

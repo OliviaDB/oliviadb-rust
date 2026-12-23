@@ -19,6 +19,7 @@ use crate::typed::Transport;
 use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::RwLock;
 use std::time::Duration;
 
 /// A client of one OliviaDB installation (one server, or every node of an HA pair).
@@ -51,8 +52,9 @@ struct Inner {
     traceparent: Option<Traceparent>,
     on_request: Option<RequestHook>,
     on_retry: Option<RetryHook>,
-    agent: ureq::Agent,
-    stream_agent: ureq::Agent,
+    /// Replaced when a node does not serve: see [`Client::leave`].
+    agent: RwLock<ureq::Agent>,
+    stream_agent: RwLock<ureq::Agent>,
     warned_429: std::sync::atomic::AtomicBool,
 }
 
@@ -221,8 +223,8 @@ impl Builder {
                 traceparent: self.traceparent,
                 on_request: self.on_request,
                 on_retry: self.on_retry,
-                agent,
-                stream_agent,
+                agent: RwLock::new(agent),
+                stream_agent: RwLock::new(stream_agent),
                 warned_429: std::sync::atomic::AtomicBool::new(false),
             }),
         })
@@ -250,6 +252,43 @@ impl<'a> Req<'a> {
     }
 }
 
+/// The `POST` routes of the network API that only read (the API description's other `POST`
+/// routes change something; `tests/failover.rs` checks every one of the server's against this
+/// list). A recall records only what its pack held, so a repeated one is harmless.
+const READ_POSTS: &[&str] = &[
+    "/v1/admin/subjects/export",
+    "/v1/aggregates:batch-get",
+    "/v1/aggregates:batchGet",
+    "/v1/data/recall",
+    "/v1/memory/episodes/list",
+    "/v1/memory/expand",
+    "/v1/memory/export",
+    "/v1/memory/facts/list",
+    "/v1/memory/query",
+    "/v1/memory/read",
+    "/v1/memory/recall",
+    "/v1/memory/search",
+    "/v1/state/get",
+    "/v1/state/get_many",
+    "/v1/state/list",
+    "/v1/state/namespaces",
+    "/v1/state/search",
+];
+
+/// Whether a request cannot change anything, so that one whose answer was lost is sent again.
+#[doc(hidden)]
+pub fn is_read(method: &str, path: &str) -> bool {
+    let p = path.split('?').next().unwrap_or(path);
+    method == "GET" || (method == "POST" && (READ_POSTS.contains(&p) || p.starts_with("/v1/search/") || p.starts_with("/v1/vector-search/")))
+}
+
+/// A read that got no answer from any try: nothing was done, and it can be asked again.
+fn read_lost(r: &Req, e: &Error) -> Error {
+    let p = serde_json::json!({"type": "https://olivia-db.com/problems/unavailable", "title": "unavailable", "status": 503,
+        "detail": format!("{} {}: no answer ({e})", r.method, r.path), "retryable": true});
+    Error::Api(Problem::from_response(503, &p.to_string()))
+}
+
 /// The wait an answer asks for, in seconds: `retry-after-ms`, the exact wait of a 429 (its
 /// `Retry-After` is whole seconds, at least 1), else `Retry-After` (OliviaDB/oliviadb#319).
 /// The flag says that the wait is the exact one: it is not made longer by the rounds of retries.
@@ -275,6 +314,10 @@ enum Try<R> {
     Done(u16, R),
     /// A retryable answer: its status, body, `Retry-After` seconds and named primary.
     Again(u16, String, Option<(f64, bool)>, Option<String>),
+}
+
+fn agent_of(a: &RwLock<ureq::Agent>) -> ureq::Agent {
+    a.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Bodies above this size are sent after the server's `100 Continue` (or its refusal).
@@ -360,6 +403,20 @@ impl Client {
         resp.map_err(classify)
     }
 
+    /// Drops the kept connections when a node does not serve at all (a standby, or one shutting
+    /// down): behind one address for several nodes a kept connection stays with the node that
+    /// refused. A new agent has none.
+    fn leave(&self, p: &Problem) {
+        let kind = p.kind.rsplit('/').next().unwrap_or("");
+        if p.status != 503 || !p.retryable || !matches!(kind, "unavailable" | "shutting-down") {
+            return;
+        }
+        for agent in [&self.inner.agent, &self.inner.stream_agent] {
+            let new = ureq::Agent::new_with_config(agent_of(agent).config().clone());
+            *agent.write().unwrap_or_else(|e| e.into_inner()) = new;
+        }
+    }
+
     /// The retry loop around `once`, which sends to a node and gives the status and the
     /// result of a non-retryable answer.
     fn with_retries<R>(&self, r: &Req, mut once: impl FnMut(&str) -> Result<Try<R>>) -> Result<(u16, R)> {
@@ -393,7 +450,9 @@ impl Client {
                 }
                 Err(e @ Error::Io(_)) if r.read => {
                     if spent(attempt) {
-                        return Err(e);
+                        // A read changed nothing: not an unknown outcome (OliviaDB/oliviadb#969).
+                        // A write sent again under its key stays one.
+                        return Err(if is_read(r.method, &r.path) { read_lost(r, &e) } else { e });
                     }
                     ((cur + 1) % n, (0.2, false), e)
                 }
@@ -439,12 +498,15 @@ impl Client {
 
     fn execute_with(&self, r: &Req, tp: Option<&str>) -> Result<(u16, String)> {
         self.with_retries(r, |node| {
-            let resp = self.request(&self.inner.agent, node, r, tp)?;
+            let resp = self.request(&agent_of(&self.inner.agent), node, r, tp)?;
             let status = resp.status().as_u16();
             let after = retry_after(resp.headers());
             let primary = resp.headers().get("oliviadb-primary").and_then(|v| v.to_str().ok()).map(String::from);
             let body =
                 resp.into_body().read_to_string().map_err(|e| if r.read { Error::io(e.to_string()) } else { Error::io(format!("reading the answer: {e}")) })?;
+            if status == 503 {
+                self.leave(&Problem::from_response(status, &body));
+            }
             if status >= 400 && Problem::from_response(status, &body).retryable {
                 let primary = primary.or_else(|| Problem::from_response(status, &body).primary().map(String::from));
                 return Ok(Try::Again(status, body, after, primary));
@@ -468,7 +530,7 @@ impl Client {
         }
         let tp = self.inner.traceparent.as_ref().and_then(Traceparent::get);
         let (_, reader) = self.with_retries(&r, |node| {
-            let resp = self.request(&self.inner.stream_agent, node, &r, tp.as_deref())?;
+            let resp = self.request(&agent_of(&self.inner.stream_agent), node, &r, tp.as_deref())?;
             let status = resp.status().as_u16();
             if (200..300).contains(&status) {
                 let reader: Box<dyn Read + Send> = Box::new(resp.into_body().into_reader());
@@ -478,6 +540,7 @@ impl Client {
             let primary = resp.headers().get("oliviadb-primary").and_then(|v| v.to_str().ok()).map(String::from);
             let body = resp.into_body().read_to_string().unwrap_or_default();
             let p = Problem::from_response(status, &body);
+            self.leave(&p);
             if p.retryable {
                 return Ok(Try::Again(status, body, after, primary.or(p.primary().map(String::from))));
             }
@@ -489,10 +552,10 @@ impl Client {
 
 impl Transport for Client {
     /// Generated clients send through this: retries and failover as for the client's
-    /// own calls (a GET is a read; any other method is sent again only when it was not
-    /// done).
+    /// own calls (a GET and a `POST` route that only reads are reads; any other request is
+    /// sent again only when it was not done).
     fn send(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, String)> {
-        let r = Req { method, path: path.to_string(), body: body.map(String::from), headers: vec![], read: method == "GET" };
+        let r = Req { method, path: path.to_string(), body: body.map(String::from), headers: vec![], read: is_read(method, path) };
         self.execute(&r)
     }
 

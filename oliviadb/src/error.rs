@@ -316,6 +316,15 @@ impl Cause {
     pub fn io_in(context: impl fmt::Display, e: std::io::Error) -> Cause {
         Cause { text: format!("{context}: {e}"), io: Some(e) }
     }
+    fn untrusted_certificate(&self) -> bool {
+        #[cfg(feature = "tls")]
+        {
+            let tls = self.io.as_ref().and_then(|e| e.get_ref()).and_then(|e| e.downcast_ref::<rustls::Error>());
+            matches!(tls, Some(rustls::Error::InvalidCertificate(_)))
+        }
+        #[cfg(not(feature = "tls"))]
+        false
+    }
     /// The `std::io::Error` behind this failure, when it was one.
     pub fn io_error(&self) -> Option<&std::io::Error> {
         self.io.as_ref()
@@ -495,11 +504,13 @@ impl Error {
     }
 
     /// Whether sending the same request again cannot apply it twice: a retryable answer
-    /// (429, 503, REMEMBER's 504) or a request that was not sent.
+    /// (429, 503, REMEMBER's 504) or a request that was not sent; not a connect refused because the
+    /// server's certificate is not trusted, which fails the same way the next time.
     pub fn retryable(&self) -> bool {
         match self {
             Error::Api(p) => p.retryable,
-            Error::Connect(_) | Error::Closed => true,
+            Error::Connect(c) => !c.untrusted_certificate(),
+            Error::Closed => true,
             Error::Io(_) | Error::Decode(_) | Error::Config(_) | Error::SchemaMismatch(_) => false,
         }
     }

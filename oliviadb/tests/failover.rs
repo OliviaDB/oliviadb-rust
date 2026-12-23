@@ -9,7 +9,7 @@
 //! * a 504 `outcome-unknown` (`retryable: false`) and every other answer are not resent;
 //! * the change stream resumes with `Last-Event-ID` (`id:` is the position).
 
-use oliviadb::{AggPath, Client, Error, Since, Version};
+use oliviadb::{AggPath, Client, Error, Since, Transport, Version};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -452,4 +452,114 @@ fn a_429_waits_the_exact_retry_after_ms() {
     assert_eq!(c.txn(&[]).unwrap().version, Version(3));
     assert_eq!(*waits.lock().unwrap(), [Duration::from_millis(30), Duration::from_millis(30)]);
     assert!(t0.elapsed() < Duration::from_millis(450), "slept the Retry-After second");
+}
+
+/// The `POST` routes of the API description that change something.
+const WRITES: &[&str] = &[
+    "/v1/admin/aggregates/erase",
+    "/v1/admin/aggregates:erase",
+    "/v1/admin/bulk/load",
+    "/v1/admin/confirmations/{nonce}",
+    "/v1/admin/memory/aliases",
+    "/v1/admin/memory/aliases/remove",
+    "/v1/admin/memory/index/purge",
+    "/v1/admin/reorg",
+    "/v1/admin/subjects/erase",
+    "/v1/admin/subjects:erase",
+    "/v1/aggregates/{path}",
+    "/v1/memory/attributes",
+    "/v1/memory/consolidate",
+    "/v1/memory/episodes/retract",
+    "/v1/memory/facts",
+    "/v1/memory/facts/retract",
+    "/v1/memory/feedback",
+    "/v1/memory/remember",
+    "/v1/proposals",
+    "/v1/proposals/{id}/approve",
+    "/v1/proposals/{id}/reject",
+    "/v1/proposals/{id}/withdraw",
+    "/v1/state/append",
+    "/v1/state/delete",
+    "/v1/state/put",
+    "/v1/state/update",
+    "/v1/swarm/claim",
+    "/v1/swarm/heartbeat",
+    "/v1/swarm/release",
+    "/v1/txn",
+    "/v1/watches",
+];
+
+const READS: &[&str] = &[
+    "/v1/admin/subjects/export",
+    "/v1/aggregates:batch-get",
+    "/v1/aggregates:batchGet",
+    "/v1/data/recall",
+    "/v1/memory/episodes/list",
+    "/v1/memory/expand",
+    "/v1/memory/export",
+    "/v1/memory/facts/list",
+    "/v1/memory/query",
+    "/v1/memory/read",
+    "/v1/memory/recall",
+    "/v1/memory/search",
+    "/v1/search/Customer",
+    "/v1/state/get",
+    "/v1/state/get_many",
+    "/v1/state/list",
+    "/v1/state/namespaces",
+    "/v1/state/search",
+    "/v1/vector-search/doc_vec",
+];
+
+/// `{name}` in a route template replaced with a value.
+fn concrete(template: &str) -> String {
+    template.split('/').map(|s| if s.starts_with('{') { "x" } else { s }).collect::<Vec<_>>().join("/")
+}
+
+#[test]
+fn a_read_sent_as_post_that_got_no_answer_is_sent_again() {
+    // OliviaDB/oliviadb#969: through the generic transport (the typed queries, generated
+    // clients) a `POST` that only reads is sent again like a `GET`.
+    for path in READS.iter().copied().chain(["/v1/memory/search?x=1"]) {
+        let r = Stub::start(|n, _| if n == 0 { Act::Drop } else { Act::Answer(200, vec![], "{}".into()) });
+        let c = client(&[&r.url]);
+        let (status, _) = c.send("POST", path, Some("{}")).unwrap_or_else(|e| panic!("{path}: {e}"));
+        assert_eq!((status, r.count()), (200, 2), "{path}");
+        let down = Stub::start(|_, _| Act::Drop);
+        let e = client(&[&down.url]).send("POST", path, Some("{}")).unwrap_err();
+        assert!(!e.outcome_unknown() && e.retryable(), "{path}: {e:?}");
+    }
+    // A `GET` alike.
+    let down = Stub::start(|_, _| Act::Drop);
+    let e = client(&[&down.url]).send("GET", "/v1/capabilities", None).unwrap_err();
+    assert!(!e.outcome_unknown() && e.retryable(), "{e:?}");
+    for template in WRITES {
+        let path = concrete(template);
+        let (a, b) = (Stub::start(|_, _| Act::Drop), Stub::start(|_, _| Act::Answer(200, vec![], "{}".into())));
+        let e = client(&[&a.url, &b.url]).send("POST", &path, Some("{}")).unwrap_err();
+        assert!(e.outcome_unknown(), "{path}: {e:?}");
+        assert_eq!((a.count(), b.count()), (1, 0), "{path}");
+    }
+}
+
+#[test]
+fn every_post_route_of_the_server_is_a_read_or_a_write() {
+    let (Ok(url), Ok(key)) = (std::env::var("OLIVIADB_SERVER_URL"), std::env::var("OLIVIADB_API_KEY")) else {
+        eprintln!("skipped: no server (OLIVIADB_SERVER_URL)");
+        return;
+    };
+    let mut b = Client::builder([url.as_str()]).api_key(&key);
+    if let Ok(ca) = std::env::var("OLIVIADB_CA_FILE") {
+        b = b.ca_file(ca).unwrap();
+    }
+    let c = b.build().unwrap();
+    let (status, doc) = c.send("GET", "/v1/openapi.json", None).unwrap();
+    assert_eq!(status, 200, "{doc}");
+    let doc: serde_json::Value = serde_json::from_str(&doc).unwrap();
+    for (template, item) in doc["paths"].as_object().unwrap() {
+        if item.get("post").is_some() {
+            let read = oliviadb::is_read("POST", &concrete(template));
+            assert_ne!(read, WRITES.contains(&template.as_str()), "{template}: a read in is_read or a write here, never both");
+        }
+    }
 }

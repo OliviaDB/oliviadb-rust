@@ -50,9 +50,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS on Intel: jobs on the hosted arm64 macOS runners were never assigned a runner
-        # on this account.
-        os: [ubuntu-24.04-arm, macos-15-intel, windows-2025]
+        # No macOS here: hosted macOS runners, arm64 and Intel, are not assigned to jobs of
+        # this account ("not acquired by Runner"), and the cancelled job failed every run. The
+        # crates have no code of their own for macOS; they are tested on it before a release.
+        os: [ubuntu-24.04-arm, windows-2025]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -167,10 +167,7 @@ impl<T> Ref<T> {
     /// The key parts of the target, decoded, one per level (the text holds them percent-encoded;
     /// OliviaDB/oliviadb#344).
     pub fn key(&self) -> Vec<String> {
-        if self.text.is_empty() {
-            return Vec::new();
-        }
-        self.text.split(['/', ',']).map(crate::dsl::percent_decode).collect()
+        crate::dsl::ref_parts(&self.text).unwrap_or_default()
     }
 }
 impl<T> Clone for Ref<T> {
@@ -191,7 +188,8 @@ impl<T> PartialEq for Ref<T> {
 impl<T> Eq for Ref<T> {}
 impl<T> Wire for Ref<T> {
     fn from_wire(v: &Value) -> Result<Ref<T>, WireError> {
-        v.as_str().map(|s| Ref { text: s.into(), to: PhantomData }).map_or_else(|| bad("reference", v), Ok)
+        let text = v.as_str().filter(|s| crate::dsl::ref_parts(s).is_some());
+        text.map(|s| Ref { text: s.into(), to: PhantomData }).map_or_else(|| bad("reference", v), Ok)
     }
     fn to_wire(&self) -> Value {
         json!(self.text)

@@ -72,4 +72,7 @@ pub use aggregates::{AggPath, TxnOp};
 #[cfg(feature = "http")]
 pub use changes::{EventStream, Since};
 #[cfg(feature = "http")]
+#[doc(hidden)]
+pub use client::is_read;
+#[cfg(feature = "http")]
 pub use client::{Builder, Client};

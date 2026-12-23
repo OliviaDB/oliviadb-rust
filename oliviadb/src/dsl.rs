@@ -312,12 +312,10 @@ impl<T> Ref<T> {
     /// The key parts of the target in order across the levels below where the reference starts,
     /// decoded (the text holds them percent-encoded, a level's parts joined by `,`): `Ref::to(&Customer::key("S 1"))` gives `["S 1"]`, so a
     /// key is compared with `customer.id` without the caller decoding anything. An empty
-    /// reference (the old "none") has no parts (OliviaDB/oliviadb#344).
+    /// reference (the old "none") has no parts (OliviaDB/oliviadb#344). A text that is not valid
+    /// percent-encoded UTF-8 has none either; such a text from the server is refused when it is read.
     pub fn key_parts(&self) -> Vec<String> {
-        if self.text.is_empty() {
-            return Vec::new();
-        }
-        self.text.split(['/', ',']).map(percent_decode).collect()
+        ref_parts(&self.text).unwrap_or_default()
     }
     /// The typed key of the target, where the generated code knows it (a model of a type with no
     /// parent and no twins has a `<Type>Key`): `db.get(txn.merchant.key()?)`. A text that does not
@@ -353,21 +351,30 @@ pub fn key_part_of<V: Val>(parts: &[String], i: usize, of: &str) -> Result<V> {
     V::from_json(&Value::String(s.clone())).ok_or_else(|| Error::Decode(format!("a reference to {of}: {s:?} is not a key part of the type")))
 }
 
-pub(crate) fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    let hex = |c: u8| (c as char).to_digit(16);
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() && hex(b[i + 1]).is_some() && hex(b[i + 2]).is_some() {
-            out.push((hex(b[i + 1]).unwrap() * 16 + hex(b[i + 2]).unwrap()) as u8);
-            i += 3;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
+/// The decoded key parts of a reference text; `None` when an escape is bad or its bytes are not UTF-8:
+/// replaced, they would be another key (OliviaDB/oliviadb#572).
+pub(crate) fn ref_parts(text: &str) -> Option<Vec<String>> {
+    if text.is_empty() {
+        return Some(Vec::new());
     }
-    String::from_utf8_lossy(&out).into_owned()
+    text.split(['/', ','])
+        .map(|part| {
+            let b = part.as_bytes();
+            let mut out = Vec::with_capacity(b.len());
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'%' {
+                    let hex = |at: usize| b.get(at).and_then(|&c| (c as char).to_digit(16));
+                    out.push((hex(i + 1)? * 16 + hex(i + 2)?) as u8);
+                    i += 3;
+                } else {
+                    out.push(b[i]);
+                    i += 1;
+                }
+            }
+            String::from_utf8(out).ok()
+        })
+        .collect()
 }
 
 /// A value of a field or key part, to and from the network API's JSON form.
@@ -472,7 +479,7 @@ impl Val for Vec<u8> {
 }
 impl<T> Val for Ref<T> {
     fn from_json(v: &Value) -> Option<Ref<T>> {
-        v.as_str().map(Ref::new)
+        v.as_str().filter(|s| ref_parts(s).is_some()).map(Ref::new)
     }
     fn to_json(&self) -> Value {
         json!(self.text)
@@ -846,12 +853,21 @@ impl Path {
         &self.0
     }
 
+    /// A generated `node()` of a model whose key no longer is the one its `path` names gives a path
+    /// that starts with `!` and says why (OliviaDB/oliviadb#557): no request is sent with it.
+    fn usable(&self) -> Result<()> {
+        match self.0.strip_prefix('!') {
+            Some(why) => Err(Error::Config(why.to_string())),
+            None => Ok(()),
+        }
+    }
     /// Refuses a path that does not name `type_path` (`Customer/Account`): its levels alternate
     /// the type names and a key (a node: one key for each type name; a listing: the last type name
     /// has none). A typed path promises it addresses that type, so a path read from a request body
     /// or any other text (`Path::from_text`) must not name another one
     /// (OliviaDB/oliviadb#343). [`Error::Config`] otherwise.
     pub fn require_type(&self, type_path: &str, node: bool) -> Result<()> {
+        self.usable()?;
         let types: Vec<&str> = type_path.split('/').collect();
         let levels: Vec<&str> = self.0.split('/').collect();
         let want = types.len() * 2 - usize::from(!node);
@@ -1584,6 +1600,7 @@ impl Conn {
 
     /// A node, tree or listing as the network API's JSON (rows given in that form).
     async fn read(&self, path: &Path, params: &[(&str, String)], listing: bool) -> Result<Value> {
+        path.usable()?;
         match self {
             Conn::Http(_) => self.http("GET", &format!("/v1/aggregates/{path}{}", query(params)), None),
             Conn::Native(n) => {
@@ -1615,6 +1632,7 @@ impl Conn {
     }
 
     async fn write(&self, method: &str, path: &Path, body: &Value) -> Result<Value> {
+        path.usable()?;
         match self {
             Conn::Http(_) => self.http(method, &format!("/v1/aggregates/{path}"), Some(body)),
             Conn::Native(n) => match n.write(method, path.as_str(), body)? {
@@ -2384,6 +2402,7 @@ impl<P: CanGet> Get<'_, P> {
     pub fn rows(self) -> Result<crate::native::Rows> {
         let q = self.params();
         let p: Vec<(&str, &str)> = q.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        self.p.path().usable()?;
         match &self.db.conn {
             Conn::Native(n) => n.get(self.p.path().as_str(), &p),
             #[cfg(feature = "async")]
@@ -2461,6 +2480,7 @@ impl<P: CanGet> GetMany<'_, P> {
         self.run().await
     }
     async fn run(self) -> Result<Batch<P::Model>> {
+        self.paths.iter().try_for_each(|p| p.path().usable())?;
         let mut body = serde_json::json!({"paths": self.paths.iter().map(|p| p.path().as_str().to_string()).collect::<Vec<_>>()});
         if self.tree {
             body["tree"] = true.into();
@@ -3800,6 +3820,7 @@ fn insert_op<C: CollPath>(c: &C, new: &C::New, position: Option<&Position>) -> R
         Some(l) => c.path().level(&l),
         None => c.path(),
     };
+    path.usable()?;
     let mut body = json!({"fields": Value::Object(new.fields())});
     if let Some(p) = position.and_then(|p| p.json(&new.level().unwrap_or_default())) {
         body["position"] = p;
@@ -4439,6 +4460,7 @@ impl<C: AnyModel> Watch<'_, C> {
     /// a pattern (`Customer::any().accounts().any()`, OliviaDB/oliviadb#311).
     fn check_paths(&self) -> Result<()> {
         for p in &self.paths {
+            Path::from_text(p).usable()?;
             if p.split('/').any(|l| l == "%2A") {
                 return Err(Error::Config(format!(
                     "watch {p}: a level `%2A` is the key \"*\" as a literal, which matches nothing a wildcard would; name a wildcard with a pattern (`Customer::any().accounts().any()`; `.any()` below the root needs code generated by `oliviadb codegen` 0.5.4 or later)"

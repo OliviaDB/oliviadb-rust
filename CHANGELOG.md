@@ -7,6 +7,37 @@ server releases).
 
 ## [Unreleased]
 
+## [0.6.8] - 2026-12-23
+
+### Fixed (high availability behind one address)
+
+- A request that a standby, or a node that is shutting down, refused (503) is sent again on a new
+  connection. Behind one address for both nodes of a pair (a Kubernetes Service, a TCP load
+  balancer) it was sent on the kept connection, which stays with the node that refused, until the
+  retries ran out.
+
+### Fixed (a model with a changed key)
+
+- A model whose key was changed after it was read, so that its `path` names another key, is not
+  written to that record: `node()` gives a handle whose requests return `Error::Config` naming both,
+  before anything is sent. Regenerate the code with `oliviadb codegen` 0.6.8 and update the client
+  together. A `path` set to another record's with the same key is still taken as it is (0.7.0 refuses
+  it). Refs OliviaDB/oliviadb#557
+
+### Fixed (licence files)
+
+- Every crate carries `LICENSE` and `NOTICE`. Refs OliviaDB/oliviadb#953
+
+### Fixed
+
+- A read sent as `POST` through the generic transport (aggregate search and batch get of the typed queries, generated
+  clients) that got no answer was an unknown outcome. It is sent again like a `GET`, to another node when there is
+  one. Any read that got no answer from every try is a retryable `unavailable` (503) instead of `Error::Io`, which
+  said the outcome was unknown. Refs OliviaDB/oliviadb#969
+- Native client: a certificate that is not trusted is no longer a retryable error (`Error::retryable` is false). Refs OliviaDB/oliviadb#944
+- A reference text with a bad percent escape or escaped bytes that are not UTF-8 is refused when it is read; `Ref::key_parts` and `v2::Ref::key` of such a hand-made text have no parts. Before, it read as another key. Refs OliviaDB/oliviadb#572
+- `EventStream` no longer hands out the server's `error` event (a drain at SIGTERM, a lost credential): a retryable one is resumed after the last event like a dropped connection, another is returned as an error. A stream that resumes before its first event resumes after the start the server fixed. Refs OliviaDB/oliviadb#939
+
 ## [0.6.7] - 2026-12-22
 
 ### Fixed
