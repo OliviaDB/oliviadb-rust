@@ -7,6 +7,16 @@ server releases).
 
 ## [Unreleased]
 
+## [0.6.11] - 2026-12-24
+Released with the server 0.6.11. The DL/I library that `oliviadb-dli` loads and the engine behind
+`oliviadb-embedded` are the 0.6.11 core: see the [release notes](https://docs.olivia-db.com/latest/release-notes/).
+The client code does not change.
+
+### Security
+
+The server and the embedded engine of 0.6.11 fix security problems; the advisories are on the
+[advisories page](https://github.com/OliviaDB/oliviadb/security/advisories). The client code has no security fix.
+
 ## [0.6.10] - 2026-12-24
 Released with the server 0.6.10. The DL/I library that `oliviadb-dli` loads and the engine behind
 `oliviadb-embedded` are the 0.6.10 core: see the [release notes](https://docs.olivia-db.com/latest/release-notes/).
