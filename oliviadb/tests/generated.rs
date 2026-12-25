@@ -69,11 +69,13 @@ fn generated_client_on_this_sdk() {
     std::fs::copy(here.join("tests/generated/sdk_main.rs"), dir.join("runner/src/main.rs")).unwrap();
     std::fs::copy(here.join("tests/generated/async_load.rs"), dir.join("runner/src/bin/async_load.rs")).unwrap();
     std::fs::copy(here.join("tests/generated/node_origin.rs"), dir.join("runner/src/bin/node_origin.rs")).unwrap();
+    std::fs::copy(here.join("tests/generated/node_origin_key.rs"), dir.join("runner/src/bin/node_origin_key.rs")).unwrap();
     std::fs::copy(here.join("tests/generated/readme_examples.rs"), dir.join("runner/src/bin/readme_examples.rs")).unwrap();
     std::fs::copy(here.join("tests/generated/bad_patch.rs"), dir.join("runner/src/bin/bad.rs")).unwrap();
     std::fs::copy(here.join("tests/generated/bad_put.rs"), dir.join("runner/src/bin/bad_put.rs")).unwrap();
     std::fs::copy(here.join("tests/generated/bad_pattern.rs"), dir.join("runner/src/bin/bad_pattern.rs")).unwrap();
     std::fs::copy(here.join("tests/generated/bad_after.rs"), dir.join("runner/src/bin/bad_after.rs")).unwrap();
+    std::fs::copy(here.join("tests/generated/bad_bound.rs"), dir.join("runner/src/bin/bad_bound.rs")).unwrap();
     let target = here.join("../target/generated-clients");
     let r = dir.join("runner");
     ok(&cargo(&r, &target, &["clippy", "--bin", "runner", "--", "-D", "warnings"]), "cargo clippy (generated client)");
@@ -90,6 +92,9 @@ fn generated_client_on_this_sdk() {
     let o = cargo(&r, &target, &["check", "--bin", "bad_after"]);
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(!o.status.success() && err.contains("IntoAfter"), "bad_after.rs must not compile (`after` of a &String):\n{err}");
+    let o = cargo(&r, &target, &["check", "--bin", "bad_bound"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && err.contains("Addable"), "bad_bound.rs must not compile (a field of another node):\n{err}");
     ok(&cargo(&r, &target, &["build", "--bin", "runner"]), "cargo build (generated client)");
     let o = Command::new(target.join("debug/runner"))
         .env("OLIVIADB_URL", url)
@@ -99,17 +104,20 @@ fn generated_client_on_this_sdk() {
         .output()
         .unwrap();
     ok(&o, "the generated client's program");
-    // OliviaDB/oliviadb#557: a model whose key was changed is not written to the record of its path.
-    ok(&cargo(&r, &target, &["clippy", "--bin", "node_origin", "--", "-D", "warnings"]), "cargo clippy (node origin)");
-    ok(&cargo(&r, &target, &["build", "--bin", "node_origin"]), "cargo build (node origin)");
-    let o = Command::new(target.join("debug/node_origin"))
-        .env("OLIVIADB_URL", env("OLIVIADB_SERVER_URL").unwrap())
-        .env("OLIVIADB_KEY", env("OLIVIADB_API_KEY").unwrap())
-        .env("OLIVIADB_CA_FILE", env("OLIVIADB_CA_FILE").unwrap_or_default())
-        .env("OLIVIADB_TAG", &tag)
-        .output()
-        .unwrap();
-    ok(&o, "the node origin program");
+    // OliviaDB/oliviadb#557: a model is not written to the record of another model's path, nor, with a
+    // changed key, to the record of its own.
+    for bin in ["node_origin", "node_origin_key"] {
+        ok(&cargo(&r, &target, &["clippy", "--bin", bin, "--", "-D", "warnings"]), "cargo clippy (node origin)");
+        ok(&cargo(&r, &target, &["build", "--bin", bin]), "cargo build (node origin)");
+        let o = Command::new(target.join("debug").join(bin))
+            .env("OLIVIADB_URL", env("OLIVIADB_SERVER_URL").unwrap())
+            .env("OLIVIADB_KEY", env("OLIVIADB_API_KEY").unwrap())
+            .env("OLIVIADB_CA_FILE", env("OLIVIADB_CA_FILE").unwrap_or_default())
+            .env("OLIVIADB_TAG", &tag)
+            .output()
+            .unwrap();
+        ok(&o, "the node origin program");
+    }
     // The README's examples of the 0.6 reads, writes and refusals (as_of_time, txn_keyed, desc, group_by,
     // Refusal, Guards, the start of a change stream), on the live server over HTTP and native.
     ok(&cargo(&r, &target, &["clippy", "--bin", "readme_examples", "--", "-D", "warnings"]), "cargo clippy (README examples)");

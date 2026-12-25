@@ -1,0 +1,298 @@
+{
+  "format": 1,
+  "doc": "transport-errors.md",
+  "about": "Run each row with one address (the fault) and, for HTTP and reconnecting native clients, with two (the fault first, a healthy node second). Two addresses: a row that is retried succeeds on the second node; a row that is not retried fails without asking it. {ca_option} is ca_file or caFile; {host}, {port}, {path}, {detail} are the test's own values; a text entry matches case-insensitively and {host}:{port} occurs exactly once.",
+  "rows": [
+    {
+      "id": "refused",
+      "not_sent": true,
+      "retryable": true,
+      "retried": true,
+      "error": "unavailable",
+      "text": [
+        "{host}:{port}",
+        "refused"
+      ],
+      "transports": [
+        "http",
+        "native",
+        "native-async",
+        "stream"
+      ]
+    },
+    {
+      "id": "closed-in-setup",
+      "not_sent": true,
+      "retryable": true,
+      "retried": true,
+      "error": "unavailable",
+      "text": [
+        "{host}:{port}",
+        "handshake"
+      ],
+      "transports": [
+        "http",
+        "native",
+        "native-async",
+        "stream"
+      ],
+      "http_may_not_tell": true,
+      "if_it_cannot_tell": {
+        "transport": "http",
+        "plain-write": {
+          "retried": false,
+          "error": "outcome-unknown",
+          "retryable": false
+        }
+      }
+    },
+    {
+      "id": "setup-timeout",
+      "not_sent": true,
+      "retryable": true,
+      "retried": true,
+      "error": "unavailable",
+      "text": [
+        "{host}:{port}",
+        "time"
+      ],
+      "transports": [
+        "http",
+        "native",
+        "native-async",
+        "stream"
+      ]
+    },
+    {
+      "id": "reset-after-send",
+      "not_sent": false,
+      "text": [
+        "{host}:{port}"
+      ],
+      "transports": [
+        "http",
+        "native",
+        "native-async",
+        "stream"
+      ],
+      "by_request": {
+        "read": {
+          "retried": true,
+          "error": "unavailable",
+          "retryable": true
+        },
+        "keyed-write": {
+          "retried": true,
+          "error": "outcome-unknown",
+          "retryable": false
+        },
+        "plain-write": {
+          "retried": false,
+          "error": "outcome-unknown",
+          "retryable": false
+        }
+      }
+    },
+    {
+      "id": "timeout-after-send",
+      "not_sent": false,
+      "text": [
+        "{host}:{port}",
+        "time"
+      ],
+      "transports": [
+        "http",
+        "native",
+        "native-async",
+        "stream"
+      ],
+      "by_request": {
+        "read": {
+          "retried": true,
+          "error": "unavailable",
+          "retryable": true
+        },
+        "keyed-write": {
+          "retried": true,
+          "error": "outcome-unknown",
+          "retryable": false
+        },
+        "plain-write": {
+          "retried": false,
+          "error": "outcome-unknown",
+          "retryable": false
+        }
+      }
+    },
+    {
+      "id": "unknown-host",
+      "not_sent": true,
+      "retryable": true,
+      "retried": true,
+      "error": "unavailable",
+      "text": [
+        "{host}"
+      ],
+      "transports": [
+        "http",
+        "native",
+        "native-async",
+        "stream"
+      ]
+    },
+    {
+      "id": "untrusted-cert",
+      "not_sent": true,
+      "retryable": false,
+      "retried": false,
+      "error": "unavailable",
+      "text": [
+        "{host}:{port}",
+        "certificate",
+        "{ca_option}"
+      ],
+      "transports": [
+        "http",
+        "native",
+        "native-async",
+        "stream"
+      ]
+    },
+    {
+      "id": "wrong-name",
+      "not_sent": true,
+      "retryable": false,
+      "retried": false,
+      "error": "unavailable",
+      "text": [
+        "{host}:{port}",
+        "certificate"
+      ],
+      "transports": [
+        "http",
+        "native",
+        "native-async",
+        "stream"
+      ]
+    },
+    {
+      "id": "missing-ca-file",
+      "not_sent": true,
+      "retryable": false,
+      "retried": false,
+      "error": "configuration",
+      "text": [
+        "{path}"
+      ],
+      "transports": [
+        "http",
+        "native",
+        "native-async",
+        "stream"
+      ]
+    },
+    {
+      "id": "tls-to-plain",
+      "not_sent": true,
+      "retryable": false,
+      "retried": false,
+      "error": "unavailable",
+      "text": [
+        "{host}:{port}",
+        "TLS"
+      ],
+      "transports": [
+        "http",
+        "native",
+        "native-async",
+        "stream"
+      ]
+    },
+    {
+      "id": "plain-to-tls",
+      "not_sent": true,
+      "retryable": false,
+      "retried": false,
+      "error": "unavailable",
+      "text": [
+        "{host}:{port}",
+        "TLS"
+      ],
+      "transports": [
+        "native",
+        "native-async"
+      ]
+    },
+    {
+      "id": "refused-credential",
+      "not_sent": true,
+      "retryable": false,
+      "retried": false,
+      "error": "authentication",
+      "text": [
+        "401",
+        "{detail}"
+      ],
+      "transports": [
+        "http",
+        "native",
+        "native-async",
+        "stream"
+      ]
+    },
+    {
+      "id": "503-retry-after",
+      "not_sent": true,
+      "retryable": true,
+      "retried": true,
+      "error": "unavailable",
+      "text": [
+        "{detail}"
+      ],
+      "transports": [
+        "http",
+        "native",
+        "native-async",
+        "stream"
+      ]
+    },
+    {
+      "id": "503-bare",
+      "not_sent": true,
+      "retryable": true,
+      "retried": true,
+      "error": "unavailable",
+      "text": [
+        "{detail}"
+      ],
+      "transports": [
+        "http",
+        "native",
+        "native-async",
+        "stream"
+      ]
+    },
+    {
+      "id": "503-final",
+      "not_sent": true,
+      "retryable": false,
+      "retried": false,
+      "error": "unavailable",
+      "text": [
+        "{detail}"
+      ],
+      "transports": [
+        "http",
+        "native",
+        "native-async",
+        "stream"
+      ]
+    }
+  ],
+  "stream_rules": [
+    "open-is-retried",
+    "reopen-is-retried",
+    "retryable-end-resumes-or-raises-retryable",
+    "non-retryable-end-is-final"
+  ]
+}

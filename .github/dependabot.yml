@@ -7,6 +7,10 @@ updates:
     # New releases wait a week before an update is proposed (supply-chain safety).
     cooldown:
       default-days: 7
+    # ureq 3.6 adds a second rustls crypto provider (oliviadb/Cargo.toml).
+    ignore:
+      - dependency-name: "ureq"
+        versions: [">=3.6"]
     groups:
       cargo:
         patterns: ["*"]

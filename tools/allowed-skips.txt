@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Skips that stay with OLIVIADB_REQUIRE_LIVE=1 (tools/check_skips.py): a pattern over the test's name, two
+# spaces, # and the reason.
+write_seeds  # writes fuzz/seeds; run by name when the protocol changes
+oliviadb-derive/src/lib.rs - (line *)  # an ignore block of the docs: a fragment with placeholder types
+oliviadb/src/dsl.rs - dsl::Db::txn_async (line *)  # an ignore block of the docs: a fragment that needs a server and a generated schema

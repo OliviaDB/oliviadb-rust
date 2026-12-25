@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A certificate the client does not trust is a connect error that is not retryable
 //! (OliviaDB/oliviadb#944).
+
+// rustls 0.23.48 deprecates the ring provider constructor (no post-quantum key exchange); the
+// ring provider is chosen on purpose, so the warning is allowed in this file.
+#![allow(deprecated)]
 #![cfg(feature = "tls")]
 
 use oliviadb::native::{Native, TlsOptions};

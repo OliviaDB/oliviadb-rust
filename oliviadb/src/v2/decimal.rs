@@ -5,7 +5,7 @@
 //! (`1.0` and `1.00` are equal and hash equally) while `Display` keeps the scale.
 
 use num_bigint::{BigInt, Sign};
-use num_traits::Zero;
+use num_traits::{ToPrimitive, Zero};
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -50,6 +50,18 @@ fn digits(n: &BigInt) -> usize {
 
 fn pow10(n: u32) -> BigInt {
     BigInt::from(10u8).pow(n)
+}
+
+/// How `avg` rounds a quotient that does not end at the scale asked for; `Exact` refuses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rounding {
+    Exact,
+    Down,
+    Up,
+    Floor,
+    Ceiling,
+    HalfUp,
+    HalfEven,
 }
 
 impl Decimal {
@@ -144,6 +156,37 @@ impl Decimal {
         Decimal::checked(q, scale)
     }
 
+    /// `self / n` at `scale` places, rounded once, from the integers. `None`: `Exact` was asked and the
+    /// quotient does not end there.
+    pub(crate) fn quotient(&self, n: u64, scale: u32, mode: Rounding) -> Option<Result<Decimal, DecimalError>> {
+        let up = scale.saturating_sub(self.scale);
+        let down = self.scale.saturating_sub(scale);
+        if scale as usize > MAX_DIGITS {
+            return Some(Err(DecimalError::TooWide(format!("scale {scale}"))));
+        }
+        let num = &self.unscaled * pow10(up);
+        let den = BigInt::from(n) * pow10(down);
+        let (mut q, r) = (&num / &den, &num % &den);
+        if !r.is_zero() {
+            let negative = self.unscaled < BigInt::from(0u8);
+            let twice = if negative { -&r } else { r.clone() } * 2u8;
+            let odd = !(&q % BigInt::from(2u8)).is_zero();
+            let away = match mode {
+                Rounding::Exact => return None,
+                Rounding::Down => false,
+                Rounding::Up => true,
+                Rounding::Floor => negative,
+                Rounding::Ceiling => !negative,
+                Rounding::HalfUp => twice >= den,
+                Rounding::HalfEven => twice > den || (twice == den && odd),
+            };
+            if away {
+                q += if negative { BigInt::from(-1) } else { BigInt::from(1u8) };
+            }
+        }
+        Some(Decimal::checked(q, scale))
+    }
+
     /// The value with trailing zeros removed: the form equality and hash use.
     fn normal(&self) -> (BigInt, u32) {
         let (mut n, mut s) = (self.unscaled.clone(), self.scale);
@@ -211,6 +254,21 @@ impl std::str::FromStr for Decimal {
     type Err = DecimalError;
     fn from_str(s: &str) -> Result<Decimal, DecimalError> {
         Decimal::parse(s)
+    }
+}
+
+impl TryFrom<crate::dsl::Decimal> for Decimal {
+    type Error = DecimalError;
+    fn try_from(d: crate::dsl::Decimal) -> Result<Decimal, DecimalError> {
+        Decimal::checked(BigInt::from(d.unscaled), d.scale)
+    }
+}
+
+impl TryFrom<Decimal> for crate::dsl::Decimal {
+    type Error = crate::error::Error;
+    fn try_from(d: Decimal) -> crate::error::Result<crate::dsl::Decimal> {
+        let unscaled = d.unscaled.to_i128().ok_or_else(|| crate::error::Error::Config(format!("decimal {d} does not fit in dsl::Decimal (i128)")))?;
+        crate::dsl::Decimal::checked_new(unscaled, d.scale)
     }
 }
 

@@ -346,11 +346,70 @@ impl System {
 
     /// The data set of a GSAM or HSAM DD name for programs scheduled afterwards; `None`
     /// makes the DD a dummy.
+    ///
+    /// The `Path` is **not a file**: its text is taken as the name of a data set in the store
+    /// (a file path names a data set that holds nothing). Prefer [`System::set_dd_dataset`].
     pub fn set_dd(&self, dd: &str, dataset: Option<&Path>) -> Result<()> {
+        let p = dataset.map(|p| p.to_str().ok_or_else(|| Error::Argument(format!("{} is not UTF-8", p.display())))).transpose()?;
+        self.set_dd_dataset(dd, p)
+    }
+
+    /// The data set of the store a GSAM or HSAM DD name refers to for programs scheduled
+    /// afterwards; `None` makes the DD a dummy. A DD never set refers to the data set of its
+    /// own name. Not in client mode.
+    pub fn set_dd_dataset(&self, dd: &str, dataset: Option<&str>) -> Result<()> {
         let n = cstr(dd)?;
-        let p = dataset.map(cstr_path).transpose()?;
-        let rc = unsafe { (self.api.set_dd)(self.ptr, n.as_ptr(), p.as_ref().map_or(std::ptr::null(), |p| p.as_ptr())) };
+        let d = dataset.map(cstr).transpose()?;
+        let rc = unsafe { (self.api.set_dd)(self.ptr, n.as_ptr(), d.as_ref().map_or(std::ptr::null(), |d| d.as_ptr())) };
         self.check(rc, "set DD")
+    }
+
+    /// Replace a data set of the store (a GSAM or HSAM input) with these records, each with
+    /// its own length. Give a fixed-length GSAM database records of its `RECORD=` length. Not
+    /// in client mode.
+    pub fn write_dataset<R: AsRef<[u8]>>(&self, name: &str, records: &[R]) -> Result<()> {
+        let Some(f) = self.api.dataset_write_v else {
+            return Err(Error::Load("the library has no oliviadb_dataset_write_v".into()));
+        };
+        // Each record behind its record descriptor word: the length including it, then two
+        // zero bytes.
+        let mut data = Vec::new();
+        for r in records {
+            let r = r.as_ref();
+            let n = u16::try_from(r.len() + 4).map_err(|_| Error::Argument(format!("a record of {} bytes is too long", r.len())))?;
+            data.extend_from_slice(&n.to_be_bytes());
+            data.extend_from_slice(&[0, 0]);
+            data.extend_from_slice(r);
+        }
+        let n = cstr(name)?;
+        let rc = unsafe { f(self.ptr, n.as_ptr(), data.as_ptr().cast(), data.len()) };
+        self.check(rc, &format!("write data set {name}"))
+    }
+
+    /// The records of a data set of the store (a GSAM output), in order. Not in client mode.
+    pub fn read_dataset(&self, name: &str) -> Result<Vec<Vec<u8>>> {
+        let Some(f) = self.api.dataset_read_v else {
+            return Err(Error::Load("the library has no oliviadb_dataset_read_v".into()));
+        };
+        let n = cstr(name)?;
+        let mut buf: Vec<u8> = Vec::new();
+        // The data set can grow between two calls: ask again until it fits.
+        let need = loop {
+            let need = unsafe { f(self.ptr, n.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+            let need = usize::try_from(need).map_err(|_| self.api.error(&format!("read data set {name}")))?;
+            if need <= buf.len() {
+                break need;
+            }
+            buf.resize(need, 0);
+        };
+        let mut records = Vec::new();
+        let mut at = 0;
+        while at < need {
+            let len = usize::from(u16::from_be_bytes([buf[at], buf[at + 1]]));
+            records.push(buf[at + 4..at + len].to_vec());
+            at += len;
+        }
+        Ok(records)
     }
 
     /// OliviaDB's own randomizing module, OLVHASH1, for HDAM and PHDAM databases whose DBD

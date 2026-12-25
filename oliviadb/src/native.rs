@@ -26,6 +26,10 @@
 //! [`Rows::to_json`] gives a result as the HTTP API's JSON answer (for debugging and the
 //! contract tests, which compare the two).
 
+// rustls 0.23.48 deprecates the ring provider constructor (no post-quantum key exchange); the
+// ring provider is chosen on purpose, so the warning is allowed in this file.
+#![allow(deprecated)]
+
 use crate::trace::{self, Protocol, ReconnectEvent, ReconnectHook, RequestEvent, RequestHook, Traceparent};
 use crate::{Cause, Error, Problem, Result};
 use serde_json::{json, Map, Value};
@@ -55,6 +59,7 @@ mod op {
     pub const UNDESCRIBE: u8 = 0x17;
     pub const STARTED: u8 = 0x18;
     pub const CANCEL: u8 = 0x20;
+    pub const CREDIT: u8 = 0x23;
     pub const PING: u8 = 0x21;
 }
 
@@ -167,7 +172,7 @@ fn parse_type(t: &str) -> Result<Type> {
     Ok(if t.starts_with("string(") {
         Type::String
     } else if let Some(n) = t.strip_prefix("bytes(").and_then(|x| x.strip_suffix(')')) {
-        Type::Bytes(n.parse().map_err(|_| bad())?)
+        Type::Bytes(size(n.parse().map_err(|_| bad())?, "a bytes length")?)
     } else if let Some(s) = t.strip_prefix("decimal(").and_then(|x| x.strip_suffix(')')) {
         // Spec native-protocol.md section 5 encodes field scale as u8.
         let scale: u8 = s.split(',').nth(1).unwrap_or("0").trim().parse().map_err(|_| bad())?;
@@ -253,6 +258,12 @@ impl Desc {
     }
 }
 
+/// An offset or a length of a descriptor: at most 2^31 - 1 (spec native-protocol.md section 5,
+/// "What a client refuses").
+fn size(v: u64, what: &str) -> Result<usize> {
+    i32::try_from(v).ok().and_then(|v| usize::try_from(v).ok()).ok_or_else(|| Error::Decode(format!("{what} above 2^31 - 1")))
+}
+
 fn read_field(r: &mut Rd) -> Result<Field> {
     let mut f = read_field_raw(r)?;
     f.ty = parse_type(&f.type_text)?;
@@ -266,8 +277,8 @@ fn read_field_raw(r: &mut Rd) -> Result<Field> {
         type_text: r.str()?.to_string(),
         ty: Type::Bool,
         tail: r.u8()? == 1,
-        offset: usize::try_from(r.varint()?).map_err(|_| Error::Decode("a field offset that overflows".into()))?,
-        length: usize::try_from(r.varint()?).map_err(|_| Error::Decode("a field length that overflows".into()))?,
+        offset: size(r.varint()?, "a field offset")?,
+        length: size(r.varint()?, "a field length")?,
         scale: r.u8()? as u32,
         shown: r.u8()?,
         case: None,
@@ -294,7 +305,7 @@ fn describe(body: &[u8]) -> Result<(u64, Desc)> {
         }
         key.push((n, t, desc));
     }
-    let fixed = usize::try_from(r.varint()?).map_err(|_| Error::Decode("a fixed length that overflows".into()))?;
+    let fixed = size(r.varint()?, "a fixed length")?;
     let mut fields = vec![];
     for _ in 0..r.varint()? {
         fields.push(read_field(&mut r)?);
@@ -323,7 +334,7 @@ fn describe(body: &[u8]) -> Result<(u64, Desc)> {
     if !r.at_end() {
         for _ in 0..r.varint()? {
             let number = r.varint()? as u32;
-            let byte = usize::try_from(r.varint()?).map_err(|_| Error::Decode("a presence offset that overflows".into()))?;
+            let byte = size(r.varint()?, "a presence offset")?;
             let bit = r.u8()?;
             // Spec native-protocol.md section 5 and schema.md 4.1 ("Presence bytes"): bit is
             // i mod 8 (0..8). A bit outside a byte is a malformed descriptor.
@@ -761,6 +772,9 @@ fn key_part(b: &[u8], p: &mut usize, t: &Type, desc: bool) -> Result<KeyValue> {
             } else {
                 -i128::try_from(m).map_err(|_| Error::Decode("an integer key part outside i128".into()))?
             };
+            if matches!(t, Type::Date | Type::Timestamp) && i64::try_from(v).is_err() {
+                return Err(Error::Decode("a date or timestamp key part outside 64 bits".into()));
+            }
             Ok(KeyValue::Int(v))
         }
         Type::Float64 => {
@@ -964,6 +978,7 @@ impl Rows {
     }
 
     /// The answer as the HTTP API's JSON for a GET of a node (`listing` false) or a listing.
+    /// `to_json(false)` of a listing's answer is [`Error::Config`].
     pub fn to_json(&self, listing: bool) -> Result<Value> {
         let mut paths: Vec<String> = vec![];
         let mut stack: Vec<(Map<String, Value>, String)> = vec![];
@@ -1011,7 +1026,9 @@ impl Rows {
         if listing {
             return Ok(json!({"next": self.next, "nodes": tops, "version": version}));
         }
-        let mut v = tops.pop().ok_or_else(|| Error::Decode("a node read without its node".into()))?;
+        // A node read answers with one node and no next page (OliviaDB/oliviadb#952).
+        let one = if tops.len() == 1 && self.next.is_none() { tops.pop() } else { None };
+        let mut v = one.ok_or_else(|| Error::Config("this answer is a listing, not one node: pass true to to_json".into()))?;
         v.insert("version".into(), version.unwrap_or(Value::Null));
         // The HTTP form: "next": {"<listing path>": "<next>"}, one member per cut listing.
         if !self.cuts.is_empty() {
@@ -1094,6 +1111,16 @@ mod tls {
         Ok((Arc::new(cfg), name))
     }
 
+    /// A failed TLS handshake: an untrusted certificate says what to pass.
+    pub(super) fn handshake_error(addr: &str, e: io::Error) -> Error {
+        let untrusted = matches!(e.get_ref().and_then(|i| i.downcast_ref::<rustls::Error>()), Some(rustls::Error::InvalidCertificate(_)));
+        let mut cause = crate::Cause::io_in(format!("{addr}: TLS handshake"), e);
+        if untrusted {
+            cause.append(" (the server's certificate is not trusted: pass ca_file)");
+        }
+        Error::Connect(cause)
+    }
+
     /// The ALPN protocol the server selected must be ours.
     pub(super) fn check_alpn(addr: &str, got: Option<&[u8]>) -> Result<()> {
         if got != Some(ALPN) {
@@ -1114,7 +1141,7 @@ mod tls {
         let _ = sock.set_read_timeout(Some(timeout));
         let _ = sock.set_write_timeout(Some(timeout));
         while conn.is_handshaking() {
-            conn.complete_io(&mut sock).map_err(|e| Error::Connect(crate::Cause::io_in(format!("{addr}: TLS handshake"), e)))?;
+            conn.complete_io(&mut sock).map_err(|e| handshake_error(addr, e))?;
         }
         check_alpn(addr, conn.alpn_protocol())?;
         let rd = sock.try_clone().map_err(Error::connect)?;
@@ -1222,6 +1249,8 @@ pub type LayoutFields = Arc<Vec<(u32, String, String)>>;
 pub const KEEPALIVE: Duration = Duration::from_secs(60);
 
 struct Inner {
+    /// `host:port` of the server (the path of a Unix socket), for the text of errors.
+    at: String,
     /// The fields of every writer layout a descriptor of this connection described, by layout
     /// id (typed code reads a node of an older layout by them; never dropped, a few hundred
     /// bytes per layout).
@@ -1242,6 +1271,10 @@ struct Inner {
     max_streams: usize,
     /// Whether the server sends STARTED first on a change stream (READY repeated `change_started=1`).
     change_started: bool,
+    /// Whether the server has transaction handles (`txn.id` among READY's features).
+    txn_ids: bool,
+    /// Whether the server does credit for change streams ([`CREDIT_FEATURE`]).
+    credit: bool,
     /// Signalled when a stream ends or the connection does.
     slots: Condvar,
 }
@@ -1297,15 +1330,54 @@ enum Received {
 /// (spec `server-limits.md` section 8). See [`Native::busy_retry`].
 pub const BUSY_RETRY: Duration = Duration::from_secs(10);
 
+/// A time drawn from the upper half of `pause`, so that the callers a busy server refused together
+/// do not come back together.
+fn jittered(pause: Duration) -> Duration {
+    let mut r = [0u8; 2];
+    // Without a random source the whole pause is taken.
+    if getrandom::getrandom(&mut r).is_err() {
+        return pause;
+    }
+    pause / 2 + (pause / 2).mul_f64(f64::from(u16::from_le_bytes(r)) / f64::from(u16::MAX))
+}
+
 fn is_busy(e: &Error) -> bool {
     matches!(e, Error::Api(p) if p.status == 503 && p.retryable && (p.kind == "busy" || p.kind.ends_with("/busy")))
 }
 
-/// How many change frames a change stream keeps for a reader that has not read them yet
-/// ([`Native::changes`]; [`Native::changes_buffered`] sets another). The queue is bounded
-/// because the native protocol has no per-stream credit yet: a reader that stays behind would
-/// otherwise grow the client's memory without limit (OliviaDB/oliviadb#310).
+/// How many change frames a change stream of a server without credit (older than 0.6) keeps
+/// for a reader that has not read them yet ([`Native::changes`]; [`Native::changes_buffered`]
+/// sets another). Such a server pushes what it finds, so the queue is bounded and a reader
+/// that stays behind gets an error (OliviaDB/oliviadb#310).
 pub const DEFAULT_CHANGE_BUFFER: usize = 65_536;
+
+/// The most change records a stream holds that the reader has not taken (spec `sdk-dsl.md` 8):
+/// the credit it grants the server ([`Native::changes`]; [`Native::changes_buffered`] sets
+/// another).
+pub const DEFAULT_CHANGE_CREDIT: usize = 256;
+
+/// The feature a server lists when it does credit (spec `sdk-dsl.md` 8, "A server without credit").
+const CREDIT_FEATURE: &str = "watch.start-ack";
+
+/// The credit of one change stream: `CREDIT` is sent once half of the window has been taken.
+struct Grant {
+    window: usize,
+    taken: usize,
+}
+
+impl Grant {
+    /// The credit to grant after one more record was taken, when it is time.
+    fn took(&mut self) -> Option<usize> {
+        self.taken += 1;
+        (self.taken >= (self.window / 2).max(1)).then(|| std::mem::take(&mut self.taken))
+    }
+}
+
+fn credit_frame(stream: u32, n: usize) -> Vec<u8> {
+    let mut b = vec![];
+    put_varint(&mut b, n as u64);
+    frame(op::CREDIT, stream, &b)
+}
 
 /// The error of a change stream whose reader fell `cap` frames behind. The stream was
 /// cancelled on the server; open it again from the position of the last change read.
@@ -1405,6 +1477,74 @@ struct Cell {
     /// connector runs; `cur` is not, so callers that do not need a new connection never wait
     /// for it.
     reconnect: std::sync::Mutex<Reconnect>,
+    /// How long a request of a reconnecting connection is tried again.
+    retry: Retry,
+    /// The connector's next node and how many it has: moved on when a request fails.
+    good: Option<(Arc<std::sync::atomic::AtomicUsize>, usize)>,
+}
+
+/// How long a reconnecting connection tries a request again: at least `retry_for` (default 15 s)
+/// and `retries` (default 3) rounds of the nodes, pausing up to 1 s.
+#[derive(Debug, Clone, Copy)]
+pub struct Retry {
+    pub retry_for: Duration,
+    pub retries: u32,
+}
+
+impl Default for Retry {
+    fn default() -> Retry {
+        Retry { retry_for: Duration::from_secs(15), retries: 3 }
+    }
+}
+
+impl Retry {
+    pub(crate) fn spent(&self, attempt: usize, nodes: usize, start: Instant) -> bool {
+        attempt > self.retries as usize * nodes && start.elapsed() >= self.retry_for
+    }
+}
+
+/// The pause before try `attempt` + 1: 50 ms, doubling, at most 1 s.
+pub(crate) fn retry_pause(attempt: usize) -> Duration {
+    Duration::from_millis(50u64 << (attempt - 1).min(5)).min(Duration::from_secs(1))
+}
+
+/// Whether a request that failed with `e` is tried again: it was not sent, or it changes nothing
+/// or goes under its key, or the server said it was not done.
+pub(crate) fn tried_again(e: &Error, mutating: bool, keyed: bool) -> bool {
+    match e {
+        Error::Connect(c) => !c.final_failure(),
+        Error::Io(_) => !mutating || keyed,
+        Error::Api(p) => p.status == 503 && p.retryable && !is_busy(e),
+        _ => false,
+    }
+}
+
+/// The error when the retries of a request run out: a read that got no answer changed nothing, so
+/// it is unavailable and may be asked again (OliviaDB/oliviadb#969); a write whose first copy got
+/// no answer stays unknown (OliviaDB/oliviadb#659).
+pub(crate) fn given_up(last: Error, mutating: bool, unknown: Option<String>) -> Error {
+    let cause = |x: &Error| match x {
+        Error::Io(c) | Error::Connect(c) => c.to_string(),
+        o => o.to_string(),
+    };
+    match unknown {
+        Some(first) => {
+            let second = cause(&last);
+            if first == second {
+                last
+            } else {
+                Error::io(format!("{first}; the first copy got no answer and sending it again failed: {second}"))
+            }
+        }
+        None => match &last {
+            Error::Io(c) if !mutating => {
+                let p = serde_json::json!({"type": "https://olivia-db.com/problems/unavailable", "title": "unavailable", "status": 503,
+                    "detail": format!("no answer ({c})"), "retryable": true});
+                Error::Api(Problem::from_response(503, &p.to_string()))
+            }
+            _ => last,
+        },
+    }
 }
 
 #[derive(Default)]
@@ -1418,7 +1558,7 @@ fn reconnect_backoff(failures: u32) -> Duration {
     if failures == 0 {
         return Duration::ZERO;
     }
-    Duration::from_millis(50u64.saturating_mul(1u64 << (failures - 1).min(6))).min(Duration::from_secs(2))
+    Duration::from_millis(50u64.saturating_mul(1u64 << (failures - 1).min(6))).min(Duration::from_secs(1))
 }
 
 #[derive(Default, Clone)]
@@ -1544,8 +1684,8 @@ fn route_name(route: u8) -> String {
         0x04 => "TXN",
         0x05 => "WRITE",
         0x08 => "PROPOSAL",
-        0x09 => "VECTOR_SEARCH",
         0x0A => "LAYOUT_GET",
+        0x09 => "VECTOR_SEARCH",
         0x12 => "BATCH_GET",
         0x15 => "FIND",
         r => return format!("{r:#04x}"),
@@ -1576,6 +1716,8 @@ impl Native {
                 closed_by_client: AtomicBool::new(false),
                 observe: RwLock::new(Observe::default()),
                 reconnect: Default::default(),
+                retry: Retry::default(),
+                good: None,
             }),
         }
     }
@@ -1600,18 +1742,43 @@ impl Native {
     /// is never sent again and fails with [`Error::Io`] ([`Error::outcome_unknown`]): read before
     /// you write again. A refusal by the server is returned as it is.
     pub fn reconnecting(connector: impl Fn() -> Result<Native> + Send + Sync + 'static) -> Result<Native> {
-        let first = connector()?;
+        Native::reconnecting_with(Retry::default(), connector)
+    }
+
+    /// [`Native::reconnecting`] that tries a request, and the first connect, again for `retry`.
+    pub fn reconnecting_with(retry: Retry, connector: impl Fn() -> Result<Native> + Send + Sync + 'static) -> Result<Native> {
+        Native::over(retry, None, Box::new(connector))
+    }
+
+    fn over(retry: Retry, good: Option<(Arc<std::sync::atomic::AtomicUsize>, usize)>, connector: Connector) -> Result<Native> {
+        let nodes = good.as_ref().map_or(1, |(_, n)| *n);
+        let start = Instant::now();
+        let mut attempt = 0;
+        let first = loop {
+            match connector() {
+                Ok(n) => break n,
+                Err(e) => {
+                    attempt += 1;
+                    if !tried_again(&e, false, false) || retry.spent(attempt, nodes, start) {
+                        return Err(e);
+                    }
+                    std::thread::sleep(retry_pause(attempt));
+                }
+            }
+        };
         let h = first.handle();
         Ok(Native {
             c: Arc::new(Cell {
                 cur: RwLock::new(h),
-                connector: Some(Box::new(connector)),
+                connector: Some(connector),
                 timeout_ms: AtomicU64::new(TIMEOUT.as_millis() as u64),
                 keepalive_ms: AtomicU64::new(KEEPALIVE.as_millis() as u64),
                 busy_ms: AtomicU64::new(BUSY_RETRY.as_millis() as u64),
                 closed_by_client: AtomicBool::new(false),
                 observe: RwLock::new(Observe::default()),
                 reconnect: Default::default(),
+                retry,
+                good,
             }),
         })
     }
@@ -1626,23 +1793,35 @@ impl Native {
     /// [`Native::connect_tcp_timeout`] for each node: a node that accepts and never answers is
     /// given up after `timeout` and the next one is tried.
     pub fn reconnecting_tcp_timeout(addrs: &[&str], scheme: &str, credential: &str, timeout: Duration) -> Result<Native> {
+        Native::reconnecting_tcp_with(addrs, scheme, credential, timeout, Retry::default())
+    }
+
+    /// [`Native::reconnecting_tcp_timeout`] that tries a request again for `retry`.
+    pub fn reconnecting_tcp_with(addrs: &[&str], scheme: &str, credential: &str, timeout: Duration, retry: Retry) -> Result<Native> {
         let addrs: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
         let (scheme, credential) = (scheme.to_string(), credential.to_string());
-        let good = std::sync::atomic::AtomicUsize::new(0);
-        Native::reconnecting(move || {
-            let mut last = Error::Config("no node address".into());
-            for k in 0..addrs.len() {
-                let i = (good.load(Ordering::Relaxed) + k) % addrs.len();
-                match Native::connect_tcp_timeout(&addrs[i], &scheme, &credential, timeout) {
-                    Ok(n) => {
-                        good.store(i, Ordering::Relaxed);
-                        return Ok(n);
+        let good = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let nodes = (good.clone(), addrs.len().max(1));
+        Native::over(
+            retry,
+            Some(nodes),
+            Box::new(move || {
+                let mut last = Error::Config("no node address".into());
+                let mut settled = None; // spec 2.1: stays the answer after one pass
+                for k in 0..addrs.len() {
+                    let i = (good.load(Ordering::Relaxed) + k) % addrs.len();
+                    match Native::connect_tcp_timeout(&addrs[i], &scheme, &credential, timeout) {
+                        Ok(n) => {
+                            good.store(i, Ordering::Relaxed);
+                            return Ok(n);
+                        }
+                        Err(e) if !e.retryable() => settled = Some(e),
+                        Err(e) => last = e,
                     }
-                    Err(e) => last = e,
                 }
-            }
-            Err(last)
-        })
+                Err(settled.unwrap_or(last))
+            }),
+        )
     }
 
     /// [`Native::reconnecting_tcp`] over TLS ([`Native::connect_tls`]): `addrs` are tried in order,
@@ -1656,23 +1835,36 @@ impl Native {
     /// [`Native::reconnecting_tls`] with the limit given (see [`Native::reconnecting_tcp_timeout`]).
     #[cfg(feature = "tls")]
     pub fn reconnecting_tls_timeout(addrs: &[&str], tls: &TlsOptions, scheme: &str, credential: &str, timeout: Duration) -> Result<Native> {
+        Native::reconnecting_tls_with(addrs, tls, scheme, credential, timeout, Retry::default())
+    }
+
+    /// [`Native::reconnecting_tls_timeout`] that tries a request again for `retry`.
+    #[cfg(feature = "tls")]
+    pub fn reconnecting_tls_with(addrs: &[&str], tls: &TlsOptions, scheme: &str, credential: &str, timeout: Duration, retry: Retry) -> Result<Native> {
         let addrs: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
         let (tls, scheme, credential) = (tls.clone(), scheme.to_string(), credential.to_string());
-        let good = std::sync::atomic::AtomicUsize::new(0);
-        Native::reconnecting(move || {
-            let mut last = Error::Config("no node address".into());
-            for k in 0..addrs.len() {
-                let i = (good.load(Ordering::Relaxed) + k) % addrs.len();
-                match Native::connect_tls_timeout(&addrs[i], &tls, &scheme, &credential, timeout) {
-                    Ok(n) => {
-                        good.store(i, Ordering::Relaxed);
-                        return Ok(n);
+        let good = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let nodes = (good.clone(), addrs.len().max(1));
+        Native::over(
+            retry,
+            Some(nodes),
+            Box::new(move || {
+                let mut last = Error::Config("no node address".into());
+                let mut settled = None; // spec 2.1: stays the answer after one pass
+                for k in 0..addrs.len() {
+                    let i = (good.load(Ordering::Relaxed) + k) % addrs.len();
+                    match Native::connect_tls_timeout(&addrs[i], &tls, &scheme, &credential, timeout) {
+                        Ok(n) => {
+                            good.store(i, Ordering::Relaxed);
+                            return Ok(n);
+                        }
+                        Err(e) if !e.retryable() => settled = Some(e),
+                        Err(e) => last = e,
                     }
-                    Err(e) => last = e,
                 }
-            }
-            Err(last)
-        })
+                Err(settled.unwrap_or(last))
+            }),
+        )
     }
 
     /// How long a request waits for its answer (default [`TIMEOUT`], 30 s; `None`: without a
@@ -1749,7 +1941,7 @@ impl Native {
         loop {
             match self.request_once(mutating, keyed, &f) {
                 Err(e) if is_busy(&e) && start.elapsed() + pause <= limit => {
-                    std::thread::sleep(pause);
+                    std::thread::sleep(jittered(pause));
                     pause = (pause * 2).min(Duration::from_secs(1));
                 }
                 r => return r,
@@ -1767,39 +1959,51 @@ impl Native {
     }
 
     fn request_once<T>(&self, mutating: bool, keyed: bool, f: &impl Fn(&Arc<Handle>) -> Result<T>) -> Result<T> {
-        let h = self.live()?;
-        match f(&h) {
-            Err(e) if self.c.connector.is_some() && !self.c.closed_by_client.load(Ordering::Relaxed) => {
-                let again = match &e {
-                    Error::Connect(_) => true,
-                    Error::Io(_) => !mutating && Native::inner_closed(&h),
-                    _ => false,
-                };
-                if !again {
-                    return Err(e);
-                }
-                // A transaction under an idempotency key is sent again under its key, but its first copy
-                // was sent and got no answer: if the new connection cannot be made, or the second copy
-                // fails to connect, the outcome is unknown, not "not done" (OliviaDB/oliviadb#659).
-                // The causes, not the displays: Display of an `Io` or `Connect` carries its own prefix, which
-                // the `Io` made here adds again.
-                let cause = |x: &Error| match x {
-                    Error::Io(c) | Error::Connect(c) => c.to_string(),
-                    o => o.to_string(),
-                };
-                let lost = |second: Error| Error::io(format!("{}; the first copy got no answer and sending it again failed: {}", cause(&e), cause(&second)));
-                let first_sent = keyed && matches!(e, Error::Io(_));
-                let h2 = match self.replace(&h) {
-                    Ok(h2) => h2,
-                    Err(second) if first_sent && !matches!(second, Error::Closed) => return Err(lost(second)),
-                    Err(second) => return Err(second),
-                };
-                match f(&h2) {
-                    Err(second @ Error::Connect(_)) if first_sent => Err(lost(second)),
-                    r => r,
+        if self.c.connector.is_none() {
+            return f(&self.live()?);
+        }
+        let nodes = self.c.good.as_ref().map_or(1, |(_, n)| *n);
+        let start = Instant::now();
+        let mut attempt = 0;
+        // A keyed write whose answer was lost: what the first copy said.
+        let mut unknown: Option<String> = None;
+        loop {
+            let (h, e) = match self.live() {
+                Ok(h) => match f(&h) {
+                    Ok(v) => return Ok(v),
+                    Err(e) => (Some(h), e),
+                },
+                Err(e) => (None, e),
+            };
+            if self.c.closed_by_client.load(Ordering::Relaxed) {
+                return Err(e);
+            }
+            if !tried_again(&e, mutating, keyed) {
+                return Err(match unknown {
+                    Some(first) if matches!(e, Error::Connect(_)) => given_up(e, mutating, Some(first)),
+                    _ => e,
+                });
+            }
+            if keyed && unknown.is_none() {
+                if let Error::Io(c) = &e {
+                    unknown = Some(c.to_string());
                 }
             }
-            r => r,
+            attempt += 1;
+            if self.c.retry.spent(attempt, nodes, start) {
+                return Err(given_up(e, mutating, unknown));
+            }
+            if let Some(h) = h {
+                // Another node, if there is one.
+                if let Some((good, n)) = &self.c.good {
+                    good.store((good.load(Ordering::Relaxed) + 1) % n, Ordering::Relaxed);
+                }
+                std::thread::sleep(retry_pause(attempt));
+                // A connect that fails here is tried again with the next request.
+                let _ = self.replace(&h);
+            } else {
+                std::thread::sleep(retry_pause(attempt));
+            }
         }
     }
 
@@ -1807,6 +2011,20 @@ impl Native {
     /// type text), the fixed, variant-case and tail fields (`spec/native-protocol.md` 5).
     pub fn layout_fields(&self, id: &str) -> Option<LayoutFields> {
         self.handle().inner.layouts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(id).cloned()
+    }
+
+    /// [`Native::layout_fields`], asking the server (`LAYOUT_GET`) for a layout no descriptor of this
+    /// connection has described; `None` when the server does not have it.
+    pub(crate) fn known_layout(&self, id: &str) -> Result<Option<LayoutFields>> {
+        if let Some(f) = self.layout_fields(id) {
+            return Ok(Some(f));
+        }
+        let (status, v) = self.layout_get(id)?;
+        match status {
+            200 => Ok(Some(Arc::new(crate::dsl::layout_fields_json(&v)))),
+            404 => Ok(None),
+            _ => Err(Error::Decode(format!("layout {id}: status {status}: {v}"))),
+        }
     }
 
     /// Connects over plain TCP (the server serves plain text on loopback only, unless
@@ -1821,6 +2039,7 @@ impl Native {
     /// [`Error::Connect`] after `timeout` instead of hanging, so a connector that tries the
     /// nodes of an HA pair moves on to the next. Default [`CONNECT_TIMEOUT`], 30 s.
     pub fn connect_tcp_timeout(addr: &str, scheme: &str, credential: &str, timeout: Duration) -> Result<Native> {
+        crate::cleartext::warn(addr);
         let s = connect_socket(addr, timeout)?;
         let _ = s.set_nodelay(true);
         let _ = s.set_read_timeout(Some(timeout));
@@ -1830,7 +2049,7 @@ impl Native {
         let ctl = s.try_clone().map_err(Error::connect)?;
         let w = DeadlineWriter::new(s.try_clone().map_err(Error::connect)?, s, timeout);
         let dog = Watchdog::start(ctl.try_clone().map_err(Error::connect)?, timeout);
-        let n = Native::start(Box::new(r), Box::new(w), Box::new(move || drop(d.shutdown(std::net::Shutdown::Both))), scheme, credential)?;
+        let n = Native::start(Box::new(r), Box::new(w), Box::new(move || drop(d.shutdown(std::net::Shutdown::Both))), scheme, credential, addr, timeout)?;
         drop(dog);
         // The reader waits for frames, so the read limit goes; a write keeps its limit (OliviaDB/oliviadb#106),
         // so a peer that stops reading cannot hold a request, and the connection's lock, for ever.
@@ -1856,7 +2075,7 @@ impl Native {
         let ctl = d.try_clone().map_err(Error::connect)?;
         let w = DeadlineWriter::new(w, d.try_clone().map_err(Error::connect)?, timeout);
         let dog = Watchdog::start(d.try_clone().map_err(Error::connect)?, timeout);
-        let n = Native::start(Box::new(r), Box::new(w), Box::new(move || drop(d.shutdown(std::net::Shutdown::Both))), scheme, credential)?;
+        let n = Native::start(Box::new(r), Box::new(w), Box::new(move || drop(d.shutdown(std::net::Shutdown::Both))), scheme, credential, addr, timeout)?;
         drop(dog);
         let _ = ctl.set_read_timeout(None);
         Ok(n)
@@ -1868,7 +2087,7 @@ impl Native {
         let s = std::os::unix::net::UnixStream::connect(path).map_err(|e| Error::Connect(Cause::io_in(path, e)))?;
         let r = s.try_clone().map_err(Error::connect)?;
         let d = s.try_clone().map_err(Error::connect)?;
-        Native::start(Box::new(r), Box::new(s), Box::new(move || drop(d.shutdown(std::net::Shutdown::Both))), scheme, credential)
+        Native::start(Box::new(r), Box::new(s), Box::new(move || drop(d.shutdown(std::net::Shutdown::Both))), scheme, credential, path, CONNECT_TIMEOUT)
     }
 
     /// Shuts the connection down: requests in flight and later ones fail with [`Error::Io`]
@@ -1914,28 +2133,36 @@ impl Native {
         shutdown: Box<dyn Fn() + Send + Sync>,
         scheme: &str,
         credential: &str,
+        at: &str,
+        timeout: Duration,
     ) -> Result<Native> {
+        let t0 = Instant::now();
         // HELLO and AUTH together (spec section 3), then READY and AUTH_OK.
         let both = handshake_frames(scheme, credential);
         let fail = |e: Error| {
             shutdown();
             e
         };
-        wr.write_all(&both).map_err(|e| fail(Error::connect(e)))?;
+        wr.write_all(&both).map_err(|e| fail(handshake_failed(at, t0, timeout, e)))?;
         let mut buf = vec![];
-        let (mut max_frame, mut max_streams, mut change_started) = (1u32 << 20, 1024usize, false);
+        let (mut max_frame, mut max_streams, mut change_started, mut credit) = (1u32 << 20, 1024usize, false, false);
+        let mut txn_ids = false;
         for want in [op::READY, op::AUTH_OK] {
-            let (o, _, body) =
-                read_frame(&mut rd, &mut buf).map_err(|e| fail(Error::connect(e)))?.ok_or_else(|| fail(Error::connect("closed during the handshake")))?;
+            let (o, _, body) = read_frame(&mut rd, &mut buf, max_frame).map_err(|e| fail(handshake_failed(at, t0, timeout, e)))?.ok_or_else(|| {
+                fail(handshake_failed(at, t0, timeout, std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "closed during the handshake")))
+            })?;
             if o == op::ERROR {
-                return Err(fail(problem(&body)));
+                // The stream id is in front of the problem.
+                return Err(fail(problem(body.get(4..).unwrap_or_default())));
             }
             if o != want {
                 return Err(fail(Error::Decode(format!("opcode {o:#04x} in the handshake"))));
             }
             if o == op::READY {
                 // A READY this client cannot read leaves the documented defaults.
-                if let Ok((f, st, cs)) = parse_ready(&body) {
+                if let Ok((f, st, cs, cr, ids)) = parse_ready(&body) {
+                    txn_ids = ids;
+                    credit = cr;
                     max_frame = f;
                     change_started = cs;
                     if let Some(n) = st.filter(|n| *n > 0) {
@@ -1944,7 +2171,9 @@ impl Native {
                 }
             }
         }
+        let at = at.to_string();
         let inner = Arc::new(Inner {
+            at: at.clone(),
             layouts: Mutex::new(HashMap::new()),
             out: Mutex::new(wr),
             streams: Mutex::new(Streams::default()),
@@ -1954,6 +2183,8 @@ impl Native {
             max_frame,
             max_streams,
             change_started,
+            txn_ids,
+            credit,
             slots: Condvar::new(),
         });
         let i2 = inner.clone();
@@ -1963,7 +2194,7 @@ impl Native {
             .spawn(move || {
                 let mut descs: Descs = Arc::new(HashMap::new());
                 let why = loop {
-                    match read_frame(&mut rd, &mut buf) {
+                    match read_frame(&mut rd, &mut buf, i2.max_frame) {
                         Ok(Some((o, flags, body))) => {
                             let stream = u32::from_be_bytes(buf_stream(&body));
                             let body = body[4..].to_vec();
@@ -2019,6 +2250,7 @@ impl Native {
                         Err(e) => break e.to_string(),
                     }
                 };
+                let why = format!("{at}: {why}");
                 let mut st = i2.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let why = st.closed.get_or_insert(why).clone();
                 for (_, tx) in st.open.drain() {
@@ -2062,19 +2294,19 @@ impl Native {
     /// answer came).
     fn mutating(route: u8, params: &[(&str, &str)]) -> bool {
         match route {
-            0x01 | 0x02 | 0x03 | 0x06 | 0x0A | 0x0B | 0x0D | 0x0E | 0x12 | 0x15 => false,
+            0x01 | 0x02 | 0x03 | 0x06 | 0x09 | 0x0A | 0x0B | 0x0D | 0x0E | 0x12 | 0x15 => false,
             0x08 => params.iter().any(|(k, v)| *k == "method" && *v != "GET"),
             // A transaction under an idempotency key may be sent again: the server answers a repeat
             // with the stored result (OliviaDB/oliviadb#322).
-            0x04 => !params.iter().any(|(k, _)| *k == "idempotency-key"),
+            0x04 | 0x05 => !params.iter().any(|(k, _)| *k == "idempotency-key"),
             _ => true,
         }
     }
 
-    /// A transaction under an idempotency key: sent again under it, yet a copy that was sent and got no
+    /// A write under an idempotency key: sent again under it, yet a copy that was sent and got no
     /// answer may have been committed (OliviaDB/oliviadb#659).
     fn keyed(route: u8, params: &[(&str, &str)]) -> bool {
-        route == 0x04 && params.iter().any(|(k, _)| *k == "idempotency-key")
+        matches!(route, 0x04 | 0x05) && params.iter().any(|(k, _)| *k == "idempotency-key")
     }
 
     fn send(h: &Arc<Handle>, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<(u32, Receiver<Received>)> {
@@ -2140,7 +2372,7 @@ impl Native {
             Ok(r) => Ok(r),
             Err(RecvTimeoutError::Timeout) => {
                 Native::cancel_on(h, stream);
-                Err(Error::io(format!("no answer within {ms} ms")))
+                Err(Error::io(format!("{}: timed out: no answer within {ms} ms", h.inner.at)))
             }
             Err(RecvTimeoutError::Disconnected) => Err(Error::io("the connection's reader ended")),
         }
@@ -2294,11 +2526,30 @@ impl Native {
 
     /// `POST /v1/txn`: the HTTP route's status and answer. A body with an `idempotency_key` is also
     /// sent as the request parameter `idempotency-key` and may then be sent again after a lost
-    /// connection (OliviaDB/oliviadb#322).
+    /// connection (OliviaDB/oliviadb#322). One without gets a transaction handle when the server has
+    /// `txn.id`, and its unknown outcome carries it ([`Error::txn_id`]).
     pub fn txn(&self, body: &Value) -> Result<(u16, Value)> {
         match body["idempotency_key"].as_str() {
             Some(k) if !k.is_empty() => self.json(0x04, "", &[("idempotency-key", k)], body.to_string().as_bytes()),
-            _ => self.json(0x04, "", &[], body.to_string().as_bytes()),
+            _ => {
+                let (handle, text) = txn_handle(body, self.has_txn_ids()?)?;
+                self.json(0x04, "", &[], text.as_bytes()).map_err(|e| e.carrying(handle.as_deref()))
+            }
+        }
+    }
+
+    fn has_txn_ids(&self) -> Result<bool> {
+        Ok(self.live()?.inner.txn_ids)
+    }
+
+    /// What became of the write with this handle, as [`crate::Client::outcome`].
+    ///
+    /// # Errors
+    /// [`Error::NotSupported`] when the server has no `txn.id`, else the failure of the request.
+    pub fn outcome(&self, txn_id: &str) -> Result<Value> {
+        match self.txn(&serde_json::json!({"lookup": true, "txn_id": txn_id}))? {
+            (st, v) if (200..300).contains(&st) => Ok(v),
+            (st, v) => Err(Error::Api(Problem::from_response(st, &v.to_string()))),
         }
     }
 
@@ -2308,9 +2559,31 @@ impl Native {
         self.json(0x12, "", &[], body.to_string().as_bytes())
     }
 
+    /// `POST /v1/vector-search/{index}` (route `VECTOR_SEARCH`, spec `native-protocol.md` 4.1): a read.
+    pub fn vector_search(&self, index: &str, body: &Value) -> Result<(u16, Value)> {
+        self.json(0x09, index, &[], body.to_string().as_bytes())
+    }
+
     /// `POST`, `PATCH` or `DELETE /v1/aggregates/{path}`.
     pub fn write(&self, method: &str, path: &str, body: &Value) -> Result<(u16, Value)> {
-        self.json(0x05, path, &[("method", method)], body.to_string().as_bytes())
+        if !self.has_txn_ids()? {
+            return self.json(0x05, path, &[("method", method)], body.to_string().as_bytes());
+        }
+        self.write_handled(method, path, body, &crate::txnid::new_txn_id(&[path]))
+    }
+
+    /// [`Native::write`] under a transaction handle the caller made (parameter `txn-id`).
+    pub fn write_handled(&self, method: &str, path: &str, body: &Value, txn_id: &str) -> Result<(u16, Value)> {
+        if !self.has_txn_ids()? {
+            return Err(crate::txnid::none());
+        }
+        self.json(0x05, path, &[("method", method), ("txn-id", txn_id)], body.to_string().as_bytes()).map_err(|e| e.carrying(Some(txn_id)))
+    }
+
+    /// [`Native::write`] under an idempotency key (parameter `idempotency-key`, spec `schema.md` 6.4):
+    /// it may be sent again after a lost connection.
+    pub fn write_keyed(&self, method: &str, path: &str, body: &Value, key: &str) -> Result<(u16, Value)> {
+        self.json(0x05, path, &[("method", method), ("idempotency-key", key)], body.to_string().as_bytes())
     }
 
     /// `GET /v1/find/{type}`: ask a node type (its path, `Customer/Card`) by the value of the
@@ -2346,7 +2619,7 @@ impl Native {
     }
 
     /// Irreversibly erase an aggregate subject (admin). It needs the confirmation of another
-    /// principal with the admin profile: the first call (`request_state` `None`) answers
+    /// principal with the admin scope: the first call (`request_state` `None`) answers
     /// `(202, {"input_required": ..., "request_state": ...})`; after that principal confirmed at
     /// the URL in it, call again with the `request_state`.
     pub fn agg_erase_subject(&self, aggregate: &str, subject: &str, request_state: Option<&str>) -> Result<(u16, Value)> {
@@ -2390,25 +2663,39 @@ impl Native {
     /// The change stream of native aggregates under `paths`, from a position (`start`,
     /// `now` or a record's), until the returned [`Changes`] is dropped.
     ///
-    /// The queue of changes not yet read holds at most [`DEFAULT_CHANGE_BUFFER`] frames; a
-    /// reader that falls further behind gets an error (status 503, "change buffer full") and
-    /// the stream is cancelled. See [`Native::changes_buffered`].
+    /// The stream is credit-controlled (spec `native-protocol.md` section 3): the server sends
+    /// at most [`DEFAULT_CHANGE_CREDIT`] records more than the reader has taken, so a slow
+    /// reader slows its stream and loses nothing. A server without credit (older than 0.6)
+    /// pushes what it finds; the queue then holds at most [`DEFAULT_CHANGE_BUFFER`] frames and
+    /// a reader further behind gets an error (status 503, "change buffer full"). See
+    /// [`Native::changes_buffered`]. This raw stream ends with the server's errors (for example
+    /// `stream-paused`); [`crate::dsl::Watch::stream`] resumes by itself.
     pub fn changes(&self, paths: &[&str], from: &str) -> Result<Changes> {
-        self.changes_buffered(paths, from, DEFAULT_CHANGE_BUFFER)
+        self.changes_opened(paths, from, DEFAULT_CHANGE_CREDIT, DEFAULT_CHANGE_BUFFER)
     }
 
-    /// As [`Native::changes`] with a queue of at most `capacity` frames (at least 1). When the
-    /// reader is `capacity` frames behind, the frames queued are still delivered, then the next
-    /// read gives the error "change buffer full" (status 503) and the stream is over: the
-    /// server is told to cancel it, and the caller opens it again from the position of the
-    /// last change it read (`from`). There is no per-stream credit in the protocol yet, so
-    /// this is the client's own limit.
+    /// As [`Native::changes`] with at most `capacity` records (at least 1) held for the reader:
+    /// the credit granted, and against a server without credit the bound of the queue.
     pub fn changes_buffered(&self, paths: &[&str], from: &str, capacity: usize) -> Result<Changes> {
+        self.changes_opened(paths, from, capacity, capacity)
+    }
+
+    pub(crate) fn changes_opened(&self, paths: &[&str], from: &str, window: usize, old_cap: usize) -> Result<Changes> {
         let joined = paths.join(" ");
-        let cap = capacity.max(1);
+        let window = window.clamp(1, u32::MAX as usize);
         self.request(false, false, |h| {
-            let (s, rx, queued) = Native::send_bounded(h, 0x06, "", &[("path", &joined), ("from", from)], b"", Some(cap))?;
-            let mut c = Changes { conn: h.clone(), stream: s, rx, queued, start: None };
+            let credit = h.inner.credit;
+            let n = window.to_string();
+            let mut params = vec![("path", joined.as_str()), ("from", from)];
+            if credit {
+                params.push(("credit", &n));
+            }
+            // With credit the server never sends more than the window: the bound then guards
+            // against a server that does (STARTED, END and ERROR are queued too).
+            let cap = if credit { window.saturating_add(8) } else { old_cap.max(1) };
+            let (s, rx, queued) = Native::send_bounded(h, 0x06, "", &params, b"", Some(cap))?;
+            let grant = credit.then_some(Grant { window, taken: 0 });
+            let mut c = Changes { conn: h.clone(), stream: s, rx, queued, start: None, grant };
             if h.inner.change_started {
                 // The server fixes the start before it answers: a write sent after this call
                 // returns is on the stream (spec native-protocol.md 4, "Starting a change stream").
@@ -2436,9 +2723,46 @@ pub struct Changes {
     rx: Receiver<Received>,
     queued: Arc<AtomicUsize>,
     start: Option<String>,
+    grant: Option<Grant>,
 }
 
 impl Changes {
+    /// The next item as [`Iterator::next`] gives it, giving up when `stop` says so while the
+    /// stream is silent (`None`).
+    pub(crate) fn next_until(&mut self, stop: &dyn Fn() -> bool) -> Option<Result<Change>> {
+        loop {
+            match self.rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(r) => return self.item(Ok(r)),
+                Err(RecvTimeoutError::Timeout) if stop() => return None,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+    }
+
+    fn item(&mut self, r: std::result::Result<Received, RecvTimeoutError>) -> Option<Result<Change>> {
+        if r.is_ok() {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+        }
+        match r {
+            Ok(Received::Frame(op::STARTED, ..)) => self.next(),
+            Ok(Received::Overflow(cap)) => Some(Err(overflow_error(cap))),
+            Ok(Received::Frame(op::CHANGE, _, body, descs)) => {
+                if let Some(n) = self.grant.as_mut().and_then(Grant::took) {
+                    let f = credit_frame(self.stream, n);
+                    // A connection that cannot take the frame has ended: the next read says so.
+                    let _ = self.conn.inner.out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).write_all(&f);
+                }
+                Some(Ok(Change { body, descs }))
+            }
+            Ok(Received::Frame(op::END, ..)) => None,
+            Ok(Received::Frame(op::ERROR, _, b, _)) => Some(Err(problem(&b))),
+            Ok(Received::Frame(o, ..)) => Some(Err(Error::Decode(format!("opcode {o:#04x} in a change stream")))),
+            Ok(Received::Closed(why)) => Some(Err(Error::io(why))),
+            Err(_) => None,
+        }
+    }
+
     /// The position the stream starts after, as the server fixed it before it answered
     /// (`STARTED`): every change committed after this call returned is on the stream. `None`
     /// when the server did not confirm it (a server older than the acknowledgement): the start
@@ -2521,20 +2845,8 @@ impl Desc {
 impl Iterator for Changes {
     type Item = Result<Change>;
     fn next(&mut self) -> Option<Result<Change>> {
-        let r = self.rx.recv();
-        if r.is_ok() {
-            self.queued.fetch_sub(1, Ordering::AcqRel);
-        }
-        match r {
-            Ok(Received::Frame(op::STARTED, ..)) => self.next(),
-            Ok(Received::Overflow(cap)) => Some(Err(overflow_error(cap))),
-            Ok(Received::Frame(op::CHANGE, _, body, descs)) => Some(Ok(Change { body, descs })),
-            Ok(Received::Frame(op::END, ..)) => None,
-            Ok(Received::Frame(op::ERROR, _, b, _)) => Some(Err(problem(&b))),
-            Ok(Received::Frame(o, ..)) => Some(Err(Error::Decode(format!("opcode {o:#04x} in a change stream")))),
-            Ok(Received::Closed(why)) => Some(Err(Error::io(why))),
-            Err(_) => None,
-        }
+        let r = self.rx.recv().map_err(|_| RecvTimeoutError::Disconnected);
+        self.item(r)
     }
 }
 
@@ -2546,13 +2858,15 @@ impl Drop for Changes {
 
 /// The body of READY (spec section 3): `version u16; server str; max_frame u32; options`; the
 /// largest frame and the `max_streams` option when it has one.
-fn parse_ready(body: &[u8]) -> Result<(u32, Option<usize>, bool)> {
+fn parse_ready(body: &[u8]) -> Result<(u32, Option<usize>, bool, bool, bool)> {
     let mut r = Rd::new(&body[4.min(body.len())..]);
     r.u16()?;
     r.lp()?;
     let f = r.u32()?;
     let mut streams = None;
     let mut started = false;
+    let mut credit = false;
+    let mut txn_ids = false;
     for _ in 0..r.varint()? {
         let (k, v) = (r.str()?, r.str()?);
         if k == "max_streams" {
@@ -2563,8 +2877,28 @@ fn parse_ready(body: &[u8]) -> Result<(u32, Option<usize>, bool)> {
         if k == "change_started" {
             started = v == "1";
         }
+        if k == "features" {
+            credit = v.split(',').any(|x| x == CREDIT_FEATURE);
+            txn_ids = v.split(',').any(|x| x == crate::txnid::CAPABILITY);
+        }
     }
-    Ok((f, streams, started))
+    Ok((f, streams, started, credit, txn_ids))
+}
+
+/// The handle of a `/v1/txn` body without an idempotency key, and the body to send.
+pub(crate) fn txn_handle(body: &Value, has: bool) -> Result<(Option<String>, String)> {
+    if let Some(h) = body["txn_id"].as_str() {
+        return if has { Ok((Some(h.to_string()), body.to_string())) } else { Err(crate::txnid::none()) };
+    }
+    let text = body.to_string();
+    match serde_json::from_value::<crate::txnid::TxnHead>(body.clone()) {
+        Ok(head) if has && head.wants() => {
+            let h = head.fresh();
+            let text = crate::txnid::with_txn_id(&text, &h);
+            Ok((Some(h), text))
+        }
+        _ => Ok((None, text)),
+    }
 }
 
 /// The HELLO and AUTH frames that open a connection (spec section 3), sent together.
@@ -2600,6 +2934,22 @@ fn encode_request(route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -
 }
 
 /// The body of an ERROR frame as an [`Error`].
+/// No frame is as long as a TLS alert record reads as: the answer of a TLS port to plain bytes.
+fn tls_alert(buf: &[u8]) -> std::io::Result<()> {
+    if buf.starts_with(&[0x15, 0x03]) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, crate::error::TlsAlert));
+    }
+    Ok(())
+}
+
+/// A connect or handshake with `at` that failed with `e`, begun at `t0` with the limit `timeout`.
+fn handshake_failed(at: &str, t0: Instant, timeout: Duration, e: std::io::Error) -> Error {
+    if t0.elapsed() >= timeout {
+        return Error::connect(format!("{at}: the handshake timed out after {} ms", timeout.as_millis()));
+    }
+    Error::Connect(Cause::io_in(format!("{at}: the handshake failed"), e))
+}
+
 fn problem(body: &[u8]) -> Error {
     let mut r = Rd::new(body);
     let parsed = (|| {
@@ -2617,15 +2967,36 @@ fn buf_stream(body: &[u8]) -> [u8; 4] {
     body[..4].try_into().unwrap()
 }
 
+/// `max_frame` where READY has not said another (spec `native-protocol.md` section 2).
+const DEFAULT_MAX_FRAME: u32 = 1 << 20;
+
+/// Refuses a frame longer than the connection accepts, at its header (spec section 2, "The length
+/// a client accepts"): `len` is the length field. READY may carry a smaller `max_frame` than the
+/// default. A CHANGE (two nodes) and the last ROWS frame of a result (a tree read's cut listings)
+/// may be four times as long.
+fn check_length(len: usize, opcode: u8, flags: u8, max_frame: u32) -> std::io::Result<()> {
+    let long = opcode == op::CHANGE || (opcode == op::ROWS && flags & MORE == 0);
+    let most = u64::from(max_frame.max(DEFAULT_MAX_FRAME)) * if long { 4 } else { 1 };
+    let size = len as u64 + 4;
+    if size > most {
+        return Err(std::io::Error::other(format!("a frame of {size} bytes, above max_frame (at most {most} here)")));
+    }
+    Ok(())
+}
+
 /// One frame: opcode, flags, and the stream id followed by the body.
-fn read_frame(rd: &mut dyn Read, buf: &mut Vec<u8>) -> std::io::Result<Option<(u8, u8, Vec<u8>)>> {
+fn read_frame(rd: &mut dyn Read, buf: &mut Vec<u8>, max_frame: u32) -> std::io::Result<Option<(u8, u8, Vec<u8>)>> {
     loop {
+        tls_alert(buf)?;
         if buf.len() >= 4 {
             let len = u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize;
             if len < 6 {
                 return Err(std::io::Error::other("a frame shorter than its header"));
             }
             let total = 4usize.checked_add(len).ok_or_else(|| std::io::Error::other("a frame length that overflows"))?;
+            if buf.len() >= 6 {
+                check_length(len, buf[4], buf[5], max_frame)?;
+            }
             if buf.len() >= total {
                 let f: Vec<u8> = buf.drain(..total).collect();
                 return Ok(Some((f[4], f[5], f[6..].to_vec())));
@@ -2698,7 +3069,8 @@ mod tests {
     fn a_transaction_under_a_key_is_not_a_mutating_request() {
         assert!(!Native::mutating(0x04, &[("idempotency-key", "k")]));
         assert!(Native::mutating(0x04, &[]));
-        assert!(Native::mutating(0x05, &[("idempotency-key", "k")]));
+        assert!(!Native::mutating(0x05, &[("idempotency-key", "k")]));
+        assert!(Native::mutating(0x05, &[]));
     }
 
     /// A CHANGE frame of an erased data subject (spec native-protocol.md 6.2: cflags bit 2, no
@@ -2853,6 +3225,7 @@ mod tests {
         let d = down.clone();
         let (tx, rx) = channel();
         let inner = Inner {
+            at: "test".into(),
             layouts: Mutex::new(HashMap::new()),
             out: Mutex::new(Box::new(Vec::new())),
             streams: Mutex::new(Streams::default()),
@@ -2862,6 +3235,8 @@ mod tests {
             max_frame: 1 << 20,
             max_streams: 8,
             change_started: false,
+            txn_ids: false,
+            credit: false,
             slots: Condvar::new(),
         };
         inner.streams.lock().unwrap().open.insert(1, Tx { tx: channel().0, bound: None });
@@ -3143,5 +3518,216 @@ mod tests {
 
         // Keep seed used so clippy is happy.
         seed.clear();
+    }
+
+    // ---- the byte-level vectors of the specification (conformance/native-frames.json,
+    // OliviaDB/oliviadb#437): bytes written from the specification by an encoder of its own ----
+
+    fn vectors() -> Value {
+        let v: Value = serde_json::from_str(include_str!("../tests/conformance/native-frames.json")).unwrap();
+        assert_eq!(v["version"], 1, "a conformance version this client does not know");
+        v
+    }
+
+    fn unhex(v: &Value) -> Vec<u8> {
+        let s = v.as_str().unwrap();
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    fn message(name: &str) -> (Vec<u8>, Value) {
+        let v = vectors();
+        let m = v["messages"].as_array().unwrap().iter().find(|m| m["name"] == name).unwrap_or_else(|| panic!("no vector {name}")).clone();
+        (unhex(&m["body"]), m["entries"].clone())
+    }
+
+    fn vector_descs() -> Descs {
+        let (body, _) = message("describe");
+        let (id, d) = describe(&body).unwrap();
+        Arc::new(HashMap::from([(id, Arc::new(d))]))
+    }
+
+    fn vector_rows(name: &str) -> Rows {
+        let (body, _) = message(name);
+        Rows {
+            frames: vec![(body, vector_descs())],
+            version: None,
+            next: None,
+            base: String::new(),
+            applied_through: None,
+            tokens: None,
+            cuts: BTreeMap::new(),
+        }
+    }
+
+    /// Everything a caller can ask of an answer of one DESCRIBE and one ROWS body.
+    fn read_answer(describe_body: Vec<u8>, rows_body: Vec<u8>) -> Result<()> {
+        let (id, d) = describe(&describe_body)?;
+        let descs: Descs = Arc::new(HashMap::from([(id, Arc::new(d))]));
+        let rows = Rows {
+            frames: vec![(rows_body, descs)],
+            version: None,
+            next: None,
+            base: String::new(),
+            applied_through: None,
+            tokens: None,
+            cuts: BTreeMap::new(),
+        };
+        for node in rows.nodes() {
+            let node = node?;
+            node.key_parts()?;
+            let _ = (node.segment(), node.ordinal(), node.to_json("", true)?);
+            for f in &node.desc().fields {
+                let _ = (node.str(f), node.int(f), node.decimal(f), node.timestamp(f), node.date(f), node.json(f));
+            }
+        }
+        Ok(())
+    }
+
+    /// Spec conformance/native-refusals.json (native-protocol.md section 5, "What a client
+    /// refuses"): read, or refused as a protocol error and with no other error
+    /// (OliviaDB/oliviadb#967).
+    #[test]
+    fn what_is_read_and_what_is_refused_conforms_to_the_cases() {
+        let file: Value = serde_json::from_str(include_str!("../tests/conformance/native-refusals.json")).unwrap();
+        let mut wrong = vec![];
+        for c in file["cases"].as_array().unwrap() {
+            let name = c["name"].as_str().unwrap();
+            let got = std::panic::catch_unwind(|| read_answer(unhex(&c["describe"]), unhex(&c["rows"])));
+            match (c["outcome"].as_str().unwrap(), got) {
+                ("read", Ok(Ok(()))) | ("refused", Ok(Err(Error::Decode(_)))) => {}
+                (want, Ok(r)) => wrong.push(format!("{name}: {want}, got {r:?}")),
+                (want, Err(_)) => wrong.push(format!("{name}: {want}, got a panic")),
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn varints_and_frames_conform_to_the_vectors() {
+        let v = vectors();
+        for c in v["varints"].as_array().unwrap() {
+            let (value, bytes): (u64, Vec<u8>) = (c["value"].as_str().unwrap().parse().unwrap(), unhex(&c["hex"]));
+            let mut out = vec![];
+            put_varint(&mut out, value);
+            assert_eq!(out, bytes, "{c}");
+            let mut r = Rd::new(&bytes);
+            assert_eq!(r.varint().unwrap(), value, "{c}");
+            assert!(r.done(), "{c}");
+        }
+        for c in v["frames"].as_array().unwrap().iter().chain(v["messages"].as_array().unwrap()) {
+            let (op, flags, stream) = (c["op"].as_u64().unwrap() as u8, c["flags"].as_u64().unwrap() as u8, c["stream"].as_u64().unwrap() as u32);
+            let (body, bytes) = (unhex(&c["body"]), unhex(&c["bytes"]));
+            // The frame reader splits the bytes as the vectors say.
+            let mut buf = vec![];
+            let (rop, rflags, rest) = read_frame(&mut &bytes[..], &mut buf, DEFAULT_MAX_FRAME).unwrap().unwrap();
+            assert_eq!((rop, rflags, u32::from_be_bytes(buf_stream(&rest)), &rest[4..]), (op, flags, stream, &body[..]), "{}", c["name"]);
+            // The frame writer (it never sets a flag) writes them.
+            if flags == 0 {
+                assert_eq!(frame(op, stream, &body), bytes, "{}", c["name"]);
+            }
+        }
+        // A request is written as the vector says.
+        let (body, _) = message("request-get");
+        assert_eq!(encode_request(0x01, "Account/A1", &[("limit", "2")], b""), body);
+        let (body, _) = message("request-txn");
+        assert_eq!(encode_request(0x04, "", &[], b"{}"), body);
+        // An ERROR body is read as the HTTP problem it carries.
+        let (body, _) = message("error-404");
+        assert!(matches!(problem(&body), Error::Api(p) if p.status == 404), "an error 404");
+    }
+
+    #[test]
+    fn descriptors_conform_to_the_vectors() {
+        for (name, id, presence) in [("describe", 1u64, false), ("describe-with-presence", 2, true)] {
+            let (body, entries) = message(name);
+            let (got, d) = describe(&body).unwrap();
+            assert_eq!(got, id, "{name}");
+            let layout: String = (0..32).map(|b| format!("{b:02x}")).collect();
+            assert_eq!(entries[1][1].as_str().unwrap(), layout, "{name}: the vector's layout bytes are 00 01 .. 1f");
+            assert_eq!((d.layout.as_str(), d.type_path.as_str()), (format!("sha256:{layout}").as_str(), "Account"), "{name}");
+            assert_eq!(d.key.iter().map(|k| k.0.as_str()).collect::<Vec<_>>(), ["id"], "{name}");
+            let f: Vec<_> =
+                d.fields.iter().map(|f| (f.number, f.name.as_str(), f.type_text.as_str(), f.tail, f.offset, f.length, f.scale, f.shown, f.presence)).collect();
+            assert_eq!(
+                f,
+                [
+                    (1, "name", "string(4)", false, 0, 4, 0, 1, None),
+                    (2, "ssn", "string(4)", false, 4, 4, 0, 2, None),
+                    (3, "balance", "decimal(18,2)", false, 8, 10, 2, 1, presence.then_some((18, 0))),
+                ],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn rows_conform_to_the_vectors() {
+        let key = |n: &str| unhex(&serde_json::json!(n));
+        // The first frame: base present (bit 2), one node.
+        let r = vector_rows("rows-first");
+        let (_, f, v, next, base, async_, tokens, cuts) = Rows::head(&r.frames[0].0).unwrap();
+        assert_eq!((f, v, next, base.as_deref(), async_, tokens, cuts.len()), (0x04, None, None, Some(""), None, None, 0));
+        let nodes: Vec<_> = r.nodes().map(|n| n.unwrap()).collect();
+        assert_eq!(nodes.len(), 1);
+        let (n, d) = (&nodes[0], nodes[0].desc());
+        assert_eq!((n.depth, n.key), (0, key("010041310001").as_slice()));
+        assert_eq!(n.str(&d.field("name").unwrap()), Some("Ann"));
+        assert_eq!(n.decimal(&d.field("balance").unwrap()), Some((1234567, 2)));
+        assert_eq!(n.key_parts().unwrap(), vec![KeyValue::Str("A1".into())]);
+        // The last frame: version, next and cuts (bits 0, 1, 5); a node with lists and masks.
+        let r = vector_rows("rows-last");
+        let (_, f, v, next, base, _, _, cuts) = Rows::head(&r.frames[0].0).unwrap();
+        assert_eq!((f, v, next.as_deref(), base), (0x23, Some(100), Some("A2"), None));
+        assert_eq!(cuts, BTreeMap::from([("Account/A1/Entry".to_string(), "7".to_string())]));
+        let nodes: Vec<_> = r.nodes().map(|n| n.unwrap()).collect();
+        assert_eq!(nodes[0].lists, Some(vec!["Entry".to_string()]));
+        assert_eq!(nodes[0].json(&nodes[0].desc().field("ssn").unwrap()), Some(serde_json::json!("***")));
+        // SEARCH: tokens (bit 4); parent and score on the node (1.5 is 0x3fc00000).
+        let r = vector_rows("rows-search");
+        assert_eq!(Rows::head(&r.frames[0].0).unwrap().6, Some(42));
+        let nodes: Vec<_> = r.nodes().map(|n| n.unwrap()).collect();
+        assert_eq!((nodes[0].parent, nodes[0].score), (Some("Account/A1"), Some(1.5)));
+        // LOOKUP: async state (bit 3), a node with a hit, then an entry without a node.
+        let r = vector_rows("rows-lookup");
+        assert_eq!(Rows::head(&r.frames[0].0).unwrap().5, Some((55, true)));
+        let entries: Vec<_> = r.entries().map(|e| e.unwrap()).collect();
+        assert_eq!(entries.len(), 2);
+        assert!(matches!(&entries[0], Entry::Node(n) if n.hit == Some("Account/A1/Entry/1")));
+        assert!(matches!(&entries[1], Entry::Paths("Account/A9", "Account/A9/Entry/2")));
+    }
+
+    #[test]
+    fn changes_conform_to_the_vectors() {
+        let id = "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf";
+        for (name, position, op, version, sides) in [("change-insert", "p1", "insert", 7, (false, true)), ("change-replace", "p2", "replace", 8, (true, true))]
+        {
+            let (body, _) = message(name);
+            let j = Change { body, descs: vector_descs() }.to_json().unwrap();
+            assert_eq!(
+                (j["position"].as_str(), j["op"].as_str(), j["key"].as_str(), &j["version"]),
+                (Some(position), Some(op), Some(id), &serde_json::json!(version)),
+                "{name}: {j}"
+            );
+            assert_eq!((j.get("before").is_some(), j.get("after").is_some()), sides, "{name}: {j}");
+            assert_eq!(j["after"]["name"], "Ann", "{name}: {j}");
+        }
+        let (body, _) = message("change-erased");
+        let j = Change { body, descs: vector_descs() }.to_json().unwrap();
+        assert_eq!(
+            (j["erased"].as_bool(), j["op"].as_str(), j["path"].as_str(), j["type"].as_str(), &j["node_key"]),
+            (Some(true), Some("delete"), Some("Account/A1"), Some("Account"), &serde_json::json!({"id": "A1"})),
+            "{j}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod jitter_tests {
+    #[test]
+    fn a_busy_pause_is_drawn_from_its_upper_half() {
+        let pause = std::time::Duration::from_millis(200);
+        let drawn: Vec<_> = (0..200).map(|_| super::jittered(pause)).collect();
+        assert!(drawn.iter().all(|d| *d >= pause / 2 && *d <= pause), "{drawn:?}");
+        assert!(drawn.iter().any(|d| *d != drawn[0]), "not one value for all callers");
     }
 }

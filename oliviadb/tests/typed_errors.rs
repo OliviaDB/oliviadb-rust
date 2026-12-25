@@ -35,8 +35,8 @@ fn a_changed_version_and_a_failed_check() {
 #[test]
 fn conflicts_by_reason() {
     let t = "https://olivia-db.com/problems/conflict";
-    let u = err(409, &format!(r#"{{"type":"{t}","reason":"unique-index","index":"posting_by_ref","existing":"Posting/1","op_index":2}}"#));
-    assert_eq!(u.refusal(), Some(Refusal::Unique { index: Some("posting_by_ref"), existing: Some("Posting/1"), op_index: Some(2) }));
+    let u = err(409, &format!(r#"{{"type":"{t}","reason":"unique-index","index":"posting_by_ref","existing":"Posting/1","path":"Posting/2","op_index":2}}"#));
+    assert_eq!(u.refusal(), Some(Refusal::Unique { index: Some("posting_by_ref"), existing: Some("Posting/1"), op_index: Some(2), path: Some("Posting/2") }));
     assert_eq!(
         err(409, &format!(r#"{{"type":"{t}","reason":"exists","path":"Account/A1"}}"#)).refusal(),
         Some(Refusal::Exists { existing: None, op_index: None, path: Some("Account/A1") })

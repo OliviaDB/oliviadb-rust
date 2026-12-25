@@ -128,7 +128,7 @@ fn check_fmt_and_codegen_round_trip() {
         let mut v: Vec<String> = body
             .lines()
             .filter_map(|l| l.trim().strip_prefix("pub ").and_then(|l| l.split(':').next()).map(str::to_string))
-            .filter(|n| !["path", "is_tree", "ordinal", "accounts", "txns", "notes"].contains(&n.as_str()) && !n.contains(' '))
+            .filter(|n| !["path", "sdk_origin", "is_tree", "ordinal", "accounts", "txns", "notes"].contains(&n.as_str()) && !n.contains(' '))
             .collect();
         v.sort();
         v
@@ -152,7 +152,7 @@ fn plan_accepts_compatible_and_refuses_incompatible() {
     assert!(ok.text.contains("plan accepted"), "{}", ok.text);
     let wide = d.join("wide.olv");
     std::fs::write(&wide, bank(2).olv().unwrap().replace("key id: string(12)", "key id: string(20)")).unwrap();
-    assert_eq!(run(&cli, &["schema", "plan", wide.to_str().unwrap(), "--against", deployed.to_str().unwrap()]).0, 2);
+    assert_eq!(run(&cli, &["schema", "plan", wide.to_str().unwrap(), "--against", deployed.to_str().unwrap()]).0, 3);
     std::fs::remove_dir_all(d).unwrap();
 }
 
@@ -275,10 +275,12 @@ fn the_command_line_emits_and_plans() {
     let args: Vec<String> = ["emit", "--out", out.to_str().unwrap(), "--plan", deployed.to_str().unwrap()].map(String::from).to_vec();
     assert_eq!(oliviadb::schema::cli::run(&bank(2), &args), 0);
     assert!(std::fs::read_to_string(&out).unwrap().contains("version 2"));
-    // A deployed key part of another type: the plan refuses (exit code 2).
+    // A deployed key part of another type: the plan refuses (exit code 3).
     std::fs::write(&deployed, bank(1).olv().unwrap().replace("key id: string(12)", "key id: string(20)")).unwrap();
-    assert_eq!(oliviadb::schema::cli::run(&bank(2), &args), 2);
-    assert_eq!(oliviadb::schema::cli::run(&bank(1), &["--bogus".into()]), 3);
+    assert_eq!(oliviadb::schema::cli::run(&bank(2), &args), 3);
+    assert_eq!(oliviadb::schema::cli::run(&bank(1), &["--help".into()]), 0);
+    assert_eq!(oliviadb::schema::cli::run(&bank(1), &["-h".into()]), 0);
+    assert_eq!(oliviadb::schema::cli::run(&bank(1), &["--bogus".into()]), 2);
     std::fs::remove_dir_all(d).unwrap();
 }
 
@@ -305,5 +307,96 @@ fn optional_fields_are_emitted_with_the_keyword() {
     let text = Schema::new("p", 1).node::<Person>().olv().unwrap();
     for line in ["1 nick: string(20) optional pii", "2 age: int64 optional", "3 note: text optional", "4 name: text\n"] {
         assert!(text.contains(&format!("  {line}")), "{line} missing in\n{text}");
+    }
+}
+
+/// schema.md 4.22: `name: type`, `renamed from`, `removed`.
+#[test]
+fn numbers_may_be_left_to_the_lock_file() {
+    #[derive(oliviadb::Node)]
+    #[olv(aggregate, removed = "memo")]
+    #[allow(dead_code)]
+    struct A {
+        #[olv(key, ty = "string(4)")]
+        id: String,
+        #[olv(field, ty = "string(8)", renamed_from = "name")]
+        full: String,
+        #[olv(field, optional)]
+        born: i64,
+    }
+    assert_eq!(
+        oliviadb::schema::Schema::new("s", 1).node::<A>().olv().unwrap(),
+        "schema s version 1\n\naggregate A {\n  key id: string(4)\n  removed memo\n  full: string(8) renamed from name\n  born: int64 optional\n}\n"
+    );
+}
+
+#[test]
+fn emits_conformance_fixture_refuses_duplicate_numbers_and_supports_help() {
+    #[derive(oliviadb::Node)]
+    #[olv(aggregate, name = "Customer", history = "7y", subject = "id")]
+    struct ConfCustomer {
+        #[olv(key, ty = "string(12)")]
+        id: String,
+        #[olv(field = 1, ty = "string(80)", pii = "name", label = "Full name")]
+        name: String,
+        #[olv(field = 2)]
+        active: bool,
+        #[olv(field = 3, ty = "string(120)", optional)]
+        email: String,
+        #[olv(field = 4, ty = "enum { active = \"A\", closed = \"C\" }")]
+        status: String,
+        #[olv(field = 5, name = "Größe")]
+        groesse: i32,
+    }
+
+    #[derive(oliviadb::Node)]
+    #[olv(child, parent = ConfCustomer, name = "Account", unique)]
+    struct ConfAccount {
+        #[olv(key, ty = "string(20)")]
+        number: String,
+        #[olv(field = 1, ty = "decimal(18,2)")]
+        balance: String,
+        #[olv(field = 2, ty = "date")]
+        opened: String,
+        #[olv(field = 3, ty = "timestamp")]
+        updated: String,
+    }
+
+    let s = Schema::new("conformance", 1)
+        .node::<ConfCustomer>()
+        .node::<ConfAccount>()
+        .index(Index::new::<ConfCustomer>("customer_by_email", &["email"]).unique())
+        .index(Index::new::<ConfAccount>("account_by_opened", &["opened desc"]).asynchronous())
+        .profile(Profile::new("app").service("app").line("get Customer/{id}/**").line("list Customer limit 50"));
+    let got = s.olv().unwrap();
+    assert_eq!(got, include_str!("fixtures/conformance.olv"));
+
+    // Duplicate field numbers refused before invoking oliviadb.
+    #[derive(oliviadb::Node)]
+    #[olv(aggregate)]
+    struct Dup {
+        #[olv(key, ty = "string(4)")]
+        id: String,
+        #[olv(field = 1, ty = "string(3)")]
+        a: String,
+        #[olv(field = 1)]
+        b: i32,
+    }
+    let dup = Schema::new("dup", 1).node::<Dup>();
+    let err = dup.olv().unwrap_err();
+    assert!(err.to_string().contains("field number 1 used twice"), "{err}");
+    assert_eq!(oliviadb::schema::cli::run(&dup, &["emit".into()]), 3);
+    assert_eq!(oliviadb::schema::cli::run(&s, &["--help".into()]), 0);
+    assert_eq!(oliviadb::schema::cli::run(&s, &["-h".into()]), 0);
+    assert_eq!(oliviadb::schema::cli::run(&s, &["--bogus".into()]), 2);
+
+    if let Some(cli_path) = cli() {
+        let d = dir("conf");
+        let file = d.join("conformance.olv");
+        s.write(&file).unwrap();
+        let (code, out) = run(&cli_path, &["schema", "check", file.to_str().unwrap()]);
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(run(&cli_path, &["schema", "fmt", file.to_str().unwrap()]).1, got);
+        std::fs::remove_dir_all(d).unwrap();
     }
 }

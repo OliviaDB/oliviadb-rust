@@ -74,3 +74,45 @@ fn a_key_of_another_length_is_refused_before_a_request() {
     assert!(t.calls.lock().unwrap().is_empty());
     assert!(db.txn_keyed(&"x".repeat(255), |tx| tx.delete(NotePath)).is_ok());
 }
+
+/// A transport that answers 504 `outcome-unknown` a number of times before the stored result.
+struct Unknown {
+    left: Mutex<usize>,
+    bodies: Arc<Mutex<Vec<String>>>,
+}
+
+impl Transport for Unknown {
+    fn send(&self, _: &str, _: &str, body: Option<&str>) -> Result<(u16, String)> {
+        self.bodies.lock().unwrap().push(body.unwrap_or("").to_string());
+        let mut left = self.left.lock().unwrap();
+        if *left > 0 {
+            *left -= 1;
+            return Ok((504, r#"{"type":"https://olivia-db.com/problems/outcome-unknown","status":504,"retryable":false}"#.into()));
+        }
+        Ok((200, r#"{"version":8,"results":[{"op":"delete"}],"replayed":true}"#.into()))
+    }
+}
+
+fn unknown(times: usize) -> (Db, Arc<Mutex<Vec<String>>>) {
+    let bodies = Arc::new(Mutex::new(vec![]));
+    (Db::new(Conn::Http(Box::new(Unknown { left: Mutex::new(times), bodies: bodies.clone() }))), bodies)
+}
+
+/// `network-api.md`, `POST /v1/txn`: a repeat under the key answers the stored result, so a keyed
+/// transaction of unknown outcome is sent again; one without a key never is.
+#[test]
+fn a_504_is_sent_again_under_the_key_only_and_not_for_ever() {
+    let (db, bodies) = unknown(2);
+    assert_eq!(db.txn_keyed("pay-1", |tx| tx.delete(NotePath)).unwrap().replayed, Some(true));
+    let sent = bodies.lock().unwrap().clone();
+    assert_eq!(sent.len(), 3);
+    assert!(sent.iter().all(|b| b == &sent[0]));
+
+    let (db, bodies) = unknown(1);
+    assert!(db.txn(|tx| tx.delete(NotePath)).unwrap_err().outcome_unknown());
+    assert_eq!(bodies.lock().unwrap().len(), 1);
+
+    let (db, bodies) = unknown(99);
+    assert!(db.txn_keyed("pay-2", |tx| tx.delete(NotePath)).unwrap_err().outcome_unknown());
+    assert_eq!(bodies.lock().unwrap().len(), 4, "one send and three more");
+}

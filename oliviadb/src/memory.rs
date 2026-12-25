@@ -207,17 +207,17 @@ impl Client {
         self.post("/v1/memory/facts/retract", json!({"fact_id": fact_id, "reason": reason}), false)
     }
 
-    /// Consolidation (admin profile).
+    /// Consolidation (admin scope).
     pub fn consolidate(&self, cool_after_days: Option<u32>) -> Result<Value> {
         self.post("/v1/memory/consolidate", json!({"cool_after_days": cool_after_days}), false)
     }
 
-    /// Everything memory holds about a data subject (admin profile).
+    /// Everything memory holds about a data subject (admin scope).
     pub fn export_subject(&self, entity: &str) -> Result<Value> {
         self.post("/v1/admin/subjects/export", json!({"entity": entity}), true)
     }
 
-    /// Erase a data subject (admin profile). The first call answers
+    /// Erase a data subject (admin scope). The first call answers
     /// `{"input_required": {...the confirmation URL...}, "request_state": ...}`; after a
     /// person confirmed, call again with that `request_state`.
     pub fn erase_subject(&self, entity: &str, request_state: Option<&str>) -> Result<Value> {

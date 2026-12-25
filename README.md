@@ -61,15 +61,15 @@ defines (`retryable` in its problem documents):
   nodes;
 * a 504 `outcome-unknown` and every other answer are returned: `Error::outcome_unknown()`
   says a write may or may not be in, and `Problem::version` the version to read it at;
-* a request that could not be sent (no connection) goes to the next node; a connection lost
-  after sending is retried for reads only (`Error::Io` for a write: outcome unknown).
+* a request that could not be sent (no connection) goes to the next node; a connection lost after sending is retried for reads and for writes under an idempotency key only
+  (`Error::Io` for any other write: outcome unknown).
 
 ## Threads and lifecycle
 
 | Type | Share across threads? | How many | Closing, reconnecting |
 |---|---|---|---|
 | `Client` (HTTP) | yes: `Send + Sync`, clones share it | one per process | nothing to close; the next request after a server restart connects again; with several nodes it fails over |
-| `native::Native` | yes: `Send + Sync`, clones are the same connection; requests run at once, each on its own stream | one per process; a few when many threads issue small reads in a tight loop (the server serves one connection's small reads in turn) | `close()` or the last handle dropped; idle connections send PING every 60 s (`set_keepalive`); one that ended is not reconnected by `connect_*` (a request fails as not sent, `is_closed()` says so); `Native::reconnecting(..)` / `reconnecting_tcp(nodes, ..)` connects again by itself, sends a read again and never a write that was sent (`Error::Io`, outcome unknown); a request waits 30 s (`set_timeout`) |
+| `native::Native` | yes: `Send + Sync`, clones are the same connection; requests run at once, each on its own stream | one per process; a few when many threads issue small reads in a tight loop (the server serves one connection's small reads in turn) | `close()` or the last handle dropped; idle connections send PING every 60 s (`set_keepalive`); one that ended is not reconnected by `connect_*` (a request fails as not sent, `is_closed()` says so); `Native::reconnecting(..)` / `reconnecting_tcp(nodes, ..)` connects again by itself, sends a read again and never a write that was sent without an idempotency key (`Error::Io`, outcome unknown); a request waits 30 s (`set_timeout`) |
 | `dsl::Db` (typed) | yes: `Send + Sync` | one per process, over a `Client` or a `Native` | its connection's |
 | `dsl::Txn` | no: the closure of `Db::txn` gets it on its own thread | one per transaction | sent when the closure returns |
 | `native::Changes`, `EventStream` | `Send`; one thread reads it | one per watch | dropped: cancelled |
@@ -107,15 +107,19 @@ Where a listing continues: `page.cursor()` is the cursor of the next page, as th
 (`list(..).after(page.cursor().unwrap())`, or `continue_after(&page)`); `after("key")` takes a key
 to encode. Two conditions on one field of a `Where` are both sent (`posted_cmp(Ge, a).posted_cmp(Le, b)`).
 
-A change stream (`Native::changes`, `AsyncNative::changes`) keeps at most `DEFAULT_CHANGE_BUFFER`
-(65,536) frames for a reader that is behind; `changes_buffered(paths, from, capacity)` sets another.
-Past the bound the reader gets the frames kept, then the error `503 change buffer full`, and the
-stream is cancelled (other requests of the connection are not affected); open it again from the
-position of the last change read. The protocol has no per-stream credit yet.
+A change stream (`db.watch(..).stream()`, `db.changes(..)` of the version 2 handle) works over HTTP and
+the native protocol and the pace of the reader is its flow control: at most `.buffer(n)` records (default
+256) are held, a slow loop slows the stream and nothing is dropped. `position()` is where to open it again;
+it resumes by itself after a pause, a lost connection or a busy server, and a position older than the
+history kept is `Error::position_expired()`. The raw `Native::changes` and `AsyncNative::changes` use the
+same credit (`changes_buffered(paths, from, capacity)` sets it) and do not resume; against a server without
+credit (older than 0.6) they keep at most `DEFAULT_CHANGE_BUFFER` (65,536) frames and end with `503 change
+buffer full`.
 
 `db.txn(f)` runs `f` again after a 412, so `f` **may run several times** (`t.attempt()` is the
 number of the run, from 1; `db.txn_with(retries, f)` and `txn_async_with` set how often, `0` for one
-run, default `TXN_RETRIES`): keep mail, files and metrics out of it. `t.get` is a plain read of the
+run, default `TXN_RETRIES`): keep mail, files and metrics out of it. Before the k-th further run
+the call waits a random time of 1 ms to min(20 * 2^(k-1), 200) ms. `t.get` is a plain read of the
 newest version, not part of the transaction; `t.unchanged_since` or `t.update_checked` make the
 commit depend on it. A typed path must name its type (`Path::require_type`; a call with a path of
 another type or level is `Error::Config`, nothing sent), and a write cannot address an ordered
@@ -152,19 +156,19 @@ token)`, or `Client::new(oliviadb_client)` for several nodes and other settings.
 With the feature `testing`, `oliviadb::testing::OliviaDbContainer` runs the server with your schema and keys in
 a Docker container (the `docker` command, no other crate): `http`, `connect`, `restart_with`, `cli`,
 restart-free `fresh_tenant` and NDJSON fixtures. Four ways to a server in a test (the core's
-[testing page](https://olivia-db.com/testing/) has the details):
+[testing page](https://docs.olivia-db.com/latest/testing/) has the details):
 
 ```rust
 use oliviadb::testing::OliviaDbContainer;
 
 // 1. A container: data survives restart_with(...), for tests of a schema's evolution.
-let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.6.13").schema("ledger.olv");
+let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.7.0").schema("ledger.olv");
 db.add_key("teller")?;
 db.start()?;
 
 // 2. An ephemeral container (server 0.5.0 or newer): the store is a temporary directory, no syncs,
 //    thrown away when the server ends. restart_with is refused.
-let mut fast = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.6.13").schema("ledger.olv").ephemeral();
+let mut fast = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.7.0").schema("ledger.olv").ephemeral();
 fast.add_key("teller")?;
 fast.start()?;
 ```
@@ -186,11 +190,12 @@ Host ports are random (20000-29999) and the Docker container has no name unless 
    ```
 
 4. **In process:** the crate `oliviadb-embedded` runs the server's handlers for a schema in the test's own
-   process (no Docker, no socket; its own tenant per test, NDJSON fixtures):
+   process (no Docker, no socket; its own tenant per test, NDJSON fixtures). It is the engine itself, so it
+   needs Rust 1.99 or later, the core's `rust-version`:
 
    ```toml
    [dev-dependencies]
-   oliviadb-embedded = "0.6"
+   oliviadb-embedded = "0.7"
    ```
 
    ```rust

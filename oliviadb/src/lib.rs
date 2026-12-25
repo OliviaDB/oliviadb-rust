@@ -39,6 +39,7 @@
 
 #[cfg(feature = "async")]
 pub mod aio;
+mod cleartext;
 pub mod dsl;
 mod error;
 pub mod native;
@@ -48,6 +49,7 @@ pub mod sse;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod trace;
+mod txnid;
 pub mod typed;
 pub mod v2;
 
@@ -60,11 +62,12 @@ mod client;
 #[cfg(feature = "http")]
 pub mod memory;
 
-pub use error::{Cause, Error, ErrorKind, Members, Problem, Refusal, Result};
+pub use error::{Cause, Conflict, Error, ErrorKind, Members, PositionExpired, Problem, Refusal, Result};
 pub use num::{Int64, Uint64, Version};
 #[cfg(feature = "derive")]
 pub use oliviadb_derive::Node;
 pub use trace::{new_traceparent, Protocol, RequestEvent, Traceparent};
+pub use txnid::{new_txn_id, txn_route};
 pub use typed::Transport;
 
 #[cfg(feature = "http")]

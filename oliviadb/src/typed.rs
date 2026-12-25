@@ -26,6 +26,26 @@ pub trait Transport {
     fn send_idempotent(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, String)> {
         self.send(method, path, body)
     }
+
+    /// A write of one node under an idempotency key (header `Idempotency-Key`), which may be sent
+    /// again as [`Transport::send_idempotent`]. The default refuses: a transport that dropped the
+    /// header would write twice on a repeat. [`crate::Client`] sends it.
+    fn send_keyed(&self, _method: &str, _path: &str, _body: Option<&str>, _key: &str) -> Result<(u16, String)> {
+        Err(crate::Error::Config("this transport cannot send an Idempotency-Key header: implement Transport::send_keyed".into()))
+    }
+
+    /// A write of one node under a transaction handle the caller made (header `OliviaDB-Txn-Id`,
+    /// capability `txn.id`). The default refuses. [`crate::Client`] sends it.
+    fn send_handled(&self, _method: &str, _path: &str, _body: Option<&str>, _txn_id: &str) -> Result<(u16, String)> {
+        Err(crate::Error::Config("this transport cannot send a transaction handle: implement Transport::send_handled".into()))
+    }
+
+    /// A transport of its own to the same server, for a change stream that outlives the call
+    /// that opened it ([`crate::dsl::Watch::stream`] over HTTP). [`crate::Client`] gives a clone of
+    /// itself; a transport that cannot gives `None`, and the stream is refused.
+    fn owned(&self) -> Option<Box<dyn Transport + Send + Sync>> {
+        None
+    }
 }
 
 impl<T: Transport + ?Sized> Transport for &T {
@@ -34,6 +54,15 @@ impl<T: Transport + ?Sized> Transport for &T {
     }
     fn send_idempotent(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, String)> {
         (**self).send_idempotent(method, path, body)
+    }
+    fn send_keyed(&self, method: &str, path: &str, body: Option<&str>, key: &str) -> Result<(u16, String)> {
+        (**self).send_keyed(method, path, body, key)
+    }
+    fn send_handled(&self, method: &str, path: &str, body: Option<&str>, txn_id: &str) -> Result<(u16, String)> {
+        (**self).send_handled(method, path, body, txn_id)
+    }
+    fn owned(&self) -> Option<Box<dyn Transport + Send + Sync>> {
+        (**self).owned()
     }
 }
 
@@ -44,6 +73,15 @@ impl<T: Transport + ?Sized> Transport for Box<T> {
     fn send_idempotent(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, String)> {
         (**self).send_idempotent(method, path, body)
     }
+    fn send_keyed(&self, method: &str, path: &str, body: Option<&str>, key: &str) -> Result<(u16, String)> {
+        (**self).send_keyed(method, path, body, key)
+    }
+    fn send_handled(&self, method: &str, path: &str, body: Option<&str>, txn_id: &str) -> Result<(u16, String)> {
+        (**self).send_handled(method, path, body, txn_id)
+    }
+    fn owned(&self) -> Option<Box<dyn Transport + Send + Sync>> {
+        (**self).owned()
+    }
 }
 
 impl<T: Transport + ?Sized> Transport for std::sync::Arc<T> {
@@ -53,12 +91,21 @@ impl<T: Transport + ?Sized> Transport for std::sync::Arc<T> {
     fn send_idempotent(&self, method: &str, path: &str, body: Option<&str>) -> Result<(u16, String)> {
         (**self).send_idempotent(method, path, body)
     }
+    fn send_keyed(&self, method: &str, path: &str, body: Option<&str>, key: &str) -> Result<(u16, String)> {
+        (**self).send_keyed(method, path, body, key)
+    }
+    fn send_handled(&self, method: &str, path: &str, body: Option<&str>, txn_id: &str) -> Result<(u16, String)> {
+        (**self).send_handled(method, path, body, txn_id)
+    }
+    fn owned(&self) -> Option<Box<dyn Transport + Send + Sync>> {
+        (**self).owned()
+    }
 }
 
 /// A status and body to a result: 2xx decoded as `R`, anything else [`Error::Api`].
 pub fn decode<R: serde::de::DeserializeOwned>(method: &str, path: &str, status: u16, body: &str) -> Result<R> {
     if (200..300).contains(&status) {
-        return serde_json::from_str(body).map_err(|e| Error::Decode(format!("{method} {path}: {e}")));
+        return serde_json::from_str(body).map_err(|e| Error::Decode(format!("{method} {}: {e}", crate::trace::path_template(path))));
     }
     Err(Error::Api(Problem::from_response(status, body)))
 }
@@ -103,6 +150,23 @@ pub enum Position {
 }
 
 impl Position {
+    /// Before the twin `t` names by its ordinal (its stable identity); `None` for [`Twin::At`],
+    /// which names no one twin.
+    pub fn before_twin(t: &Twin) -> Option<Position> {
+        match t {
+            Twin::Ord(o) => Some(Position::Before(o.clone())),
+            Twin::At(_) => None,
+        }
+    }
+
+    /// As [`Position::before_twin`], after it.
+    pub fn after_twin(t: &Twin) -> Option<Position> {
+        match t {
+            Twin::Ord(o) => Some(Position::After(o.clone())),
+            Twin::At(_) => None,
+        }
+    }
+
     /// The request's `position` member for a new twin whose key text is `keytext`
     /// (`None` for the default, last).
     pub fn json(&self, keytext: &str) -> Option<serde_json::Value> {

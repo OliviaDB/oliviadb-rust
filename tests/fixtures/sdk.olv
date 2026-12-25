@@ -26,6 +26,24 @@ aggregate Vault {
   3 secret: decimal(9,2)
 }
 
+// The same key under two parents (OliviaDB/oliviadb#557).
+aggregate Org {
+  key id: string(16)
+  1 name: string(40)
+
+  child Dept [code: string(8)] unique {
+    1 title: string(40)
+  }
+}
+
+// A field the profile masks and may write around: putting back what was read is refused
+// (422 `masked-value`), a patch of the other fields is not.
+aggregate Account {
+  key id: string(16)
+  1 label: string(40)
+  2 secret: string(32) optional
+}
+
 index book_by_isbn on Shelf/Book(isbn) unique
 index book_by_title_price on Shelf/Book(title, price)
 index entry_by_memo on Shelf/Entry(memo)
@@ -43,6 +61,12 @@ profile sdk for service "sdk-agent" {
   list   Vault limit 100
   insert Vault
   mask   Vault.secret redact
+  get    Account/{id}
+  insert Account
+  update Account/{id}
+  list   Account limit 100
+  delete Account/{id}
+  mask   Account.secret redact
   insert Shelf
   insert Shelf/{id}/Book
   insert Shelf/{id}/Log
@@ -51,6 +75,13 @@ profile sdk for service "sdk-agent" {
   update Shelf/{id}/Book/{n}  fields(price)
   delete Shelf/{id}
   delete Shelf/{id}/Book/{n}
+  get    Org/{id}/**
+  list   Org/{id}/Dept
+  insert Org
+  insert Org/{id}/Dept
+  update Org/{id}/Dept/{d}
+  delete Org/{id}/Dept/{d}
+  watch  Org/*
   lookup book_by_isbn -> Shelf
   lookup book_by_title_price -> Shelf
   lookup entry_by_memo -> Shelf

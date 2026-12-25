@@ -134,6 +134,12 @@ impl fmt::Display for Masked {
         f.write_str(&self.0)
     }
 }
+impl serde::Serialize for Masked {
+    /// The text the server sent.
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
 impl Wire for Masked {
     fn from_wire(v: &Value) -> Result<Masked, WireError> {
         v.as_str().map(|s| Masked(s.into())).map_or_else(|| bad("masked text", v), Ok)
@@ -250,6 +256,9 @@ mod tests {
     fn masked_text_is_display_only() {
         let m = Masked::from_wire(&json!("***-**-1234")).unwrap();
         assert_eq!(m.display(), "***-**-1234");
+        // OliviaDB/oliviadb#357: printing and JSON give the text the server sent.
+        assert_eq!(m.to_string(), "***-**-1234");
+        assert_eq!(serde_json::to_string(&m).unwrap(), "\"***-**-1234\"");
         assert!(Masked::from_wire(&json!(5)).is_err());
     }
 }

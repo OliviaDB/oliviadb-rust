@@ -6,6 +6,8 @@
 ./check.sh     # build, unit and stub-node tests, contract tests against a live server, clippy, rustfmt, licences
 ```
 
+Before a push and before a release the checks run with `OLIVIADB_REQUIRE_LIVE=1 OLIVIADB_IMAGE=<image of the core under test>`: a test that is skipped then makes the run red, unless `tools/allowed-skips.txt` names it with its reason.
+
 The contract tests need an OliviaDB server: `tools/test-server.sh` starts one from a Docker
 image (`OLIVIADB_IMAGE`), a core checkout (`OLIVIADB_CORE`), or uses yours
 (`OLIVIADB_SERVER_URL` with `OLIVIADB_API_KEY`). CI adds the MSRV build (`rust-version`),

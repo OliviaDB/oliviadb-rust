@@ -39,6 +39,13 @@ impl fmt::Display for VersionError {
 
 impl std::error::Error for VersionError {}
 
+/// The version of the version 1 client (`as_of`, `if_version`): the same commit (OliviaDB/oliviadb#262).
+impl From<Version> for crate::Version {
+    fn from(v: Version) -> crate::Version {
+        crate::Version(v.0)
+    }
+}
+
 impl Version {
     /// Canonical unsigned decimal text: digits only, no leading zero (except `0`), at most 2^64 - 1.
     pub fn parse(text: &str) -> Result<Version, VersionError> {
@@ -146,5 +153,19 @@ mod tests {
         assert_eq!(Version::member(&j(r#"{"version":"7"}"#), "version").unwrap().to_string(), "7");
         assert!(matches!(Version::member(&j("{}"), "version"), Err(VersionError::Missing(_))));
         assert!(matches!(Version::from_json(&j("\"007\"")), Err(VersionError::NotCanonical(_))));
+    }
+}
+
+#[cfg(test)]
+mod v1_tests {
+    /// OliviaDB/oliviadb#262: a version read with the version 2 types goes to the version 1 client
+    /// (`as_of`, `if_version`) as it is.
+    #[test]
+    fn a_version_goes_to_the_version_1_client() {
+        for text in ["0", "117000000000000001", "18446744073709551615"] {
+            let v2 = super::Version::parse(text).unwrap();
+            let v1: crate::Version = v2.into();
+            assert_eq!(v1.0.to_string(), text);
+        }
     }
 }

@@ -42,7 +42,10 @@ pub struct KeyPart {
 /// One field: its number, name and type, as the schema language writes them.
 #[derive(Clone, Debug)]
 pub struct FieldDesc {
+    /// 0: not written (`#[olv(field)]`); `oliviadb` keeps it in the schema's lock file.
     pub number: u32,
+    /// `renamed from`: the field's former names.
+    pub renamed_from: Vec<String>,
     pub name: String,
     pub ty: String,
     /// `Some("")`: personal data of class `personal`; `Some(class)`.
@@ -67,6 +70,8 @@ pub struct NodeDesc {
     pub history: Option<String>,
     pub keys: Vec<KeyPart>,
     pub fields: Vec<FieldDesc>,
+    /// `removed NAME`: fields gone on purpose.
+    pub removed: Vec<String>,
 }
 
 /// What `#[derive(Node)]` implements.
@@ -165,7 +170,7 @@ impl std::fmt::Display for SchemaError {
 impl std::error::Error for SchemaError {}
 
 fn quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\t', "\\t"))
 }
 
 fn ident(s: &str) -> String {
@@ -207,8 +212,21 @@ impl Schema {
         self
     }
 
-    fn emit(&self, n: &NodeDesc, ind: &str, out: &mut String) {
-        let keys: Vec<String> = n.keys.iter().map(|k| format!("{}: {}{}", ident(&k.name), k.ty, if k.desc { " desc" } else { "" })).collect();
+    fn emit(&self, n: &NodeDesc, ind: &str, out: &mut String) -> Result<(), SchemaError> {
+        let mut key_names = std::collections::HashSet::new();
+        let mut keys = Vec::with_capacity(n.keys.len());
+        for k in &n.keys {
+            if !key_names.insert(k.name.as_str()) {
+                return Err(SchemaError::Invalid(format!("{}: duplicate key part {}", n.name, k.name)));
+            }
+            keys.push(format!("{}: {}{}", ident(&k.name), k.ty, if k.desc { " desc" } else { "" }));
+        }
+        let mut numbers = std::collections::HashSet::new();
+        for f in &n.fields {
+            if f.number != 0 && !numbers.insert(f.number) {
+                return Err(SchemaError::Invalid(format!("{}: field number {} used twice", n.name, f.number)));
+            }
+        }
         if n.parent.is_none() {
             let root = n.root.as_ref().map(|r| format!(" root {}", ident(r))).unwrap_or_default();
             writeln!(out, "aggregate {}{root} {{", ident(&n.name)).unwrap();
@@ -217,19 +235,26 @@ impl Schema {
             } else if n.ordered {
                 writeln!(out, "{ind}  ordered").unwrap();
             }
-            if let Some(s) = &n.subject {
-                writeln!(out, "{ind}  subject {s}").unwrap();
-            }
             if let Some(h) = &n.history {
                 writeln!(out, "{ind}  history {h}").unwrap();
+            }
+            if let Some(s) = &n.subject {
+                writeln!(out, "{ind}  subject {}", ident(s)).unwrap();
             }
         } else if keys.is_empty() {
             writeln!(out, "{ind}child {}{} {{", ident(&n.name), if n.ordered { " ordered" } else { "" }).unwrap();
         } else {
             writeln!(out, "{ind}child {} [{}] {} {{", ident(&n.name), keys.join(", "), if n.unique { "unique" } else { "duplicate" }).unwrap();
         }
+        for name in &n.removed {
+            writeln!(out, "{ind}  removed {}", ident(name)).unwrap();
+        }
         for f in &n.fields {
-            write!(out, "{ind}  {} {}: {}", f.number, ident(&f.name), f.ty).unwrap();
+            let number = if f.number == 0 { String::new() } else { format!("{} ", f.number) };
+            write!(out, "{ind}  {number}{}: {}", ident(&f.name), f.ty).unwrap();
+            for old in &f.renamed_from {
+                write!(out, " renamed from {}", ident(old)).unwrap();
+            }
             if f.optional {
                 out.push_str(" optional");
             }
@@ -248,9 +273,10 @@ impl Schema {
         }
         let path = n.path();
         for c in self.nodes.iter().filter(|c| c.parent_path().as_deref() == Some(path.as_str())) {
-            self.emit(c, &format!("{ind}  "), out);
+            self.emit(c, &format!("{ind}  "), out)?;
         }
         writeln!(out, "{ind}}}").unwrap();
+        Ok(())
     }
 
     /// The schema as `.olv` text, in the canonical layout.
@@ -265,7 +291,7 @@ impl Schema {
         }
         for n in self.nodes.iter().filter(|n| n.parent.is_none()) {
             out.push('\n');
-            self.emit(n, "", &mut out);
+            self.emit(n, "", &mut out)?;
         }
         for (i, x) in self.indexes.iter().enumerate() {
             if i == 0 {
@@ -279,6 +305,14 @@ impl Schema {
         }
         for p in &self.profiles {
             writeln!(out, "\nprofile {}{} {{", ident(&p.name), p.who).unwrap();
+            let has_consistency = p.lines.iter().any(|l| l.trim_start().starts_with("consistency "));
+            let has_txn = p.lines.iter().any(|l| l.trim_start().starts_with("txn scope "));
+            if !has_consistency {
+                writeln!(out, "  consistency strong").unwrap();
+            }
+            if !has_txn {
+                writeln!(out, "  txn scope aggregate").unwrap();
+            }
             for l in &p.lines {
                 writeln!(out, "  {l}").unwrap();
             }
@@ -311,7 +345,7 @@ impl Schema {
                 .output()
                 .map_err(|e| SchemaError::Io(format!("cannot run {cli} (set OLIVIADB_CLI): {e}")))?;
             let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
-            Ok(Plan { code: o.status.code().unwrap_or(3), text })
+            Ok(Plan { code: o.status.code().unwrap_or(1), text })
         })();
         let _ = std::fs::remove_dir_all(&dir);
         result
@@ -345,18 +379,37 @@ impl Schema {
 pub mod cli {
     use super::*;
 
-    /// Runs the command for `schema` with the arguments after the program name; the exit code.
+    const USAGE: &str = "usage: emit [--out FILE] [--plan DEPLOYED]";
+
+    /// Runs the command for `schema` with the arguments after the program name; returns the exit code
+    /// (0 done, 1 failure, 2 wrong usage, 3 schema or plan refused).
     pub fn run(schema: &Schema, args: &[String]) -> i32 {
         let (mut out, mut plan) = (None, None);
         let mut it = args.iter();
         while let Some(a) = it.next() {
             match a.as_str() {
+                "--help" | "-h" => {
+                    println!("{USAGE}");
+                    return 0;
+                }
                 "emit" => {}
-                "--out" => out = it.next().cloned(),
-                "--plan" => plan = it.next().cloned(),
+                "--out" => match it.next() {
+                    Some(v) => out = Some(v.clone()),
+                    None => {
+                        eprintln!("oliviadb schema: --out needs a value");
+                        return 2;
+                    }
+                },
+                "--plan" => match it.next() {
+                    Some(v) => plan = Some(v.clone()),
+                    None => {
+                        eprintln!("oliviadb schema: --plan needs a value");
+                        return 2;
+                    }
+                },
                 other => {
-                    eprintln!("oliviadb schema: unknown argument {other}\nusage: emit [--out FILE] [--plan DEPLOYED]");
-                    return 3;
+                    eprintln!("oliviadb schema: unknown argument {other}\n{USAGE}");
+                    return 2;
                 }
             }
         }
@@ -364,14 +417,17 @@ pub mod cli {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("oliviadb schema: {e}");
-                return 3;
+                return match e {
+                    SchemaError::Invalid(_) | SchemaError::DeployRefused(_) => 3,
+                    SchemaError::Io(_) => 1,
+                };
             }
         };
         match &out {
             Some(f) => {
                 if let Err(e) = std::fs::write(f, &text) {
                     eprintln!("oliviadb schema: {f}: {e}");
-                    return 3;
+                    return 1;
                 }
             }
             None => print!("{text}"),
@@ -388,7 +444,10 @@ pub mod cli {
             }
             Err(e) => {
                 eprintln!("oliviadb schema: {e}");
-                3
+                match e {
+                    SchemaError::Invalid(_) | SchemaError::DeployRefused(_) => 3,
+                    SchemaError::Io(_) => 1,
+                }
             }
         }
     }

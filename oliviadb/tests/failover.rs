@@ -46,6 +46,11 @@ struct Stub {
 
 impl Stub {
     fn start(h: impl Fn(usize, &Seen) -> Act + Send + Sync + 'static) -> Stub {
+        Stub::with_features("", h)
+    }
+
+    /// [`Stub::start`] of a server whose capabilities name `features` (a JSON list's content).
+    fn with_features(features: &'static str, h: impl Fn(usize, &Seen) -> Act + Send + Sync + 'static) -> Stub {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(vec![]));
@@ -54,7 +59,7 @@ impl Stub {
             for c in l.incoming() {
                 let Ok(c) = c else { continue };
                 let (s3, h2) = (s2.clone(), h.clone());
-                std::thread::spawn(move || serve(c, &s3, &h2));
+                std::thread::spawn(move || serve(c, features, &s3, &h2));
             }
         });
         Stub { url, seen }
@@ -69,7 +74,7 @@ impl Stub {
     }
 }
 
-fn serve(c: TcpStream, seen: &Mutex<Vec<Seen>>, h: &Handler) {
+fn serve(c: TcpStream, features: &str, seen: &Mutex<Vec<Seen>>, h: &Handler) {
     let mut r = BufReader::new(c.try_clone().unwrap());
     let mut w = c;
     loop {
@@ -97,6 +102,12 @@ fn serve(c: TcpStream, seen: &Mutex<Vec<Seen>>, h: &Handler) {
         }
         let mut body = vec![0; len];
         r.read_exact(&mut body).unwrap();
+        // Asked once before the first write (tests/txn_id.rs): not one of the requests counted.
+        if path == "/v1/capabilities" {
+            let b = format!(r#"{{"features":[{features}],"limits":{{}}}}"#);
+            let _ = w.write_all(format!("HTTP/1.1 200 X\r\ncontent-length: {}\r\ncontent-type: application/json\r\n\r\n{b}", b.len()).as_bytes());
+            continue;
+        }
         let s = Seen { method, path, headers };
         let n = {
             let mut g = seen.lock().unwrap();
@@ -331,6 +342,8 @@ fn refusals_have_a_kind_and_their_problem_members() {
         (409, "conflict", ErrorKind::Conflict),
         (412, "precondition-failed", ErrorKind::PreconditionFailed),
         (403, "forbidden", ErrorKind::Forbidden),
+        (401, "unauthenticated", ErrorKind::Unauthenticated),
+        (413, "txn-too-large", ErrorKind::TooLarge),
         (422, "invalid-request", ErrorKind::InvalidRequest),
         (504, "outcome-unknown", ErrorKind::OutcomeUnknown),
     ] {
@@ -456,6 +469,10 @@ fn a_429_waits_the_exact_retry_after_ms() {
 
 /// The `POST` routes of the API description that change something.
 const WRITES: &[&str] = &[
+    "/v1/feedback/",
+    "/v1/memories/",
+    "/v3/memories/add/",
+    "/mcp",
     "/v1/admin/aggregates/erase",
     "/v1/admin/aggregates:erase",
     "/v1/admin/bulk/load",
@@ -531,7 +548,7 @@ fn a_read_sent_as_post_that_got_no_answer_is_sent_again() {
     }
     // A `GET` alike.
     let down = Stub::start(|_, _| Act::Drop);
-    let e = client(&[&down.url]).send("GET", "/v1/capabilities", None).unwrap_err();
+    let e = client(&[&down.url]).send("GET", "/v1/openapi.json", None).unwrap_err();
     assert!(!e.outcome_unknown() && e.retryable(), "{e:?}");
     for template in WRITES {
         let path = concrete(template);
@@ -545,6 +562,7 @@ fn a_read_sent_as_post_that_got_no_answer_is_sent_again() {
 #[test]
 fn every_post_route_of_the_server_is_a_read_or_a_write() {
     let (Ok(url), Ok(key)) = (std::env::var("OLIVIADB_SERVER_URL"), std::env::var("OLIVIADB_API_KEY")) else {
+        assert!(std::env::var("OLIVIADB_REQUIRE_SERVER").as_deref() != Ok("1"), "OLIVIADB_REQUIRE_SERVER=1 but OLIVIADB_SERVER_URL is not set");
         eprintln!("skipped: no server (OLIVIADB_SERVER_URL)");
         return;
     };
@@ -561,5 +579,51 @@ fn every_post_route_of_the_server_is_a_read_or_a_write() {
             let read = oliviadb::is_read("POST", &concrete(template));
             assert_ne!(read, WRITES.contains(&template.as_str()), "{template}: a read in is_read or a write here, never both");
         }
+    }
+}
+
+#[test]
+fn the_reads_of_api_2_are_sent_again() {
+    // OliviaDB/oliviadb#969 for the typed reads of API 2 (get, batch get, lookup, find, outcome).
+    use oliviadb::v2::db::{Db, NodeKey};
+    use oliviadb::v2::{Find, WireError};
+    struct Customer;
+    impl NodeKey for Customer {
+        fn tpath(&self) -> &'static str {
+            "Customer"
+        }
+        fn to_wire(&self) -> serde_json::Value {
+            serde_json::json!({"id": "1"})
+        }
+    }
+    fn read(v: &serde_json::Value) -> Result<(), WireError> {
+        v.as_object().map(|_| ()).ok_or_else(|| WireError("node".into()))
+    }
+    type Call = fn(&Db) -> Option<oliviadb::Error>;
+    let calls: [(&str, Call); 6] = [
+        ("get", |db| db.get(read, &[&Customer]).err()),
+        ("get_versioned", |db| db.get_versioned(read, &[&Customer]).err()),
+        ("get_many", |db| db.get_many(read, &[&[&Customer]]).err()),
+        ("lookup", |db| db.lookup(read, "by_id", &["1"]).err()),
+        ("find", |db| db.find(&Find::new("Customer", &["id"], vec!["1".into()], read), None, None).err()),
+        ("outcome", |db| db.outcome("h").err()),
+    ];
+    for (name, call) in calls {
+        let r = Stub::with_features(r#""txn.id""#, |n, _| if n == 0 { Act::Drop } else { Act::Answer(200, vec![], "{}".into()) });
+        // The stand-in answer has no members of the real one: only how it was asked counts.
+        let e = call(&Db::new(client(&[&r.url])));
+        assert!(!e.is_some_and(|e| e.outcome_unknown()), "{name}");
+        assert_eq!(r.count(), 2, "{name}");
+    }
+}
+
+/// OliviaDB/oliviadb#1011.
+#[test]
+fn the_mem0_searches_and_listings_are_reads_and_the_adds_are_not() {
+    for p in ["/v3/memories/search/", "/v2/memories/search/", "/v3/memories/?page=2", "/v2/memories/"] {
+        assert!(oliviadb::is_read("POST", p), "{p}");
+    }
+    for p in ["/v3/memories/add/", "/v1/memories/"] {
+        assert!(!oliviadb::is_read("POST", p), "{p}");
     }
 }

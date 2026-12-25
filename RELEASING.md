@@ -36,3 +36,8 @@ Then, on crates.io, for each crate (`oliviadb-derive`, `oliviadb`, `oliviadb-dli
 `OliviaDB`, repository `oliviadb-rust`, workflow `release.yml` (no environment). Set the
 repository variable `OLIVIADB_CRATES_PUBLISH=true`; from 0.1.1 on the tag publishes. For
 0.1.0 leave the variable unset when pushing the tag (the crates are already published).
+
+Before the release branch is pushed, run `python3 tools/check_carried_entries.py` (after `git fetch origin`):
+it lists the entries of the section being released that are also under `Unreleased` of the newest
+`next-*` branch. For each, either find its change in the release or remove the entry; confirmed
+ones go into `tools/carried-entries-confirmed.txt`. `check.sh` runs it on a `release-*` branch.

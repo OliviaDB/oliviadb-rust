@@ -96,25 +96,19 @@ fn a_write_cannot_address_a_twin_by_position() {
     assert_eq!(f.seen.lock().unwrap().len(), 1);
 }
 
+// OliviaDB/oliviadb#351: a version the closure did not read is as stale in the next run, whatever
+// number it is. The count of runs after a refused read is in tests/txn_reads.rs.
 #[test]
-fn retries_are_configuration_and_the_attempt_is_exposed() {
+fn a_version_from_outside_the_run_is_not_run_again() {
     let (db, f) = mk(412);
     let mut seen = vec![];
-    let r = db.txn_with(1, |t| {
+    let r = db.txn_with(2, |t| {
         seen.push(t.attempt());
-        // A version read afresh by each run: a different request each time.
         t.unchanged_since(&At(Path::from_text("Customer/C1/Note/~0001")), oliviadb::typed::Version(t.attempt() as u64))
     });
     assert!(r.is_err());
-    assert_eq!(seen, vec![1, 2]);
-    assert_eq!(f.seen.lock().unwrap().len(), 2);
-    // No retries: one run.
-    let mut n = 0;
-    let _ = db.txn_with(0, |t| {
-        n += 1;
-        t.unchanged_since(&At(Path::from_text("Customer/C1/Note/~0001")), oliviadb::typed::Version(1))
-    });
-    assert_eq!(n, 1);
+    assert_eq!(seen, vec![1]);
+    assert_eq!(f.seen.lock().unwrap().len(), 1);
 }
 
 /// OliviaDB/oliviadb#262: a closure that builds the refused request again (the version is the

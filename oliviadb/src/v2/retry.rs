@@ -10,10 +10,14 @@
 //! refused and marked retryable by the server; a read whose reply was lost. A write whose
 //! outcome is unknown is never sent again and ends as [`RetryError::OutcomeUnknown`].
 
+// The deprecated items are used by their own implementation and tests.
+#![allow(deprecated)]
+
 use std::time::Duration;
 
 /// Send budget of one logical call. The default is one send and no wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[deprecated(since = "0.7.0", note = "no client call uses it (a v2 call is sent once, a keyed one again under its key); it goes in 0.8")]
 pub struct RetryBudget {
     /// One monotonic deadline over queueing, sends and waits.
     pub deadline: Duration,
@@ -150,6 +154,7 @@ fn backoff(after_send: u32) -> Duration {
 
 /// Runs `f` under `budget`. `f` receives the [`Attempt`] it must spend on exactly one send.
 /// Returns the result and the counters.
+#[deprecated(since = "0.7.0", note = "no client call uses it (a v2 call is sent once, a keyed one again under its key); it goes in 0.8")]
 pub fn run<T, E, F>(
     kind: CallKind,
     budget: RetryBudget,

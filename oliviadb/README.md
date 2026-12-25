@@ -80,7 +80,7 @@ let mut changes = n.changes(&["Customer/**"], "now").await?;      // a futures_c
   `select!`) sends CANCEL for its stream, so the server stops the work; dropping the change stream
   does the same. A write that was dropped may already have been applied: read before you write again.
 * **Retries and reconnecting** are those of `Native::reconnecting` (`AsyncNative::reconnecting_tcp`):
-  a request that was not sent and a read are sent again on a new connection, a write that got no
+  a request that was not sent and a read are sent again on a new connection, a write without an idempotency key that got no
   answer is not (`Error::Io`, outcome unknown); the wait between failed connects is
   `tokio::time::sleep` (50 ms doubling to 2 s).
 * **Limits.** The connect limit also bounds each write; a peer that stops reading ends the connection.
@@ -96,19 +96,19 @@ let mut changes = n.changes(&["Customer/**"], "now").await?;      // a futures_c
 With the feature `testing`, `oliviadb::testing::OliviaDbContainer` runs the server with your schema and keys in
 a Docker container (the `docker` command, no other crate): `http`, `connect`, `restart_with`, `cli`,
 restart-free `fresh_tenant` and NDJSON fixtures. Three ways to a server in a test (the core's
-[testing page](https://olivia-db.com/testing/) has the details):
+[testing page](https://docs.olivia-db.com/latest/testing/) has the details):
 
 ```rust
 use oliviadb::testing::OliviaDbContainer;
 
 // 1. A container: data survives restart_with(...), for tests of a schema's evolution.
-let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.6.13").schema("ledger.olv");
+let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.7.0").schema("ledger.olv");
 db.add_key("teller")?;
 db.start()?;
 
 // 2. An ephemeral container (server 0.5.0 or newer): the store is a temporary directory, no syncs,
 //    thrown away when the server ends. restart_with is refused.
-let mut fast = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.6.13").schema("ledger.olv").ephemeral();
+let mut fast = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.7.0").schema("ledger.olv").ephemeral();
 fast.add_key("teller")?;
 fast.start()?;
 ```
@@ -122,7 +122,7 @@ Host ports are random (20000-29999) and the Docker container has no name unless 
 
    ```toml
    [dev-dependencies]
-   oliviadb-embedded = "0.6"
+   oliviadb-embedded = "0.7"
    ```
 
    ```rust
@@ -222,10 +222,20 @@ down: `Native::changes` and `AsyncNative::changes` return after `STARTED`, and `
 waiting `STARTED_WAIT` (3 s) for a server that sends none and then going on unconfirmed.
 
 ```rust
-let mut stream = db.watch(Customer::any().accounts()).stream()?;
-let from = stream.start_position().map(str::to_owned); // None before 0.6
+let mut stream = db.watch(Customer::any().accounts()).stream()?;   // HTTP or native
 // a write made now is on the stream
+while let Some(change) = stream.next() {
+    publish(change?);                       // a slow loop slows the stream; nothing is dropped
+    store(stream.position());
+}
 ```
+
+`.buffer(n)` (default 256) is the most records held for the loop (the credit over the native protocol, the
+batch size over HTTP, where `.poll(..)`, 500 ms, is the wait after an empty batch). `position()` is where to
+open the stream again with `.from(..)`. The stream resumes by itself after the server's `stream-paused`, a
+lost connection and a busy or stopping server; `Error::position_expired()` says the changes after the
+position are gone. Drop ends it and frees its slot on the server. `Db::changes(..)` of the version 2 handle
+is the same call.
 
 ## Busy servers
 
@@ -241,7 +251,7 @@ transaction (`Option<usize>`; a single write is operation 0) and the server's st
 
 ## Links
 
-* Moving to 0.6 (what to change, the typed API): <https://docs.olivia-db.com/upgrade-0.6/#client-libraries>, <https://docs.olivia-db.com/migration-0.6/>
+* Moving to 0.6 (what to change, the typed API): <https://docs.olivia-db.com/latest/upgrade-0.6/#client-libraries>, <https://docs.olivia-db.com/latest/migration-0.6/>
 * Documentation: <https://docs.olivia-db.com/>
 * Repository: <https://github.com/OliviaDB/oliviadb-rust>
 * API documentation: <https://docs.rs/oliviadb>

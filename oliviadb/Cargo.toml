@@ -16,7 +16,7 @@ keywords = ["oliviadb", "database", "agent-memory", "cdc"]
 default = ["http", "tls", "derive"]
 # The HTTP(S) client (`Client`) on ureq with rustls. Without it the crate has the types and
 # the `Transport` trait only (for generated clients over a transport of your own).
-http = ["dep:ureq"]
+http = ["dep:ureq", "dep:rustls"]
 # TLS for the native protocol (`native::Native::connect_tls`): rustls (ring), the platform's
 # root certificates or a CA file, ALPN oliviadb/1.
 tls = ["dep:rustls", "dep:rustls-native-certs", "dep:rustls-pki-types"]
@@ -43,7 +43,7 @@ opentelemetry = ["dep:opentelemetry"]
 testing = []
 
 [dependencies]
-oliviadb-derive = { version = "0.6.13", path = "../oliviadb-derive", optional = true }
+oliviadb-derive = { version = "0.7.0", path = "../oliviadb-derive", optional = true }
 tokio = { version = "1", optional = true, default-features = false, features = ["rt", "sync", "net", "io-util", "time", "macros"] }
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
 opentelemetry = { version = "0.33", optional = true, default-features = false, features = ["trace"] }
@@ -51,11 +51,12 @@ tracing = { version = "0.1", optional = true, default-features = false, features
 futures-core = { version = "0.3", optional = true, default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
-num-bigint = "0.4"
+num-bigint = "0.5"
 num-traits = "0.2"
-# Below 3.6: from 3.6.0 the feature "rustls" adds a second crypto provider (aws-lc-rs) to rustls.
-# From 3.5: `timeout_per_read`.
-ureq = { version = ">=3.5, <3.6", optional = true, default-features = false, features = ["rustls"] }
+getrandom = "0.2"
+# No crypto provider of ureq's choice (its "rustls" feature adds aws-lc-rs from 3.6): the client
+# passes rustls' ring provider itself. That setter is `unversioned_`, so one minor version of ureq.
+ureq = { version = "~3.6", optional = true, default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-native-certs = { version = "0.8", optional = true }
 rustls-pki-types = { version = "1", optional = true, features = ["std"] }

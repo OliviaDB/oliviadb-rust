@@ -41,6 +41,8 @@ use tokio::task::AbortHandle;
 
 /// What a connection shares between its handles and its two tasks.
 struct AInner {
+    /// `host:port` of the server, for the text of errors.
+    at: String,
     /// Frames for the writer task.
     out: UnboundedSender<Vec<u8>>,
     streams: Mutex<AStreams>,
@@ -48,6 +50,9 @@ struct AInner {
     max_frame: u32,
     /// Whether the server sends STARTED first on a change stream (see the sync client).
     change_started: bool,
+    txn_ids: bool,
+    /// Whether the server does credit for change streams.
+    credit: bool,
     /// One permit per request the server accepts in flight; closed when the connection ends.
     slots: Arc<Semaphore>,
     /// Ends the reader (and with it the connection) when the writer failed.
@@ -91,7 +96,7 @@ impl AInner {
     /// The connection ended for `why`: every request in flight is told, later ones fail at once.
     fn end(&self, why: String) {
         let mut st = self.lock();
-        let why = st.closed.get_or_insert(why).clone();
+        let why = st.closed.get_or_insert_with(|| format!("{}: {why}", self.at)).clone();
         for (_, tx) in st.open.drain() {
             let _ = tx.send(Received::Closed(why.clone()));
         }
@@ -126,6 +131,9 @@ struct ACell {
     connector: Option<AConnector>,
     timeout_ms: AtomicU64,
     closed_by_client: AtomicBool,
+    /// How long a request is tried again, and the connector's next node.
+    retry: Retry,
+    good: Option<(Arc<std::sync::atomic::AtomicUsize>, usize)>,
     /// One reconnect at a time; the consecutive failed connects (back-off).
     reconnect: tokio::sync::Mutex<u32>,
     /// Tracing and lifecycle hooks ([`AsyncNative::observe`]).
@@ -147,7 +155,7 @@ impl std::fmt::Debug for AsyncNative {
 }
 
 /// One frame (as [`read_frame`], on a tokio reader).
-async fn read_frame_async<R: AsyncRead + Unpin>(rd: &mut R, buf: &mut Vec<u8>) -> std::io::Result<Option<(u8, u8, Vec<u8>)>> {
+async fn read_frame_async<R: AsyncRead + Unpin>(rd: &mut R, buf: &mut Vec<u8>, max_frame: u32) -> std::io::Result<Option<(u8, u8, Vec<u8>)>> {
     let mut c = vec![0u8; 64 << 10];
     loop {
         if buf.len() >= 4 {
@@ -156,11 +164,15 @@ async fn read_frame_async<R: AsyncRead + Unpin>(rd: &mut R, buf: &mut Vec<u8>) -
                 return Err(std::io::Error::other("a frame shorter than its header"));
             }
             let total = 4usize.checked_add(len).ok_or_else(|| std::io::Error::other("a frame length that overflows"))?;
+            if buf.len() >= 6 {
+                check_length(len, buf[4], buf[5], max_frame)?;
+            }
             if buf.len() >= total {
                 let f: Vec<u8> = buf.drain(..total).collect();
                 return Ok(Some((f[4], f[5], f[6..].to_vec())));
             }
         }
+        super::tls_alert(buf)?;
         let n = rd.read(&mut c).await?;
         if n == 0 {
             return Ok(None);
@@ -195,7 +207,10 @@ impl Pending {
         let r = if ms == 0 {
             self.rx.recv().await
         } else {
-            tokio::time::timeout(Duration::from_millis(ms), self.rx.recv()).await.map_err(|_| Error::io(format!("no answer within {ms} ms")))?
+            let at = &self.h.inner.at;
+            tokio::time::timeout(Duration::from_millis(ms), self.rx.recv())
+                .await
+                .map_err(|_| Error::io(format!("{at}: timed out: no answer within {ms} ms")))?
         };
         match r {
             Some(r) => Ok(r),
@@ -205,13 +220,15 @@ impl Pending {
 }
 
 impl AsyncNative {
-    fn from_handle(h: Arc<AHandle>, connector: Option<AConnector>) -> AsyncNative {
+    fn from_handle(h: Arc<AHandle>, connector: Option<AConnector>, retry: Retry, good: Option<(Arc<std::sync::atomic::AtomicUsize>, usize)>) -> AsyncNative {
         AsyncNative {
             c: Arc::new(ACell {
                 cur: RwLock::new(h),
                 connector,
                 timeout_ms: AtomicU64::new(TIMEOUT.as_millis() as u64),
                 closed_by_client: AtomicBool::new(false),
+                retry,
+                good,
                 reconnect: tokio::sync::Mutex::new(0),
                 observe: RwLock::new(Observe::default()),
             }),
@@ -234,7 +251,7 @@ impl AsyncNative {
         within(addr, timeout, async {
             let s = tokio::net::TcpStream::connect(addr).await.map_err(|e| Error::Connect(Cause::io_in(addr, e)))?;
             let _ = s.set_nodelay(true);
-            AsyncNative::start(s, scheme, credential, timeout).await
+            AsyncNative::start(s, scheme, credential, timeout, addr).await
         })
         .await
     }
@@ -252,10 +269,9 @@ impl AsyncNative {
         within(addr, timeout, async {
             let s = tokio::net::TcpStream::connect(addr).await.map_err(|e| Error::Connect(Cause::io_in(addr, e)))?;
             let _ = s.set_nodelay(true);
-            let t =
-                tokio_rustls::TlsConnector::from(cfg).connect(name, s).await.map_err(|e| Error::Connect(Cause::io_in(format!("{addr}: TLS handshake"), e)))?;
+            let t = tokio_rustls::TlsConnector::from(cfg).connect(name, s).await.map_err(|e| tls::handshake_error(addr, e))?;
             tls::check_alpn(addr, t.get_ref().1.alpn_protocol())?;
-            AsyncNative::start(t, scheme, credential, timeout).await
+            AsyncNative::start(t, scheme, credential, timeout, addr).await
         })
         .await
     }
@@ -268,57 +284,103 @@ impl AsyncNative {
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<AsyncNative>> + Send + 'static,
     {
-        let first = connector().await?;
+        AsyncNative::over(Retry::default(), None, connector).await
+    }
+
+    /// [`AsyncNative::reconnecting`] that tries a request, and the first connect, again for `retry`.
+    pub async fn reconnecting_with<F, Fut>(retry: Retry, connector: F) -> Result<AsyncNative>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<AsyncNative>> + Send + 'static,
+    {
+        AsyncNative::over(retry, None, connector).await
+    }
+
+    async fn over<F, Fut>(retry: Retry, good: Option<(Arc<std::sync::atomic::AtomicUsize>, usize)>, connector: F) -> Result<AsyncNative>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<AsyncNative>> + Send + 'static,
+    {
+        let nodes = good.as_ref().map_or(1, |(_, n)| *n);
+        let start = std::time::Instant::now();
+        let mut attempt = 0;
+        let first = loop {
+            match connector().await {
+                Ok(n) => break n,
+                Err(e) => {
+                    attempt += 1;
+                    if !tried_again(&e, false, false) || retry.spent(attempt, nodes, start) {
+                        return Err(e);
+                    }
+                    tokio::time::sleep(retry_pause(attempt)).await;
+                }
+            }
+        };
         let h = first.handle();
-        Ok(AsyncNative::from_handle(h, Some(Box::new(move || Box::pin(connector())))))
+        Ok(AsyncNative::from_handle(h, Some(Box::new(move || Box::pin(connector()))), retry, good))
     }
 
     /// [`AsyncNative::reconnecting`] over TCP to the nodes of an HA pair in turn.
     pub async fn reconnecting_tcp(addrs: &[&str], scheme: &str, credential: &str) -> Result<AsyncNative> {
+        AsyncNative::reconnecting_tcp_with(addrs, scheme, credential, CONNECT_TIMEOUT, Retry::default()).await
+    }
+
+    /// [`AsyncNative::reconnecting_tcp`] that tries a request again for `retry`.
+    pub async fn reconnecting_tcp_with(addrs: &[&str], scheme: &str, credential: &str, timeout: Duration, retry: Retry) -> Result<AsyncNative> {
         let addrs: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
         let (scheme, credential) = (scheme.to_string(), credential.to_string());
         let good = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        AsyncNative::reconnecting(move || {
+        let nodes = (good.clone(), addrs.len().max(1));
+        AsyncNative::over(retry, Some(nodes), move || {
             let (addrs, scheme, credential, good) = (addrs.clone(), scheme.clone(), credential.clone(), good.clone());
             async move {
                 let mut last = Error::Config("no node address".into());
+                let mut settled = None; // spec 2.1: stays the answer after one pass
                 for k in 0..addrs.len() {
                     let i = (good.load(Ordering::Relaxed) + k) % addrs.len();
-                    match AsyncNative::connect_tcp(&addrs[i], &scheme, &credential).await {
+                    match AsyncNative::connect_tcp_timeout(&addrs[i], &scheme, &credential, timeout).await {
                         Ok(n) => {
                             good.store(i, Ordering::Relaxed);
                             return Ok(n);
                         }
                         Err(e @ Error::Api(_)) => return Err(e),
+                        Err(e) if !e.retryable() => settled = Some(e),
                         Err(e) => last = e,
                     }
                 }
-                Err(last)
+                Err(settled.unwrap_or(last))
             }
         })
         .await
     }
 
-    async fn start<S>(stream: S, scheme: &str, credential: &str, write_timeout: Duration) -> Result<AsyncNative>
+    async fn start<S>(stream: S, scheme: &str, credential: &str, write_timeout: Duration, at: &str) -> Result<AsyncNative>
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
         let (mut rd, mut wr) = tokio::io::split(stream);
-        wr.write_all(&handshake_frames(scheme, credential)).await.map_err(Error::connect)?;
-        wr.flush().await.map_err(Error::connect)?;
+        let failed = |e: std::io::Error| Error::Connect(Cause::io_in(format!("{at}: the handshake failed"), e));
+        wr.write_all(&handshake_frames(scheme, credential)).await.map_err(failed)?;
+        wr.flush().await.map_err(failed)?;
         let mut buf = vec![];
-        let (mut max_frame, mut max_streams, mut change_started) = (1u32 << 20, 1024usize, false);
+        let (mut max_frame, mut max_streams, mut change_started, mut credit) = (1u32 << 20, 1024usize, false, false);
+        let mut txn_ids = false;
         for want in [op::READY, op::AUTH_OK] {
-            let (o, _, body) =
-                read_frame_async(&mut rd, &mut buf).await.map_err(Error::connect)?.ok_or_else(|| Error::connect("closed during the handshake"))?;
+            let (o, _, body) = read_frame_async(&mut rd, &mut buf, max_frame)
+                .await
+                .map_err(failed)?
+                .ok_or_else(|| failed(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "closed during the handshake")))?;
             if o == op::ERROR {
-                return Err(problem(&body));
+                // The stream id is in front of the problem.
+                return Err(problem(body.get(4..).unwrap_or_default()));
             }
             if o != want {
                 return Err(Error::Decode(format!("opcode {o:#04x} in the handshake")));
             }
             if o == op::READY {
-                if let Ok((f, st, cs)) = parse_ready(&body) {
+                if let Ok((f, st, cs, cr, ids)) = parse_ready(&body) {
+                    txn_ids = ids;
+                    credit = cr;
                     max_frame = f;
                     change_started = cs;
                     if let Some(n) = st.filter(|n| *n > 0) {
@@ -329,11 +391,14 @@ impl AsyncNative {
         }
         let (out, mut queue) = unbounded_channel::<Vec<u8>>();
         let inner = Arc::new(AInner {
+            at: at.to_string(),
             out,
             streams: Mutex::new(AStreams::default()),
             next: AtomicU32::new(3),
             max_frame,
             change_started,
+            txn_ids,
+            credit,
             slots: Arc::new(Semaphore::new(max_streams)),
             kill: Notify::new(),
             layouts: Mutex::new(HashMap::new()),
@@ -344,7 +409,7 @@ impl AsyncNative {
             let mut descs: Descs = Arc::new(HashMap::new());
             let why = loop {
                 let got = tokio::select! {
-                    r = read_frame_async(&mut rd, &mut buf) => r,
+                    r = read_frame_async(&mut rd, &mut buf, i2.max_frame) => r,
                     () = i2.kill.notified() => break "the connection was shut down".to_string(),
                 };
                 match got {
@@ -430,7 +495,7 @@ impl AsyncNative {
             }
         });
         let h = Arc::new(AHandle { inner, tasks: vec![reader.abort_handle(), writer.abort_handle(), keepalive.abort_handle()] });
-        Ok(AsyncNative::from_handle(h, None))
+        Ok(AsyncNative::from_handle(h, None, Retry::default(), None))
     }
 
     /// Shuts the connection down: requests in flight and later ones fail with [`Error::Io`].
@@ -453,6 +518,10 @@ impl AsyncNative {
     /// How long a request waits for its answer (default [`TIMEOUT`]); `None`: without limit.
     pub fn set_timeout(&self, d: Option<Duration>) {
         self.c.timeout_ms.store(d.map_or(0, |d| d.as_millis().clamp(1, u64::MAX as u128) as u64), Ordering::Relaxed);
+    }
+
+    async fn has_txn_ids(&self) -> Result<bool> {
+        Ok(self.live().await?.inner.txn_ids)
     }
 
     async fn live(&self) -> Result<Arc<AHandle>> {
@@ -502,26 +571,52 @@ impl AsyncNative {
         Ok(h)
     }
 
-    async fn request<T, F, Fut>(&self, mutating: bool, f: F) -> Result<T>
+    async fn request<T, F, Fut>(&self, mutating: bool, keyed: bool, f: F) -> Result<T>
     where
         F: Fn(Arc<AHandle>) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        let h = self.live().await?;
-        match f(h.clone()).await {
-            Err(e) if self.c.connector.is_some() && !self.c.closed_by_client.load(Ordering::Relaxed) => {
-                let again = match &e {
-                    Error::Connect(_) => true,
-                    Error::Io(_) => !mutating && h.inner.is_closed(),
-                    _ => false,
-                };
-                if !again {
-                    return Err(e);
-                }
-                let h2 = self.replace(&h).await?;
-                f(h2).await
+        if self.c.connector.is_none() {
+            return f(self.live().await?).await;
+        }
+        let nodes = self.c.good.as_ref().map_or(1, |(_, n)| *n);
+        let start = std::time::Instant::now();
+        let mut attempt = 0;
+        // A keyed write whose answer was lost: what the first copy said.
+        let mut unknown: Option<String> = None;
+        loop {
+            let (h, e) = match self.live().await {
+                Ok(h) => match f(h.clone()).await {
+                    Ok(v) => return Ok(v),
+                    Err(e) => (Some(h), e),
+                },
+                Err(e) => (None, e),
+            };
+            if self.c.closed_by_client.load(Ordering::Relaxed) {
+                return Err(e);
             }
-            r => r,
+            if !tried_again(&e, mutating, keyed) {
+                return Err(match unknown {
+                    Some(first) if matches!(e, Error::Connect(_)) => given_up(e, mutating, Some(first)),
+                    _ => e,
+                });
+            }
+            if keyed && unknown.is_none() {
+                if let Error::Io(c) = &e {
+                    unknown = Some(c.to_string());
+                }
+            }
+            attempt += 1;
+            if self.c.retry.spent(attempt, nodes, start) {
+                return Err(given_up(e, mutating, unknown));
+            }
+            if let Some((good, n)) = self.c.good.as_ref().filter(|_| h.is_some()) {
+                good.store((good.load(Ordering::Relaxed) + 1) % n, Ordering::Relaxed);
+            }
+            tokio::time::sleep(retry_pause(attempt)).await;
+            if let Some(h) = h {
+                let _ = self.replace(&h).await;
+            }
         }
     }
 
@@ -650,7 +745,7 @@ impl AsyncNative {
 
     async fn rows0(&self, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<Rows> {
         let ms = self.c.timeout_ms.load(Ordering::Relaxed);
-        self.request(Native::mutating(route, params), |h| async move {
+        self.request(Native::mutating(route, params), Native::keyed(route, params), |h| async move {
             let mut p = AsyncNative::send(&h, route, path, params, body).await?;
             let mut rows = Rows { frames: vec![], version: None, next: None, base: String::new(), applied_through: None, tokens: None, cuts: BTreeMap::new() };
             loop {
@@ -699,7 +794,7 @@ impl AsyncNative {
 
     async fn json0(&self, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<(u16, Value)> {
         let ms = self.c.timeout_ms.load(Ordering::Relaxed);
-        self.request(Native::mutating(route, params), |h| async move {
+        self.request(Native::mutating(route, params), Native::keyed(route, params), |h| async move {
             let mut p = AsyncNative::send(&h, route, path, params, body).await?;
             let r = p.next(ms).await?;
             p.done = true;
@@ -754,7 +849,10 @@ impl AsyncNative {
     pub async fn txn(&self, body: &Value) -> Result<(u16, Value)> {
         match body["idempotency_key"].as_str() {
             Some(k) if !k.is_empty() => self.json(0x04, "", &[("idempotency-key", k)], body.to_string().as_bytes()).await,
-            _ => self.json(0x04, "", &[], body.to_string().as_bytes()).await,
+            _ => {
+                let (handle, text) = txn_handle(body, self.has_txn_ids().await?)?;
+                self.json(0x04, "", &[], text.as_bytes()).await.map_err(|e| e.carrying(handle.as_deref()))
+            }
         }
     }
 
@@ -763,9 +861,39 @@ impl AsyncNative {
         self.json(0x12, "", &[], body.to_string().as_bytes()).await
     }
 
+    /// `POST /v1/vector-search/{index}` (route `VECTOR_SEARCH`, spec `native-protocol.md` 4.1): a read.
+    pub async fn vector_search(&self, index: &str, body: &Value) -> Result<(u16, Value)> {
+        self.json(0x09, index, &[], body.to_string().as_bytes()).await
+    }
+
     /// `POST`, `PATCH` or `DELETE /v1/aggregates/{path}`.
     pub async fn write(&self, method: &str, path: &str, body: &Value) -> Result<(u16, Value)> {
-        self.json(0x05, path, &[("method", method)], body.to_string().as_bytes()).await
+        if !self.has_txn_ids().await? {
+            return self.json(0x05, path, &[("method", method)], body.to_string().as_bytes()).await;
+        }
+        self.write_handled(method, path, body, &crate::txnid::new_txn_id(&[path])).await
+    }
+
+    /// As [`crate::native::Native::write_handled`].
+    pub async fn write_handled(&self, method: &str, path: &str, body: &Value, txn_id: &str) -> Result<(u16, Value)> {
+        if !self.has_txn_ids().await? {
+            return Err(crate::txnid::none());
+        }
+        let params = [("method", method), ("txn-id", txn_id)];
+        self.json(0x05, path, &params, body.to_string().as_bytes()).await.map_err(|e| e.carrying(Some(txn_id)))
+    }
+
+    /// As [`crate::native::Native::outcome`].
+    pub async fn outcome(&self, txn_id: &str) -> Result<Value> {
+        match self.txn(&serde_json::json!({"lookup": true, "txn_id": txn_id})).await? {
+            (st, v) if (200..300).contains(&st) => Ok(v),
+            (st, v) => Err(Error::Api(Problem::from_response(st, &v.to_string()))),
+        }
+    }
+
+    /// As [`crate::native::Native::write_keyed`].
+    pub async fn write_keyed(&self, method: &str, path: &str, body: &Value, key: &str) -> Result<(u16, Value)> {
+        self.json(0x05, path, &[("method", method), ("idempotency-key", key)], body.to_string().as_bytes()).await
     }
 
     /// A proposals route, as [`Native::proposal`].
@@ -778,27 +906,33 @@ impl AsyncNative {
     /// The change stream of native aggregates under `paths`, from a position (`start`, `now` or a
     /// record's), until the returned [`AsyncChanges`] is dropped (which cancels it).
     ///
-    /// The queue of changes not yet read holds at most [`DEFAULT_CHANGE_BUFFER`] frames; a
-    /// reader that falls further behind gets an error (status 503, "change buffer full") and
-    /// the stream is cancelled (the other requests of the connection go on). See
-    /// [`AsyncNative::changes_buffered`].
+    /// Credit-controlled as [`crate::native::Native::changes`]: the server sends at most
+    /// [`DEFAULT_CHANGE_CREDIT`] records more than the reader has taken.
     pub async fn changes(&self, paths: &[&str], from: &str) -> Result<AsyncChanges> {
-        self.changes_buffered(paths, from, DEFAULT_CHANGE_BUFFER).await
+        self.changes_opened(paths, from, DEFAULT_CHANGE_CREDIT, DEFAULT_CHANGE_BUFFER).await
     }
 
-    /// As [`AsyncNative::changes`] with a queue of at most `capacity` frames (at least 1). When
-    /// the reader is `capacity` frames behind, the frames queued are still delivered, then the
-    /// stream yields the error "change buffer full" (status 503) and ends: the server is told
-    /// to cancel it, and the caller opens it again from the position of the last change it
-    /// read (`from`). There is no per-stream credit in the protocol yet, so this is the
-    /// client's own limit.
+    /// As [`AsyncNative::changes`] with at most `capacity` records (at least 1) held for the
+    /// reader: the credit granted, and against a server without credit the bound of the queue.
     pub async fn changes_buffered(&self, paths: &[&str], from: &str, capacity: usize) -> Result<AsyncChanges> {
+        self.changes_opened(paths, from, capacity, capacity).await
+    }
+
+    pub(crate) async fn changes_opened(&self, paths: &[&str], from: &str, window: usize, old_cap: usize) -> Result<AsyncChanges> {
         let joined = paths.join(" ");
-        let cap = capacity.max(1);
-        self.request(false, |h| {
+        let window = window.clamp(1, u32::MAX as usize);
+        self.request(false, false, |h| {
             let joined = &joined;
             async move {
-                let (mut p, queued) = AsyncNative::send_bounded(&h, 0x06, "", &[("path", joined), ("from", from)], b"", Some(cap)).await?;
+                let credit = h.inner.credit;
+                let n = window.to_string();
+                let mut params = vec![("path", joined.as_str()), ("from", from)];
+                if credit {
+                    params.push(("credit", &n));
+                }
+                let cap = if credit { window.saturating_add(8) } else { old_cap.max(1) };
+                let (mut p, queued) = AsyncNative::send_bounded(&h, 0x06, "", &params, b"", Some(cap)).await?;
+                let grant = credit.then_some(Grant { window, taken: 0 });
                 let mut start = None;
                 if h.inner.change_started {
                     let ms = self.c.timeout_ms.load(Ordering::Relaxed);
@@ -815,7 +949,7 @@ impl AsyncNative {
                         Received::Frame(o, ..) => return Err(Error::Decode(format!("opcode {o:#04x} before STARTED"))),
                     }
                 }
-                Ok(AsyncChanges { p, finished: false, queued, start })
+                Ok(AsyncChanges { p, finished: false, queued, start, grant })
             }
         })
         .await
@@ -829,6 +963,7 @@ pub struct AsyncChanges {
     finished: bool,
     queued: Arc<AtomicUsize>,
     start: Option<String>,
+    grant: Option<Grant>,
 }
 
 impl AsyncChanges {
@@ -858,7 +993,13 @@ impl Stream for AsyncChanges {
             self.queued.fetch_sub(1, Ordering::AcqRel);
         }
         let item = match r {
-            Some(Received::Frame(op::CHANGE, _, body, descs)) => return Poll::Ready(Some(Ok(Change { body, descs }))),
+            Some(Received::Frame(op::CHANGE, _, body, descs)) => {
+                if let Some(n) = self.grant.as_mut().and_then(Grant::took) {
+                    // A closed writer: the connection has ended, the next read says so.
+                    let _ = self.p.h.inner.out.send(credit_frame(self.p.stream, n));
+                }
+                return Poll::Ready(Some(Ok(Change { body, descs })));
+            }
             Some(Received::Frame(op::STARTED, ..)) => {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
@@ -880,6 +1021,66 @@ impl Stream for AsyncChanges {
 async fn within<T>(addr: &str, timeout: Duration, f: impl Future<Output = Result<T>>) -> Result<T> {
     match tokio::time::timeout(timeout, f).await {
         Ok(r) => r,
-        Err(_) => Err(Error::connect(format!("{addr}: no connection and handshake within {} ms", timeout.as_millis()))),
+        Err(_) => Err(Error::connect(format!("{addr}: timed out: no connection and handshake within {} ms", timeout.as_millis()))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsl::{AsyncConn, Db, Raw};
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// spec/sdk-dsl.md 1: the `async` connection cannot ask for a layout while it decodes. With the
+    /// model's layout not cached, a name the server numbers differently is refused, never read by
+    /// number; what was read cannot then be written back. With it cached, the node reads.
+    #[tokio::test]
+    async fn without_the_models_layout_an_async_connection_refuses_a_name_numbered_elsewhere() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let (requests, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let frame = |op: u8, body: &[u8]| {
+                let mut f = ((6 + body.len()) as u32).to_be_bytes().to_vec();
+                f.extend_from_slice(&[op, 0, 0, 0, 0, 1]);
+                f.extend_from_slice(body);
+                f
+            };
+            let mut ready = vec![0, 1, 4];
+            ready.extend_from_slice(b"test");
+            ready.extend_from_slice(&(1u32 << 20).to_be_bytes());
+            ready.push(0);
+            s.write_all(&frame(0x02, &ready)).await.unwrap();
+            s.write_all(&frame(0x04, &[1, b't', 1, b'p'])).await.unwrap();
+            let mut buf = [0u8; 4096];
+            // HELLO and AUTH, then whatever else the client sends.
+            let mut got = 0;
+            while let Ok(n) = s.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                got += n;
+                let _ = requests.send(got);
+            }
+        });
+        let n = AsyncNative::connect_tcp(&addr, "token", "k").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let before = std::iter::from_fn(|| seen.try_recv().ok()).last();
+        let f = |a: &[(u32, &str)]| Arc::new(a.iter().map(|(n, x)| (*n, x.to_string(), "string(8)".to_string())).collect::<Vec<_>>());
+        n.handle().inner.layouts.lock().unwrap().insert("sha256:server".into(), f(&[(1, "memo"), (2, "name")]));
+        let db = Db::new(AsyncConn::new(n.clone()));
+        let v = json!({"type": "A", "path": "A/1", "layout": "sha256:server", "fields": {"memo": "m", "name": "n"}});
+        let model = [(1, "name", "string(8)"), (2, "memo", "string(8)")];
+        let raw = Raw { v: &v, layouts: Some(&db) };
+        let e = raw.adapt("A", "sha256:model", &model).unwrap_err();
+        assert!(matches!(e, Error::SchemaMismatch(_)), "{e}");
+        assert!(e.to_string().contains("numbers were given in two places"), "{e}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(std::iter::from_fn(|| seen.try_recv().ok()).last(), None, "nothing is sent after the refusal ({before:?})");
+
+        n.handle().inner.layouts.lock().unwrap().insert("sha256:model".into(), f(&[(1, "name"), (2, "memo")]));
+        assert!(raw.adapt("A", "sha256:model", &model).is_ok());
     }
 }

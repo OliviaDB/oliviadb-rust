@@ -415,7 +415,10 @@ fn reconnecting_tls_gives_a_mute_node_up_at_the_connect_timeout() {
         }
     });
     let t0 = Instant::now();
-    let r = Native::reconnecting_tls_timeout(&[&addr], &oliviadb::native::TlsOptions::default(), "token", "k", Duration::from_millis(300));
+    // One attempt: what one connect may take is measured here.
+    let once = oliviadb::native::Retry { retry_for: Duration::ZERO, retries: 0 };
+    let tls = oliviadb::native::TlsOptions::default();
+    let r = Native::reconnecting_tls_with(&[&addr], &tls, "token", "k", Duration::from_millis(300), once);
     assert!(matches!(r, Err(Error::Connect(_))), "{:?}", r.err());
     assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
 }
@@ -430,7 +433,9 @@ fn failed_reconnects_back_off() {
     let addr = live.addr.clone();
     let calls = Arc::new(AtomicUsize::new(0));
     let c2 = calls.clone();
-    let n = Native::reconnecting(move || {
+    // One attempt per call: the wait between connects is what is measured, not the retries.
+    let once = oliviadb::native::Retry { retry_for: Duration::ZERO, retries: 0 };
+    let n = Native::reconnecting_with(once, move || {
         if c2.fetch_add(1, Ordering::SeqCst) == 0 {
             Native::connect_tcp(&addr, "token", "k")
         } else {

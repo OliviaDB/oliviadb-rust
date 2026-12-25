@@ -71,7 +71,8 @@ _oliviadb_repo=$(cd "$(dirname "${0}")" && pwd)
 if [ -n "${OLIVIADB_SERVER_URL:-}" ]; then
   : "${OLIVIADB_API_KEY:?OLIVIADB_API_KEY must be set with OLIVIADB_SERVER_URL}"
   export OLIVIADB_SERVER_URL OLIVIADB_API_KEY
-elif [ -n "${OLIVIADB_IMAGE:-}" ]; then
+# With OLIVIADB_REQUIRE_LIVE=1 the image is for the container tests and the server comes from the core.
+elif [ -n "${OLIVIADB_IMAGE:-}" ] && [ "${OLIVIADB_REQUIRE_LIVE:-}" != 1 ]; then
   OLIVIADB_TEST_DIR=$(mktemp -d)
   mkdir -p "$OLIVIADB_TEST_DIR/conf/tls"
   oliviadb_certs "$OLIVIADB_TEST_DIR/conf/tls"

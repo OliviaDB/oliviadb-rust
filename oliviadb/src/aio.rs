@@ -185,10 +185,11 @@ impl AsyncDb {
         })
     }
 
-    /// The changes under a path as they come, over the native protocol (see
+    /// The changes under a path as they come, on either protocol (see
     /// [`crate::dsl::Watch::stream`]); `from` is `start`, `now` or a position. Over
     /// [`AsyncDb::native`] it is a task on the runtime and dropping the stream cancels it on the
-    /// server at once.
+    /// server at once; otherwise a thread reads it and stops soon after the drop. The stream
+    /// holds at most 64 changes for the program beside its credit or batch.
     pub fn changes<W>(&self, w: W, from: &str) -> RowStream<crate::dsl::Change<W::Change>>
     where
         W: CanWatch + Send + 'static,
@@ -223,18 +224,23 @@ impl AsyncDb {
             });
             return RowStream { rx };
         }
-        self.stream(move |db, emit| match db.watch(w).from(&from).stream() {
-            Ok(s) => {
-                for r in s {
-                    if !emit(r) {
+        // A thread that reads the stream, and stops when the receiver is dropped, also while the
+        // stream is silent: the stream is then closed on the server.
+        let (tx, rx) = mpsc::channel(64);
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || match db.watch(w).from(&from).stream() {
+            Ok(mut s) => {
+                while let Some(r) = s.next_until(&|| tx.is_closed()) {
+                    if tx.blocking_send(r).is_err() {
                         break;
                     }
                 }
             }
             Err(e) => {
-                emit(Err(e));
+                let _ = tx.blocking_send(Err(e));
             }
-        })
+        });
+        RowStream { rx }
     }
 
     /// A stream of what `produce` emits on the blocking pool: it calls `emit` for each item and

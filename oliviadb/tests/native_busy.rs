@@ -72,7 +72,8 @@ fn a_busy_answer_is_sent_again_until_the_server_has_room() {
     let e = n.get("Note/N1", &[]).err().expect("an error");
     assert_eq!(e.status(), Some(404), "the answer after the busy ones is the caller's: {e}");
     assert_eq!(seen.load(Ordering::SeqCst), 4, "three busy answers, then the fourth try");
-    assert!(t.elapsed() >= Duration::from_millis(50 + 100 + 200), "the pause grows: {:?}", t.elapsed());
+    // Each pause is drawn from its upper half.
+    assert!(t.elapsed() >= Duration::from_millis(25 + 50 + 100), "the pause grows: {:?}", t.elapsed());
 }
 
 #[test]

@@ -1,0 +1,27 @@
+schema conformance version 1
+
+aggregate Customer {
+  key id: string(12)
+  history 7y
+  subject id
+  1 name: string(80) pii(name) "Full name"
+  2 active: bool
+  3 email: string(120) optional
+  4 status: enum { active = "A", closed = "C" }
+  5 `Größe`: int32
+  child Account [number: string(20)] unique {
+    1 balance: decimal(18,2)
+    2 opened: date
+    3 updated: timestamp
+  }
+}
+
+index customer_by_email on Customer(email) unique
+index account_by_opened on Customer/Account(opened desc) async
+
+profile app for service "app" {
+  consistency strong
+  txn scope aggregate
+  get Customer/{id}/**
+  list Customer limit 50
+}

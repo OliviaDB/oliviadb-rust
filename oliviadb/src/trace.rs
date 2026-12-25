@@ -244,6 +244,23 @@ pub fn new_traceparent(sampled: bool) -> String {
     format!("00-{t:032x}-{p:016x}-{}", if sampled { "01" } else { "00" })
 }
 
+/// The `traceparent` of the current OpenTelemetry span (OliviaDB/oliviadb#111): a source for
+/// `Traceparent::from_fn(trace::otel_traceparent)`, so the server's spans are children of the
+/// caller's current span. The form is W3C Trace Context 3.2
+/// (<https://www.w3.org/TR/trace-context/#traceparent-header>): `00-<trace id>-<span id>-<flags>`.
+/// `None` (no header) when the current context has no valid span.
+#[cfg(feature = "opentelemetry")]
+pub fn otel_traceparent() -> Option<String> {
+    use opentelemetry::trace::TraceContextExt;
+    let cx = opentelemetry::Context::current();
+    let span = cx.span();
+    let sc = span.span_context();
+    if !sc.is_valid() {
+        return None;
+    }
+    Some(format!("00-{}-{}-{:02x}", sc.trace_id(), sc.span_id(), sc.trace_flags().to_u8()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,21 +307,4 @@ mod tests {
         assert_ne!(new_traceparent(false), new_traceparent(false));
         assert!(new_traceparent(false).ends_with("-00"));
     }
-}
-
-/// The `traceparent` of the current OpenTelemetry span (OliviaDB/oliviadb#111): a source for
-/// `Traceparent::from_fn(trace::otel_traceparent)`, so the server's spans are children of the
-/// caller's current span. The form is W3C Trace Context 3.2
-/// (<https://www.w3.org/TR/trace-context/#traceparent-header>): `00-<trace id>-<span id>-<flags>`.
-/// `None` (no header) when the current context has no valid span.
-#[cfg(feature = "opentelemetry")]
-pub fn otel_traceparent() -> Option<String> {
-    use opentelemetry::trace::TraceContextExt;
-    let cx = opentelemetry::Context::current();
-    let span = cx.span();
-    let sc = span.span_context();
-    if !sc.is_valid() {
-        return None;
-    }
-    Some(format!("00-{}-{}-{:02x}", sc.trace_id(), sc.span_id(), sc.trace_flags().to_u8()))
 }

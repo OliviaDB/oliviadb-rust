@@ -7,7 +7,7 @@
 //! struct Customer {
 //!     #[olv(key, ty = "string(12)")]
 //!     id: String,
-//!     #[olv(field = 1, ty = "string(80)", pii = "name", label = "Full name")]
+//!     #[olv(field, ty = "string(80)", pii = "name", label = "Full name")]
 //!     name: String,
 //! }
 //!
@@ -16,17 +16,18 @@
 //! struct Account {
 //!     #[olv(key, ty = "string(20)")]
 //!     number: String,
-//!     #[olv(field = 1)]
+//!     #[olv(field)]
 //!     active: bool,
 //! }
 //! ```
 //!
 //! On the struct: `aggregate` (a root type) or `child, parent = Type`; `name = "X"`, `root = "X"`,
 //! `ordered`, `duplicate`, `unique`, `subject = "KEY"`, `history = "7y"`. On a field: `key` (with
-//! `desc`) or `field = N` (its number), `ty = "string(80)"` (the schema language's type; only
+//! `desc`) or `field` (`field = N` writes its number; else the schema's lock file keeps it),
+//! `renamed_from = "old"`, `ty = "string(80)"` (the schema language's type; only
 //! `bool`, the integer types and `f64` may leave it out), `pii` or `pii = "class"`, `label = "..."`,
 //! `description = "..."`, `optional` (the field may have no value; a field of type `Option<T>` is
-//! optional too, and `T` is what gives the type). A key part cannot be optional. Nothing is guessed: a field without a number or a needed type is a
+//! optional too, and `T` is what gives the type). A key part cannot be optional. Nothing is guessed: a field without a needed type is a
 //! compile error naming it.
 
 use proc_macro::TokenStream;
@@ -75,6 +76,7 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let (mut name, mut root, mut subject, mut history) = (ident.to_string(), None::<String>, None::<String>, None::<String>);
     let (mut aggregate, mut child, mut ordered, mut duplicate, mut unique) = (false, false, false, false, false);
     let mut parent: Option<Path> = None;
+    let mut removed: Vec<String> = vec![];
     for a in input.attrs.iter().filter(|a| a.path().is_ident("olv")) {
         a.parse_nested_meta(|m| {
             let id = m.path.get_ident().map(|i| i.to_string()).unwrap_or_default();
@@ -89,6 +91,7 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 "root" => root = Some(m.value()?.parse::<LitStr>()?.value()),
                 "subject" => subject = Some(m.value()?.parse::<LitStr>()?.value()),
                 "history" => history = Some(m.value()?.parse::<LitStr>()?.value()),
+                "removed" => removed.push(m.value()?.parse::<LitStr>()?.value()),
                 _ => return Err(m.error("unknown olv attribute of a type")),
             }
             Ok(())
@@ -108,10 +111,11 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let mut keys = vec![];
     let mut fields = vec![];
     for f in &named.named {
-        let fname = f.ident.as_ref().expect("named").to_string();
+        let mut fname = f.ident.as_ref().expect("named").to_string();
         let (mut is_key, mut desc, mut number, mut ty) = (false, false, None::<LitInt>, None::<String>);
         let (mut pii, mut label, mut description) = (quote!(None), quote!(None), quote!(None));
-        let (mut seen, mut optional) = (false, false);
+        let (mut seen, mut optional, mut is_field) = (false, false, false);
+        let mut renamed: Vec<String> = vec![];
         for a in f.attrs.iter().filter(|a| a.path().is_ident("olv")) {
             seen = true;
             a.parse_nested_meta(|m| {
@@ -120,7 +124,14 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     "key" => is_key = true,
                     "desc" => desc = true,
                     "optional" => optional = true,
-                    "field" => number = Some(m.value()?.parse()?),
+                    "name" => fname = m.value()?.parse::<LitStr>()?.value(),
+                    "field" => {
+                        is_field = true;
+                        if m.input.peek(Token![=]) {
+                            number = Some(m.value()?.parse()?);
+                        }
+                    }
+                    "renamed_from" => renamed.push(m.value()?.parse::<LitStr>()?.value()),
                     "ty" => ty = Some(m.value()?.parse::<LitStr>()?.value()),
                     "pii" => {
                         pii = if m.input.peek(Token![=]) {
@@ -144,7 +155,7 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             })?;
         }
         if !seen {
-            return Err(Error::new(f.span(), format!("{fname}: add #[olv(key, ty = \"..\")] or #[olv(field = N)]")));
+            return Err(Error::new(f.span(), format!("{fname}: add #[olv(key, ty = \"..\")] or #[olv(field)]")));
         }
         let inner = option_inner(&f.ty);
         optional |= inner.is_some();
@@ -152,8 +163,8 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             Some(t) => t,
             None => return Err(Error::new(f.span(), format!("{fname}: give its schema type, #[olv(.., ty = \"string(80)\")]"))),
         };
-        if is_key == number.is_some() {
-            return Err(Error::new(f.span(), format!("{fname}: exactly one of `key` and `field = N`")));
+        if is_key == is_field {
+            return Err(Error::new(f.span(), format!("{fname}: exactly one of `key` and `field`")));
         }
         if is_key && optional {
             return Err(Error::new(f.span(), format!("{fname}: a key part cannot be optional")));
@@ -161,9 +172,15 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         if is_key {
             keys.push(quote!(::oliviadb::schema::KeyPart { name: #fname.to_string(), ty: #ty.to_string(), desc: #desc }));
         } else {
-            let n: u32 = number.expect("checked").base10_parse()?;
+            let n: u32 = match &number {
+                Some(lit) => lit.base10_parse()?,
+                None => 0,
+            };
+            if number.is_some() && n == 0 {
+                return Err(Error::new(f.span(), format!("{fname}: field numbers start at 1")));
+            }
             fields.push(quote!(::oliviadb::schema::FieldDesc {
-                number: #n, name: #fname.to_string(), ty: #ty.to_string(), pii: #pii, label: #label, description: #description, optional: #optional
+                number: #n, renamed_from: vec![#(#renamed.to_string()),*], name: #fname.to_string(), ty: #ty.to_string(), pii: #pii, label: #label, description: #description, optional: #optional
             }));
         }
     }
@@ -186,6 +203,7 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     root: #root, subject: #subject, history: #history,
                     keys: vec![#(#keys),*],
                     fields: vec![#(#fields),*],
+                    removed: vec![#(#removed.to_string()),*],
                 }
             }
         }

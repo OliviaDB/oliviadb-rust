@@ -62,6 +62,8 @@ pub struct EventStream {
     reconnects: u32,
     /// Give up a resume after this many reconnections without an event; `None`: never.
     max_reconnects: Option<u32>,
+    /// An error that opening again cannot help ended the stream: nothing more comes.
+    over: bool,
     /// The position the server fixed as the start (the `started` event), when it said.
     start: Option<String>,
 }
@@ -107,6 +109,7 @@ impl EventStream {
             reader: None,
             reconnects: 0,
             max_reconnects: Some(10),
+            over: false,
             start: None,
         }
     }
@@ -193,6 +196,9 @@ impl Iterator for EventStream {
     type Item = Result<Event>;
 
     fn next(&mut self) -> Option<Result<Event>> {
+        if self.over {
+            return None;
+        }
         let mut buf = [0u8; 8192];
         loop {
             if let Some(e) = self.pending.pop_front() {
@@ -211,6 +217,8 @@ impl Iterator for EventStream {
                     if error.retryable() {
                         continue;
                     }
+                    // Not to be resumed: the stream is over.
+                    self.over = true;
                     return Some(Err(error));
                 }
                 self.reconnects = 0;
@@ -228,7 +236,10 @@ impl Iterator for EventStream {
                 self.parser = Parser::new(last.clone());
                 match self.client.open_stream(&self.path, last.as_deref()) {
                     Ok(r) => self.reader = Some(r),
-                    Err(e) => return Some(Err(e)),
+                    Err(e) => {
+                        self.over = !e.retryable() && !matches!(e, Error::Io(_));
+                        return Some(Err(e));
+                    }
                 }
                 if self.reconnects > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(100 * u64::from(self.reconnects.min(20))));

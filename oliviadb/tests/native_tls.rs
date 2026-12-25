@@ -3,6 +3,10 @@
 //! client offers ALPN `oliviadb/1` and refuses a server that selects none (spec
 //! `native-protocol.md` section 1, RFC 7301). The contract tests over TLS against a real server
 //! are in tests/native.rs.
+
+// rustls 0.23.48 deprecates the ring provider constructor (no post-quantum key exchange); the
+// ring provider is chosen on purpose, so the warning is allowed in this file.
+#![allow(deprecated)]
 #![cfg(feature = "tls")]
 
 use oliviadb::native::{Native, TlsOptions};

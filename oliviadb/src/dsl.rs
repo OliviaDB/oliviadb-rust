@@ -24,10 +24,15 @@ use crate::native::Native;
 use crate::num::Version;
 use crate::typed::{enc, Transport};
 use serde_json::{json, Map, Value};
+use std::collections::VecDeque;
 use std::fmt;
 use std::marker::PhantomData;
+use std::time::Duration;
 
 // ---- values ----
+
+/// A page of an index range: the hits (path, record, root), the `next` and the version.
+pub(crate) type IndexPage = (Vec<(String, String, Option<Value>)>, Option<String>, u64);
 
 /// An exact decimal: `unscaled × 10^-scale` (`decimal(p,s)` of the schema).
 #[derive(Debug, Clone, Copy, Default)]
@@ -37,6 +42,16 @@ pub struct Decimal {
 }
 
 impl Decimal {
+    /// `unscaled × 10^-scale`, an [`Error::Config`] for a scale above 63: a `decimal(p,s)` has at most 63 digits,
+    /// so no field holds such a value (OliviaDB/oliviadb#341). `checked_new(5, 2)` is 0.05.
+    pub fn checked_new(unscaled: i128, scale: u32) -> Result<Decimal> {
+        if scale > 63 {
+            return Err(Error::Config(format!("a decimal of scale {scale}: a decimal(p,s) has at most 63 fraction digits")));
+        }
+        Ok(Decimal { unscaled, scale })
+    }
+
+    #[deprecated(since = "0.7.0", note = "use `Decimal::checked_new`, which refuses a scale no `decimal(p,s)` has, or `parse`")]
     pub fn new(unscaled: i128, scale: u32) -> Decimal {
         Decimal { unscaled, scale }
     }
@@ -122,8 +137,16 @@ impl std::str::FromStr for Decimal {
             Some(t) => (true, t),
             None => (false, s.strip_prefix('+').unwrap_or(s)),
         };
-        let (i, f) = t.split_once('.').unwrap_or((t, ""));
+        let (i, f) = match t.split_once('.') {
+            Some((_, "")) => return Err(bad()),
+            Some((i, f)) => (i, f),
+            None => (t, ""),
+        };
         if (i.is_empty() && f.is_empty()) || !i.bytes().chain(f.bytes()).all(|c| c.is_ascii_digit()) {
+            return Err(bad());
+        }
+        // `spec/schema.md`: `decimal(p,s)` holds at most 63 fraction digits (OliviaDB/oliviadb#341).
+        if f.len() > 63 {
             return Err(bad());
         }
         let u: i128 = format!("{i}{f}").parse().map_err(|_| bad())?;
@@ -215,14 +238,45 @@ impl fmt::Display for Date {
     }
 }
 
+impl Timestamp {
+    /// The current time (the system clock), at microsecond precision (OliviaDB/oliviadb#341).
+    pub fn now() -> Timestamp {
+        Timestamp::from(std::time::SystemTime::now())
+    }
+}
+
+impl From<std::time::SystemTime> for Timestamp {
+    /// Microseconds since the epoch, sub-microsecond digits cut off (a time before the epoch is
+    /// negative, and rounds towards the earlier microsecond).
+    fn from(t: std::time::SystemTime) -> Timestamp {
+        let micros = match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => d.as_micros() as i64,
+            Err(e) => -(e.duration().as_nanos().div_ceil(1000) as i64),
+        };
+        Timestamp { micros }
+    }
+}
+
+impl From<Timestamp> for std::time::SystemTime {
+    fn from(t: Timestamp) -> std::time::SystemTime {
+        let d = std::time::Duration::from_micros(t.micros.unsigned_abs());
+        if t.micros >= 0 {
+            std::time::UNIX_EPOCH + d
+        } else {
+            std::time::UNIX_EPOCH - d
+        }
+    }
+}
+
 impl std::str::FromStr for Timestamp {
     type Err = Error;
-    /// `YYYY-MM-DDTHH:MM:SS[.f{1,6}]Z` (the form the network API shows; it writes six digits), or
+    /// `YYYY-MM-DDTHH:MM:SS[.f+]Z` (the form the network API shows; it writes six digits; `t` and `z`
+    /// in lower case are accepted, RFC 3339 5.6; digits past the sixth are truncated), or
     /// an RFC 3339 offset in place of `Z` (`2026-12-16T10:00:00+02:00`), which is normalised to
     /// UTC (OliviaDB/oliviadb#341). Offsets run from `-23:59` to `+23:59`.
     fn from_str(s: &str) -> Result<Timestamp> {
         let bad = || Error::Decode(format!("timestamp {s:?}"));
-        let (t, offset_secs) = match s.strip_suffix('Z') {
+        let (t, offset_secs) = match s.strip_suffix(['Z', 'z']) {
             Some(t) => (t, 0),
             None => {
                 // `+HH:MM` or `-HH:MM`: six ASCII bytes at the end (the date also has `-`).
@@ -243,16 +297,27 @@ impl std::str::FromStr for Timestamp {
                 (&s[..n - 6], if b[n - 6] == b'-' { -secs } else { secs })
             }
         };
-        let (d, tm) = t.split_once('T').ok_or_else(bad)?;
+        let (d, tm) = t.split_once(['T', 't']).ok_or_else(bad)?;
         let date: Date = d.parse().map_err(|_| bad())?;
-        let (hms, frac) = tm.split_once('.').unwrap_or((tm, ""));
+        let (hms, frac) = match tm.split_once('.') {
+            // RFC 3339 section 5.6: `time-secfrac = "." 1*DIGIT` requires at least one digit.
+            Some((_, "")) => return Err(bad()),
+            Some((h, f)) => (h, f),
+            None => (tm, ""),
+        };
+        if hms.split(':').any(|x| x.len() != 2 || !x.bytes().all(|c| c.is_ascii_digit())) {
+            return Err(bad());
+        }
         let p: Vec<i64> = hms.split(':').map(|x| x.parse::<i64>()).collect::<std::result::Result<_, _>>().map_err(|_| bad())?;
-        if p.len() != 3 || frac.len() > 6 || !frac.bytes().all(|c| c.is_ascii_digit()) {
+        if p.len() != 3 || !frac.bytes().all(|c| c.is_ascii_digit()) {
             return Err(bad());
         }
-        if !(0..24).contains(&p[0]) || !(0..60).contains(&p[1]) || !(0..60).contains(&p[2]) || hms.split(':').any(|x| x.len() != 2) {
+        if !(0..24).contains(&p[0]) || !(0..60).contains(&p[1]) || !(0..60).contains(&p[2]) {
             return Err(bad());
         }
+        // RFC 3339 5.6 allows any number of fraction digits; the finest unit stored is the
+        // microsecond, so digits beyond the sixth are cut off (truncated, not rounded).
+        let frac = &frac[..frac.len().min(6)];
         let us = if frac.is_empty() { 0 } else { format!("{frac:0<6}").parse::<i64>().map_err(|_| bad())? };
         Ok(Timestamp { micros: ((date.days * 86400 + p[0] * 3600 + p[1] * 60 + p[2] - offset_secs) * 1_000_000) + us })
     }
@@ -306,6 +371,10 @@ impl<T> Ref<T> {
         T: Model,
     {
         let path = target.path();
+        if path.usable().is_err() {
+            // Refused where it would be written ([`refuse_ref`]): the reference keeps the mark.
+            return Ref::new(REFUSED);
+        }
         let keys: Vec<&str> = path.as_str().split('/').skip(1).step_by(2).collect();
         Ref::new(keys.join("/"))
     }
@@ -346,6 +415,7 @@ pub trait Keyed: Model {
 }
 
 /// One decoded key part of the type `V`, for generated `key_from_parts`.
+#[doc(hidden)]
 pub fn key_part_of<V: Val>(parts: &[String], i: usize, of: &str) -> Result<V> {
     let s = parts.get(i).ok_or_else(|| Error::Decode(format!("a reference to {of}: key part {} is missing", i + 1)))?;
     V::from_json(&Value::String(s.clone())).ok_or_else(|| Error::Decode(format!("a reference to {of}: {s:?} is not a key part of the type")))
@@ -375,6 +445,14 @@ pub(crate) fn ref_parts(text: &str) -> Option<Vec<String>> {
             String::from_utf8(out).ok()
         })
         .collect()
+}
+
+/// One key part or ordinal of a path, decoded; `None` as in [`ref_parts`].
+fn decoded_part(text: &str) -> Option<String> {
+    if text.is_empty() {
+        return Some(String::new());
+    }
+    ref_parts(text)?.pop()
 }
 
 /// A value of a field or key part, to and from the network API's JSON form.
@@ -490,6 +568,7 @@ impl<T> Val for Ref<T> {
 
 /// A node of an answer in the network API's node form (`path`, `type`, `key`, `fields`,
 /// `layout`, and `children` in a tree), which generated models decode.
+#[doc(hidden)]
 pub struct Raw<'a> {
     pub v: &'a Value,
     /// Where the fields of a writer layout the generated code does not know come from (the
@@ -499,20 +578,31 @@ pub struct Raw<'a> {
 }
 
 /// The fields of writer layouts by id: (number, name, type text) each.
+#[doc(hidden)]
 pub trait LayoutSource {
     fn layout_fields(&self, id: &str) -> Result<Option<crate::native::LayoutFields>>;
 }
 
 impl LayoutSource for Native {
     fn layout_fields(&self, id: &str) -> Result<Option<crate::native::LayoutFields>> {
-        Ok(Native::layout_fields(self, id))
+        self.known_layout(id)
     }
+}
+
+/// The fields of a `GET /v1/layouts/{id}` answer: (number, name, type text).
+pub(crate) fn layout_fields_json(v: &Value) -> Vec<(u32, String, String)> {
+    let text = |x: &Value| x.as_str().unwrap_or("").to_string();
+    v["fields"]
+        .as_array()
+        .map(|a| a.iter().map(|x| (x["number"].as_u64().unwrap_or(0) as u32, text(&x["name"]), text(&x["type"]))).collect())
+        .unwrap_or_default()
 }
 
 /// The value a field has in a version written before the field existed (`spec/schema.md` 4.5),
 /// by its type as descriptors write it: an empty string, zero, false, the first member of an
 /// enum, 1970-01-01 for a date and 1970-01-01T00:00:00Z for a timestamp, bytes of zeros, an
 /// empty reference; the network API's JSON form of each.
+#[doc(hidden)]
 pub fn default_of(ty: &str) -> Value {
     let inner = |p: &str| ty.strip_prefix(p).and_then(|x| x.strip_suffix(')')).map(String::from);
     if ty.starts_with("string(") || ty == "text" {
@@ -544,8 +634,9 @@ pub fn default_of(ty: &str) -> Value {
 /// the written one widens the model's when code a version behind reads a newer node), or a
 /// reference (its value is the target's path either way). A node of the second kind is read only
 /// if it holds none of the members the model lacks (`Raw::adapt`).
+#[doc(hidden)]
 pub fn compatible(written: &str, model: &str) -> bool {
-    if written == model {
+    if written == model || widens_to_chars(written, model) || widens_to_chars(model, written) {
         return true;
     }
     let (Ok(w), Ok(m)) = (serde_json::from_str::<Value>(written), serde_json::from_str::<Value>(model)) else { return false };
@@ -626,6 +717,16 @@ impl<'a> Raw<'a> {
                 "{type_path}: the node was written with layout {got}, whose fields the connection does not know (the generated code has {layout})"
             )));
         };
+        // A schema may be numbered in two places (spec/sdk-dsl.md 1): a name of the model under another
+        // number is read by number only when the server has had the model's layout.
+        let moved = fields.iter().find_map(|f| written.iter().find(|w| w.1 == f.1 && w.0 != f.0).map(|w| (f, w.0)));
+        if let Some((&(no, name, _), there)) = moved {
+            if self.layouts.map_or(Ok(None), |src| src.layout_fields(layout))?.is_none() {
+                return Err(Error::SchemaMismatch(format!(
+                    "{type_path}.{name}: field {no} in the generated code and field {there} in layout {got} of the server, which does not have the generated code's layout {layout}: the numbers were given in two places; generate the code from the schema and its lock file"
+                )));
+            }
+        }
         let had = self.v["fields"].as_object();
         let mut out = Map::new();
         for &(no, name, ty) in fields {
@@ -713,6 +814,12 @@ impl<'a> Raw<'a> {
         self.v["path"].as_str().map(Path::from_text)
     }
 
+    /// What a generated model keeps beside its path (OliviaDB/oliviadb#557).
+    #[doc(hidden)]
+    pub fn origin(&self) -> Origin {
+        Origin(self.v["path"].as_str().map(Into::into))
+    }
+
     /// A text field's raw value (a variant's discriminator).
     pub fn text(&self, name: &str) -> Result<String> {
         self.field(name)
@@ -743,7 +850,7 @@ impl<'a> Raw<'a> {
     pub fn children_page<M: Model>(&self, type_name: &str) -> Result<Page<M>> {
         let at = format!("{}/{type_name}", self.v["path"].as_str().unwrap_or(""));
         let next = self.cuts().into_iter().find(|c| c.listing == at).map(|c| c.next);
-        Ok(Page { nodes: self.children(type_name)?, next, version: version_of(self.v)? })
+        Ok(Page { nodes: self.children(type_name)?, next, version: version_of(self.v)?, one_state: true })
     }
 
     /// The children of one type, decoded: empty in a node read.
@@ -757,6 +864,7 @@ impl<'a> Raw<'a> {
 
 /// A listing that a tree read cut and where it goes on.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[doc(hidden)]
 pub struct Cut {
     /// The listing's path (`Customer/C9/Note`).
     pub listing: String,
@@ -767,22 +875,33 @@ pub struct Cut {
 
 /// A generated model of a node type.
 pub trait Model: Sized {
+    #[doc(hidden)]
     /// The type path (`Customer/Account`).
     const TYPE: &'static str;
+    #[doc(hidden)]
     /// The layout id (`sha256:...`) of the type in the schema the code was generated from.
     const LAYOUT: &'static str;
+    #[doc(hidden)]
     /// The model's fields as (number, name, type text): how a node written with another layout
     /// of the type is read ([`Raw::adapt`]).
     const FIELDS: &'static [(u32, &'static str, &'static str)];
+    #[doc(hidden)]
+    /// The wire names of the key parts, in order (generated code of 0.7 and later lists them; a typed
+    /// [`Returning`] needs them to rebuild the node's key from its path).
+    const KEY: &'static [&'static str] = &[];
+    #[doc(hidden)]
     /// The names of the optional fields among them (generated code of 0.5.5 and later lists
     /// them): a node written by a layout that lacks one reads it as absent (`None`), where a
     /// required field reads as its type's default (OliviaDB/oliviadb#316). Code generated by an
     /// older release says nothing, and then every missing field reads as its default.
     const OPTIONAL: &'static [&'static str] = &[];
+    #[doc(hidden)]
     /// The model of a node (checked with [`Raw::check`] first).
     fn decode(r: &Raw) -> Result<Self>;
+    #[doc(hidden)]
     /// The node's fields, as a write would give them (for `update_checked`).
     fn to_fields(&self) -> Map<String, Value>;
+    #[doc(hidden)]
     /// What an update cannot write: the key, the path, the child listings and the fields the
     /// profile masks, as text, for `update_checked` to refuse a change of them instead of
     /// dropping it (OliviaDB/oliviadb#339). `None`: this model does not say (hand-written ones;
@@ -790,6 +909,7 @@ pub trait Model: Sized {
     fn fixed(&self) -> Option<String> {
         None
     }
+    #[doc(hidden)]
     fn from_raw(r: &Raw) -> Result<Self> {
         match r.adapt_optional(Self::TYPE, Self::LAYOUT, Self::FIELDS, Self::OPTIONAL)? {
             None => Self::decode(r),
@@ -799,6 +919,7 @@ pub trait Model: Sized {
 }
 
 /// A value of one of several node types, told apart by `type` (search hits).
+#[doc(hidden)]
 pub trait AnyModel: Sized {
     fn from_any(r: &Raw) -> Result<Self>;
 }
@@ -807,12 +928,89 @@ pub trait AnyModel: Sized {
 
 /// A path of the network API, built level by level; key parts are percent-encoded and joined
 /// by `,`, a twin's ordinal follows `~` (`spec/path-keys.md`).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Path(String);
+///
+/// A path can carry a refusal ([`Path::usable`]): a generated `node()` of a model whose `path` is not
+/// the one it was read with gives one. Its text is not the path of any node, every request made with
+/// it returns the error before anything is sent, and the paths built from it carry the refusal too.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct Path(String, Option<std::sync::Arc<str>>);
+
+impl fmt::Debug for Path {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Path").field(&self.0).finish()
+    }
+}
+
+/// The text of a refused path: no node has it.
+const REFUSED: &str = "!refused";
+
+/// The path a generated model was read with (OliviaDB/oliviadb#557). Only the SDK fills it (the
+/// generated `decode`); a model the program builds has the empty default, which `node()` refuses.
+/// It takes no part in `==` and `Debug` of a model.
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct Origin(Option<std::sync::Arc<str>>);
+
+impl PartialEq for Origin {
+    fn eq(&self, _: &Origin) -> bool {
+        true
+    }
+}
+
+impl Eq for Origin {}
+
+impl fmt::Debug for Origin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Origin")
+    }
+}
+
+impl Origin {
+    /// What a generated `node()` gives its handle: `path` when the model was read with it and its
+    /// last level holds the model's key (`level`, `None` for a type without one); otherwise a path
+    /// that refuses every request and names `handle` as what to use instead.
+    #[doc(hidden)]
+    pub fn path(&self, path: &Path, level: Option<&str>, type_name: &str, handle: &str) -> Path {
+        let read = self.0.as_deref() == Some(path.0.as_str());
+        let last = path.0.rsplit('/').next().unwrap_or("");
+        let key = level.is_none_or(|k| last.strip_prefix(k).is_some_and(|rest| rest.is_empty() || rest.starts_with('~')));
+        if read && key && path.1.is_none() {
+            return path.clone();
+        }
+        let why = if read {
+            format!(
+                "the key of this {type_name} model was changed: its path {} names the node it was read from, and its key is {}",
+                path.0,
+                level.unwrap_or_default()
+            )
+        } else {
+            format!("not the path this {type_name} model was read with (the program built the model, or set its path)")
+        };
+        Path(REFUSED.to_string(), Some(format!("{why}; nothing was sent: read the node again, or name it by {handle}").into()))
+    }
+}
 
 impl Path {
+    /// A path that refuses every request with `why`.
+    pub(crate) fn refusal(why: String) -> Path {
+        Path(REFUSED.to_string(), Some(why.into()))
+    }
+
     pub fn root(aggregate: &str) -> Path {
-        Path(enc(aggregate))
+        Path(enc(aggregate), None)
+    }
+    /// [`Error::Config`] with the reason when this path carries a refusal (see [`Path`]).
+    pub fn usable(&self) -> Result<()> {
+        // Code generated by 0.6.8 gives a path that starts with `!` and says why.
+        match self.1.as_deref().or_else(|| self.0.strip_prefix('!')) {
+            None => Ok(()),
+            Some(why) => Err(Error::Config(why.to_string())),
+        }
+    }
+    /// The error of a generated `try_node()` for a model with no path.
+    #[doc(hidden)]
+    pub fn never_read(type_name: &str, handle: &str) -> Error {
+        Error::Config(format!("this {type_name} model was not read from the server (no path): name the node by {handle}"))
     }
     /// A node's level: its key parts.
     pub fn key<I, S>(mut self, parts: I) -> Path
@@ -847,20 +1045,12 @@ impl Path {
     }
     /// A path as the server names it (the `path` of a node or a write's answer).
     pub fn from_text(text: &str) -> Path {
-        Path(text.to_string())
+        Path(text.to_string(), None)
     }
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
-    /// A generated `node()` of a model whose key no longer is the one its `path` names gives a path
-    /// that starts with `!` and says why (OliviaDB/oliviadb#557): no request is sent with it.
-    fn usable(&self) -> Result<()> {
-        match self.0.strip_prefix('!') {
-            Some(why) => Err(Error::Config(why.to_string())),
-            None => Ok(()),
-        }
-    }
     /// Refuses a path that does not name `type_path` (`Customer/Account`): its levels alternate
     /// the type names and a key (a node: one key for each type name; a listing: the last type name
     /// has none). A typed path promises it addresses that type, so a path read from a request body
@@ -925,6 +1115,7 @@ impl fmt::Display for Path {
 }
 
 /// A key part's text for a path: `key_part(&x)` for any [`Val`].
+#[doc(hidden)]
 pub fn key_part<T: Val>(v: &T) -> String {
     v.key_text()
 }
@@ -945,14 +1136,17 @@ pub trait CollPath {
 
 /// What an update of a node may change (generated per node type and profile).
 pub trait Patch {
+    #[doc(hidden)]
     /// `fields` (values set) and `add` (numbers added).
     fn body(&self) -> (Map<String, Value>, Map<String, Value>);
+    #[doc(hidden)]
     /// The constraints of the fields it can set, as type descriptors (`("name", "string(20)")`);
     /// generated code lists them, and an update is refused before it is sent when a value
     /// breaks one ([`check_limits`]).
     fn limits(&self) -> &'static [(&'static str, &'static str)] {
         &[]
     }
+    #[doc(hidden)]
     /// The fields (schema names) this patch type can set or add to, which `update_checked` consults:
     /// a changed field outside the list is refused before sending, as the server would refuse it
     /// with a 403 at commit (OliviaDB/oliviadb#339). `None`: not listed (nothing is checked).
@@ -962,6 +1156,7 @@ pub trait Patch {
     {
         None
     }
+    #[doc(hidden)]
     /// [`Patch::limits`] without a value, for `update_checked`.
     fn field_limits() -> &'static [(&'static str, &'static str)]
     where
@@ -995,6 +1190,7 @@ pub trait NewNode {
 /// Refuses a value that breaks its field's constraint (OliviaDB/oliviadb#120): `fields` are the
 /// values as the network API writes them, `limits` the descriptors of the generated code.
 /// The server enforces the same on every write; this fails first, with the same 422.
+#[doc(hidden)]
 pub fn check_limits(limits: &[(&str, &str)], fields: &Map<String, Value>) -> Result<()> {
     for (name, limit) in limits {
         let Some(v) = fields.get(*name) else { continue };
@@ -1006,20 +1202,42 @@ pub fn check_limits(limits: &[(&str, &str)], fields: &Map<String, Value>) -> Res
                 detail: format!("{name}: {why}"),
                 retryable: false,
                 version: None,
-                members: Some(Box::new(crate::error::Members { field: Some((*name).to_string()), ..Default::default() })),
+                members: Some(Box::new(crate::error::Members {
+                    field: Some((*name).to_string()),
+                    limit: string_type(limit).map(|t| t.0 as u64),
+                    ..Default::default()
+                })),
             }));
         }
     }
     Ok(())
 }
 
+/// `string(n)`, `string(n chars)` and either with `,collation`: n, whether it counts characters, and the collation.
+fn string_type(t: &str) -> Option<(usize, bool, &str)> {
+    let args = t.strip_prefix("string(")?.strip_suffix(')')?;
+    let (n, collation) = args.split_once(',').unwrap_or((args, ""));
+    let (n, chars) = match n.strip_suffix(" chars") {
+        Some(n) => (n, true),
+        None => (n, false),
+    };
+    Some((n.trim().parse().ok()?, chars, collation.trim()))
+}
+
+/// `string(n)` or `string(n chars)` to `string(m chars)` of the same collation, m at least n: the widening of
+/// `spec/schema.md` 4.17, which reads either way (`spec/sdk-dsl.md` 1).
+fn widens_to_chars(from: &str, to: &str) -> bool {
+    matches!((string_type(from), string_type(to)), (Some((n, _, a)), Some((m, true, b))) if m >= n && a == b)
+}
+
 /// Why `v` breaks `limit` (a type descriptor), or `None`.
 fn limit_violation(limit: &str, v: &Value) -> Option<String> {
     let args = |s: &str| -> Option<Vec<u32>> { s.split(',').map(|x| x.trim().parse().ok()).collect() };
-    if let Some(n) = limit.strip_prefix("string(").and_then(|r| r.strip_suffix(')')) {
-        let n: usize = n.split(',').next()?.trim().parse().ok()?;
-        let s = v.as_str()?;
-        return (s.len() > n).then(|| format!("{} bytes of UTF-8, at most {n}", s.len()));
+    if let Some((n, chars, _)) = string_type(limit) {
+        let text = v.as_str()?;
+        // a `chars` limit counts Unicode scalar values (`spec/schema.md` 4.17)
+        let (size, unit) = if chars { (text.chars().count(), "characters") } else { (text.len(), "bytes of UTF-8") };
+        return (size > n).then(|| format!("{size} {unit}, at most {n}"));
     }
     if let Some(n) = limit.strip_prefix("bytes(").and_then(|r| r.strip_suffix(')')) {
         let n: usize = n.trim().parse().ok()?;
@@ -1110,12 +1328,23 @@ impl Where {
         self
     }
 
+    /// `field` compared with no value (`Cmp::Eq`: it is absent; `Cmp::Ne`: it has one), which
+    /// generated code offers for an optional field as `x_is_none()` and `x_is_some()`.
+    #[doc(hidden)]
+    pub fn null(mut self, field: &str, cmp: Cmp) -> Where {
+        match self.0.iter_mut().find(|(f, c, _)| f == field && *c == cmp) {
+            Some(slot) => slot.2 = Value::Null,
+            None => self.0.push((field.to_string(), cmp, Value::Null)),
+        }
+        self
+    }
+
     /// The conditions as the JSON object the server takes.
     fn json(&self) -> Value {
         let mut m = Map::new();
         for (field, cmp, j) in &self.0 {
             let n = self.0.iter().filter(|(f, ..)| f == field).count();
-            if n == 1 && *cmp == Cmp::Eq {
+            if n == 1 && *cmp == Cmp::Eq && !j.is_object() {
                 m.insert(field.clone(), j.clone());
             } else {
                 let e = m.entry(field.clone()).or_insert_with(|| Value::Object(Map::new()));
@@ -1143,6 +1372,8 @@ impl Where {
 pub enum Operand {
     Lit(Value),
     Field(String),
+    /// The field of another node, read in the same transaction: its path and the field.
+    FieldOf(String, String),
     Neg(Box<Operand>),
     Plus(Vec<Operand>),
     Minus(Box<Operand>, Box<Operand>),
@@ -1157,6 +1388,12 @@ impl Operand {
     /// The node's own field `name`.
     pub fn field(name: &str) -> Operand {
         Operand::Field(name.to_string())
+    }
+    /// The field `name` of another node, read in the same transaction (`spec/native-protocol.md`
+    /// 4.11, capability `txn.condition-of`): `Where::default().with("currency", Cmp::Eq,
+    /// &Operand::field_of(&other, "currency"))`.
+    pub fn field_of(node: &impl NodePath, name: &str) -> Operand {
+        Operand::FieldOf(node.path().to_string(), name.to_string())
     }
     /// Minus this operand.
     pub fn negated(self) -> Operand {
@@ -1186,6 +1423,7 @@ impl Operand {
         match self {
             Operand::Lit(v) => v.clone(),
             Operand::Field(f) => json!({"field": f}),
+            Operand::FieldOf(node, f) => json!({"field": f, "of": node}),
             Operand::Neg(x) => json!({"neg": x.wire()}),
             Operand::Plus(xs) => json!({"plus": xs.iter().map(Operand::wire).collect::<Vec<_>>()}),
             Operand::Minus(a, b) => json!({"minus": [a.wire(), b.wire()]}),
@@ -1203,6 +1441,32 @@ impl Val for Operand {
     }
 }
 
+/// A condition the schema declares on a node type (`condition NAME`, `spec/schema.md` 4.21). The
+/// generated code has one enum per type (`AccountCondition`): ask for its values with
+/// [`Guards::require`], and match a refusal back with [`DeclaredCondition::of`].
+pub trait DeclaredCondition: Copy + Send + Sync + 'static {
+    /// The type path of the node type that declares them.
+    const TPATH: &'static str;
+    /// The condition's name in the schema.
+    fn name(self) -> &'static str;
+    /// The condition of a name; `None` for one this code does not know.
+    fn from_name(name: &str) -> Option<Self>;
+    /// The condition of this type that `e` refused (412 `condition-failed`, `declared`): `None` for
+    /// another error, a condition of another node type, or a name this code does not know.
+    fn of(e: &Error) -> Option<Self> {
+        let p = e.problem()?;
+        if p.short_kind() != "condition-failed" || !p.declared() || type_of(p.path()?) != Self::TPATH {
+            return None;
+        }
+        Self::from_name(p.condition_name()?)
+    }
+}
+
+/// The type path of a node path: every other segment (`Customer/C1/Account/A1` is `Customer/Account`).
+pub(crate) fn type_of(path: &str) -> String {
+    path.split('/').step_by(2).collect::<Vec<_>>().join("/")
+}
+
 /// The conditions an `update` or `delete` states in the operation itself (OliviaDB/oliviadb#321;
 /// `docs/write-conditions.md`): `where` holds of the node as it is, `after` of the node as the
 /// operation leaves it, `if_version` refuses a lost update (with [`Guards::aggregate`] a change below
@@ -1213,6 +1477,8 @@ impl Val for Operand {
 pub struct Guards {
     where_: Vec<Value>,
     after: Vec<Value>,
+    /// Declared conditions: the type that declares each, and its name.
+    require: Vec<(&'static str, &'static str)>,
     if_version: Option<Version>,
     aggregate: bool,
     returning: Option<Value>,
@@ -1243,6 +1509,12 @@ impl Guards {
         self.after.push(json!({"name": name, "cond": w.json()}));
         self
     }
+    /// A condition the schema declares on the node's type must hold (`spec/native-protocol.md` 4.11,
+    /// capability `txn.require`); the client refuses one of another type before sending anything.
+    pub fn require<C: DeclaredCondition>(mut self, c: C) -> Guards {
+        self.require.push((C::TPATH, c.name()));
+        self
+    }
     /// Refuse the operation when the node changed since `v`.
     pub fn if_version(mut self, v: Version) -> Guards {
         self.if_version = Some(v);
@@ -1265,7 +1537,7 @@ impl Guards {
     }
     /// Whether it states anything.
     pub fn is_empty(&self) -> bool {
-        self.where_.is_empty() && self.after.is_empty() && self.if_version.is_none() && self.returning.is_none() && !self.aggregate
+        self.where_.is_empty() && self.after.is_empty() && self.require.is_empty() && self.if_version.is_none() && self.returning.is_none() && !self.aggregate
     }
 
     fn list(items: &[Value], what: &str) -> Result<Value> {
@@ -1284,6 +1556,13 @@ impl Guards {
         }
         if self.returning.is_some() && !update {
             return Err(Error::Config("returning is for an update".into()));
+        }
+        if !self.require.is_empty() {
+            let node = type_of(op["path"].as_str().unwrap_or(""));
+            if let Some((tpath, name)) = self.require.iter().find(|(t, _)| *t != node) {
+                return Err(Error::Config(format!("require: {name} is a condition of {tpath}, not of {node}")));
+            }
+            op["require"] = Value::Array(self.require.iter().map(|(_, n)| json!(n)).collect());
         }
         if !self.where_.is_empty() {
             op["where"] = Guards::list(&self.where_, "where")?;
@@ -1555,7 +1834,7 @@ fn poll_ready<T>(f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
     }
 }
 
-fn api(status: u16, body: &Value) -> Error {
+pub(crate) fn api(status: u16, body: &Value) -> Error {
     Error::Api(Problem::from_response(status, &body.to_string()))
 }
 
@@ -1615,6 +1894,95 @@ impl Conn {
         }
     }
 
+    /// A node as the network API's JSON (the version 2 handle, OliviaDB/oliviadb#565).
+    pub(crate) fn v2_read(&self, path: &str, as_of: Option<String>) -> Result<Value> {
+        let q: Vec<(&'static str, String)> = as_of.into_iter().map(|v| ("as_of", v)).collect();
+        self.drive(self.read(&Path::from_text(path), &q, false))
+    }
+
+    /// A node with its subtree (`?tree=true`) as the network API's JSON.
+    pub(crate) fn v2_tree(&self, path: &str, q: &[(&'static str, String)]) -> Result<Value> {
+        self.drive(self.read(&Path::from_text(path), q, false))
+    }
+
+    /// A page of a listing as the network API's JSON.
+    pub(crate) fn v2_list(&self, path: &str, q: &[(&'static str, String)]) -> Result<Value> {
+        self.drive(self.read(&Path::from_text(path), q, true))
+    }
+
+    /// A count or aggregate of a listing (a JSON answer on both transports).
+    pub(crate) fn v2_total(&self, path: &str, q: &[(&'static str, String)]) -> Result<Value> {
+        self.drive(self.count_read(false, path, q))
+    }
+
+    pub(crate) fn v2_lookup_page(&self, index: &str, q: &[(&'static str, String)]) -> Result<IndexPage> {
+        self.drive(self.lookup_page(index, q))
+    }
+
+    /// The reads of the version 2 handle beyond a node and a find.
+    pub(crate) fn v2_batch_get(&self, body: &Value) -> Result<Value> {
+        self.drive(self.batch_get(body))
+    }
+
+    pub(crate) fn v2_lookup(&self, index: &str, key: &str) -> Result<Vec<(String, String, Option<Value>)>> {
+        self.drive(self.lookup(index, key))
+    }
+
+    pub(crate) fn v2_search(&self, aggregate: &str, body: &Value) -> Result<Vec<(Value, f64)>> {
+        self.drive(self.search(aggregate, body))
+    }
+
+    pub(crate) fn v2_vector_search(&self, index: &str, body: &Value) -> Result<Value> {
+        let (status, v) = match self {
+            Conn::Http(_) => return self.drive(async { self.http("POST", &format!("/v1/vector-search/{}", enc(index)), Some(body)) }),
+            Conn::Native(n) => n.vector_search(index, body)?,
+            #[cfg(feature = "async")]
+            Conn::Async(a) => self.drive(a.n.vector_search(index, body))?,
+        };
+        if (200..300).contains(&status) {
+            Ok(v)
+        } else {
+            Err(api(status, &v))
+        }
+    }
+
+    /// `POST /v1/txn` for the version 2 handle.
+    pub(crate) fn v2_txn(&self, body: &Value) -> Result<Value> {
+        self.drive(self.txn(body))
+    }
+
+    /// `GET /v1/find/{type}` as JSON for the version 2 handle: over HTTP the key values are percent-encoded
+    /// to join them and every query value again; the native protocol sends the first form.
+    pub(crate) fn v2_find(&self, type_path: &str, by: &[&str], key: &[&str], params: &[(&str, String)]) -> Result<Value> {
+        match self {
+            Conn::Native(n) => {
+                let p: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                match n.find(type_path, by, key, &p)? {
+                    (st, v) if (200..300).contains(&st) => Ok(v),
+                    (st, v) => Err(api(st, &v)),
+                }
+            }
+            #[cfg(feature = "async")]
+            Conn::Async(a) => {
+                let p: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                match self.drive(async { a.n.find(type_path, by, key, &p).await })? {
+                    (st, v) if (200..300).contains(&st) => Ok(v),
+                    (st, v) => Err(api(st, &v)),
+                }
+            }
+            Conn::Http(_) => {
+                if by.is_empty() || by.len() != key.len() {
+                    return Err(Error::Config("find: one value in key for each field in by".into()));
+                }
+                let mut q: Vec<(&str, String)> = params.to_vec();
+                q.push(("by", by.join(",")));
+                q.push(("key", key.iter().map(|k| enc(k)).collect::<Vec<_>>().join(",")));
+                let path = type_path.split('/').map(enc).collect::<Vec<_>>().join("/");
+                self.http("GET", &format!("/v1/find/{path}{}", query(&q)), None)
+            }
+        }
+    }
+
     /// `POST /v1/aggregates:batchGet`.
     async fn batch_get(&self, body: &Value) -> Result<Value> {
         match self {
@@ -1631,8 +1999,56 @@ impl Conn {
         }
     }
 
-    async fn write(&self, method: &str, path: &Path, body: &Value) -> Result<Value> {
+    /// A write of one node. Under an idempotency key (header `Idempotency-Key`, native parameter
+    /// `idempotency-key`) it is sent again after an unknown outcome, as a keyed transaction is.
+    /// A write of one node under a transaction handle the caller made: sent once.
+    async fn write_handled(&self, method: &str, path: &Path, body: &Value, txn_id: &str) -> Result<Value> {
+        let route = format!("/v1/aggregates/{path}");
+        let (st, v) = match self {
+            Conn::Http(t) => {
+                let (st, text) = t.send_handled(method, &route, Some(&body.to_string()), txn_id)?;
+                return crate::typed::decode(method, &route, st, &text);
+            }
+            Conn::Native(n) => n.write_handled(method, path.as_str(), body, txn_id)?,
+            #[cfg(feature = "async")]
+            Conn::Async(a) => a.n.write_handled(method, path.as_str(), body, txn_id).await?,
+        };
+        if (200..300).contains(&st) {
+            Ok(v)
+        } else {
+            Err(api(st, &v))
+        }
+    }
+
+    async fn write(&self, method: &str, path: &Path, body: &Value, key: Option<&str>, txn_id: Option<&str>) -> Result<Value> {
         path.usable()?;
+        if let Some(h) = txn_id {
+            one_of(key)?;
+            return self.write_handled(method, path, body, h).await;
+        }
+        match key {
+            None => self.write_once(method, path, body, None).await,
+            Some(k) => {
+                let k = check_idempotency_key(k)?;
+                self.resending(|| self.write_once(method, path, body, Some(k))).await
+            }
+        }
+    }
+
+    async fn write_once(&self, method: &str, path: &Path, body: &Value, key: Option<&str>) -> Result<Value> {
+        if let Some(k) = key {
+            let route = format!("/v1/aggregates/{path}");
+            let (st, v) = match self {
+                Conn::Http(t) => {
+                    let (st, text) = t.send_keyed(method, &route, Some(&body.to_string()), k)?;
+                    return crate::typed::decode(method, &route, st, &text);
+                }
+                Conn::Native(n) => n.write_keyed(method, path.as_str(), body, k)?,
+                #[cfg(feature = "async")]
+                Conn::Async(a) => a.n.write_keyed(method, path.as_str(), body, k).await?,
+            };
+            return if (200..300).contains(&st) { Ok(v) } else { Err(api(st, &v)) };
+        }
         match self {
             Conn::Http(_) => self.http(method, &format!("/v1/aggregates/{path}"), Some(body)),
             Conn::Native(n) => match n.write(method, path.as_str(), body)? {
@@ -1647,12 +2063,53 @@ impl Conn {
         }
     }
 
+    /// `POST /v1/txn`. A transaction under an idempotency key whose outcome is unknown (504, or the
+    /// connection lost after sending) is sent again under the key, at most [`KEYED_RESENDS`] times:
+    /// the server answers the stored result or applies it once. A later copy that could not be sent
+    /// or was not done leaves the outcome of the first unknown (OliviaDB/oliviadb#322, #659).
     async fn txn(&self, body: &Value) -> Result<Value> {
+        if !body["idempotency_key"].is_string() {
+            return self.txn_once(body).await;
+        }
+        self.resending(|| self.txn_once(body)).await
+    }
+
+    /// A request under an idempotency key, sent again while its outcome is unknown.
+    async fn resending<F>(&self, mut once: impl FnMut() -> F) -> Result<Value>
+    where
+        F: std::future::Future<Output = Result<Value>>,
+    {
+        let mut unknown = None;
+        let mut pause = std::time::Duration::from_millis(100);
+        for sent in 0..=KEYED_RESENDS {
+            match once().await {
+                Err(e) if e.outcome_unknown() => unknown = Some(e),
+                Err(e) if unknown.is_some() && e.retryable() => {}
+                r => return r,
+            }
+            if sent < KEYED_RESENDS {
+                self.pause(pause).await;
+                pause *= 2;
+            }
+        }
+        Err(unknown.expect("the loop ends only after an unknown outcome"))
+    }
+
+    async fn pause(&self, d: std::time::Duration) {
+        match self {
+            #[cfg(feature = "async")]
+            Conn::Async(_) => tokio::time::sleep(d).await,
+            _ => std::thread::sleep(d),
+        }
+    }
+
+    async fn txn_once(&self, body: &Value) -> Result<Value> {
         match self {
             Conn::Http(t) => {
                 let b = body.to_string();
-                let (st, text) =
-                    if body["idempotency_key"].is_string() { t.send_idempotent("POST", "/v1/txn", Some(&b))? } else { t.send("POST", "/v1/txn", Some(&b))? };
+                // Under a key, or only asking what became of a write (`lookup`): safe to send again.
+                let again = body["idempotency_key"].is_string() || body["lookup"] == true;
+                let (st, text) = if again { t.send_idempotent("POST", "/v1/txn", Some(&b))? } else { t.send("POST", "/v1/txn", Some(&b))? };
                 crate::typed::decode("POST", "/v1/txn", st, &text)
             }
             Conn::Native(n) => match n.txn(body)? {
@@ -1801,7 +2258,7 @@ pub struct Db {
 impl LayoutSource for Db {
     fn layout_fields(&self, id: &str) -> Result<Option<crate::native::LayoutFields>> {
         match &self.conn {
-            Conn::Native(n) => Ok(n.layout_fields(id)),
+            Conn::Native(n) => n.known_layout(id),
             #[cfg(feature = "async")]
             Conn::Async(a) => Ok(a.n.layout_fields(id)),
             Conn::Http(_) => {
@@ -1813,20 +2270,7 @@ impl LayoutSource for Db {
                     Err(e) if e.status() == Some(404) => return Ok(None),
                     Err(e) => return Err(e),
                 };
-                let f: Vec<(u32, String, String)> = v["fields"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .map(|x| {
-                                (
-                                    x["number"].as_u64().unwrap_or(0) as u32,
-                                    x["name"].as_str().unwrap_or("").to_string(),
-                                    x["type"].as_str().unwrap_or("").to_string(),
-                                )
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let f = layout_fields_json(&v);
                 let f = std::sync::Arc::new(f);
                 self.layouts.write().unwrap().insert(id.to_string(), f.clone());
                 Ok(Some(f))
@@ -1872,7 +2316,7 @@ impl Db {
 
     /// A page of a listing.
     pub fn list<C: CanList>(&self, c: C) -> List<'_, C> {
-        List { db: self, c, params: vec![], soft_as_of: false }
+        List { db: self, c, params: vec![], soft_as_of: false, required: false, lost: false }
     }
 
     /// The records an index finds.
@@ -1903,7 +2347,7 @@ impl Db {
     /// db.insert(Notes, NewNote); // warning: unused `Insert` that must be used
     /// ```
     pub fn insert<C: CanInsert>(&self, c: C, new: C::New) -> Insert<'_, C> {
-        Insert { db: self, c, new, position: None }
+        Insert { db: self, c, new, position: None, key: None, handle: None }
     }
 
     /// [`Db::insert_many`] with chunks of [`TXN_DEFAULT_RECORDS`] (16) nodes: the number of records a
@@ -1936,7 +2380,7 @@ impl Db {
     /// no answer is not sent again ([`Error::outcome_unknown`]): read the node before writing it
     /// again.
     pub fn put<C: CanPut>(&self, c: C, new: C::New) -> Put<'_, C> {
-        Put { db: self, c, new }
+        Put { db: self, c, new, key: None, handle: None }
     }
 
     /// Update a node. Nothing is written until `.send()` (`#[must_use]`), as for `insert`, `put` and
@@ -1951,7 +2395,7 @@ impl Db {
     /// db.update(NotePath, NotePatch::default()); // unused `Update` that must be used
     /// ```
     pub fn update<P: CanUpdate>(&self, p: P, patch: P::Patch) -> Update<'_, P> {
-        Update { db: self, p, patch, guards: Guards::default() }
+        Update { db: self, p, patch, guards: Guards::default(), key: None, handle: None }
     }
 
     /// [`Db::update`] with the conditions of `guards` stated in the operation (`POST /v1/txn`, one
@@ -1967,9 +2411,9 @@ impl Db {
         self.update(p, patch).guards(guards).send_async().await
     }
 
-    async fn update_guarded_a<P: CanUpdate>(&self, p: P, patch: P::Patch, guards: Guards) -> Result<Written> {
+    async fn update_guarded_a<P: CanUpdate>(&self, p: P, patch: P::Patch, guards: Guards, key: Option<&str>, txn_id: Option<&str>) -> Result<Written> {
         if guards.is_empty() {
-            return self.update_a(p, patch).await;
+            return self.update_a(p, patch, key, txn_id).await;
         }
         let (f, a) = patch_parts(&patch)?;
         check_limits(patch.limits(), &f)?;
@@ -1977,13 +2421,13 @@ impl Db {
         op["op"] = json!("update");
         op["path"] = json!(stable_path(&p)?.as_str());
         guards.apply(&mut op, true)?;
-        Written::of(&self.conn.txn(&json!({"ops": [op]})).await?)
+        Written::of(&self.conn.txn(&handled(one_op(op, key)?, txn_id)?).await?)
     }
 
-    async fn update_a<P: CanUpdate>(&self, p: P, patch: P::Patch) -> Result<Written> {
+    async fn update_a<P: CanUpdate>(&self, p: P, patch: P::Patch, key: Option<&str>, txn_id: Option<&str>) -> Result<Written> {
         let (f, a) = patch_parts(&patch)?;
         check_limits(patch.limits(), &f)?;
-        let v = self.conn.write("PATCH", &stable_path(&p)?, &write_body(f, a)).await?;
+        let v = self.conn.write("PATCH", &stable_path(&p)?, &write_body(f, a), key, txn_id).await?;
         Written::of_sent(&v, "update")
     }
 
@@ -1996,12 +2440,22 @@ impl Db {
     /// db.delete(NotePath); // unused `Delete` that must be used
     /// ```
     pub fn delete<P: CanDelete>(&self, p: P) -> Delete<'_, P> {
-        Delete { db: self, p, if_exists: false, guards: Guards::default() }
+        Delete { db: self, p, if_exists: false, guards: Guards::default(), key: None, handle: None }
     }
 
     /// The change stream under a path (`.and(..)` for more), from `start`, `now` or a position.
     pub fn watch<W: CanWatch>(&self, w: W) -> Watch<'_, W::Change> {
-        Watch { db: self, paths: vec![w.watch_path().as_str().to_string()], from: "now".into(), limit: None, _c: PhantomData }
+        let first = w.watch_path();
+        Watch {
+            db: self,
+            refused: first.usable().err().map(|e| e.to_string()),
+            paths: vec![first.as_str().to_string()],
+            from: "now".into(),
+            limit: None,
+            buffer: crate::native::DEFAULT_CHANGE_CREDIT,
+            poll: DEFAULT_POLL,
+            _c: PhantomData,
+        }
     }
     /// A node of any type, by an untyped path.
     pub fn get_untyped(&self, p: Path) -> UntypedGet<'_> {
@@ -2014,11 +2468,13 @@ impl Db {
     }
 
     /// Operations as one transaction, all or none: `f` collects them (reads in it are sent at
-    /// once), then they are sent as one `POST /v1/txn`. An answer 412 (a precondition of
-    /// `unchanged_since` or `update_checked` failed) runs `f` again, at most [`TXN_RETRIES`] times
-    /// ([`Db::txn_with`] sets the count). When `f` builds the same operations as the run that was
-    /// refused (a version the caller gave `unchanged_since`), the 412 is returned at once: the same
-    /// request cannot succeed (OliviaDB/oliviadb#262).
+    /// once), then they are sent as one `POST /v1/txn`. A 412 for a version this run read itself
+    /// ([`Txn::read`], [`Txn::update_checked`], or [`Txn::get`] with the version given to
+    /// `unchanged_since`) runs `f` again, after a random pause of 1 ms to min(20 * 2^(k-1), 200) ms before the k-th further
+    /// run, at most [`TXN_RETRIES`] times ([`Db::txn_with`] sets the
+    /// count). A stale version that the caller gave, or that `f` read outside the [`Txn`], is
+    /// returned at once and `f` is not run again: it would be as stale the next time
+    /// (OliviaDB/oliviadb#351).
     ///
     /// **`f` may run more than once**, each time with a new [`Txn`] ([`Txn::attempt`] is the
     /// number of the run, from 1): it must not do anything that cannot be repeated (send mail,
@@ -2040,6 +2496,13 @@ impl Db {
         self.txn_run(retries, None, f)
     }
 
+    /// What became of the write with this transaction handle: `state` `committed`, `refused` or `never`.
+    /// `never` closes the handle: a first request still on its way is then refused. A retryable conflict
+    /// (`in-progress`), a 503 or a 504 is no outcome: ask again.
+    pub fn outcome(&self, txn_id: &str) -> Result<Value> {
+        self.conn.drive(self.conn.txn(&json!({"lookup": true, "txn_id": txn_id})))
+    }
+
     /// [`Db::txn`] under an idempotency key (1 to 255 characters; the profile must say
     /// `idempotency keep <duration>`): a repeat of the transaction within that time answers the stored
     /// result with [`Written::replayed`] `Some(true)` and writes nothing; the same key with another
@@ -2052,6 +2515,29 @@ impl Db {
         self.txn_run(TXN_RETRIES, Some(check_idempotency_key(key)?), f)
     }
 
+    /// [`Db::txn`] whose function returns a value, given back with the write (the value of the run
+    /// that committed).
+    pub fn txn_value<T, F>(&self, mut f: F) -> Result<(T, Written)>
+    where
+        F: FnMut(&mut Txn) -> Result<T>,
+    {
+        let mut value = None;
+        let written = self.txn(|t| {
+            value = Some(f(t)?);
+            Ok(())
+        })?;
+        value.map(|v| (v, written)).ok_or_else(|| Error::Config("the transaction function did not run".into()))
+    }
+
+    /// The stored result of the transaction sent under `key` ([`Db::txn_keyed`]), without writing
+    /// (spec `schema.md` 6.4): `None` when no request with the key has committed, so sending it is
+    /// safe; a retryable 409 `in-progress` while one is running. Ask before building a transaction
+    /// from data you read. Needs a server of 0.7 or later: an older one is [`Error::NotSupported`].
+    pub fn txn_result(&self, key: &str) -> Result<Option<Written>> {
+        let body = lookup_body(key)?;
+        looked_up(self.conn.drive(self.conn.txn(&body)))
+    }
+
     fn txn_run<F>(&self, retries: usize, key: Option<&str>, mut f: F) -> Result<Written>
     where
         F: FnMut(&mut Txn) -> Result<()>,
@@ -2059,16 +2545,22 @@ impl Db {
         let mut last = None;
         let mut refused: Vec<Value> = vec![];
         for attempt in 1..=retries + 1 {
-            let mut t = Txn { db: self, ops: vec![], bound: vec![], attempt };
+            if attempt > 1 {
+                std::thread::sleep(rerun_pause(attempt - 1));
+            }
+            let mut t = Txn { db: self, ops: vec![], bound: vec![], seen: vec![], attempt, refused: None, handle: None };
             f(&mut t)?;
+            t.sendable()?;
             if last.is_some() && t.ops == refused {
                 // The same operations as the refused run (a version the caller gave): they cannot succeed.
                 break;
             }
-            match self.conn.drive(self.conn.txn(&txn_body(&t.ops, key))) {
+            match self.conn.drive(self.conn.txn(&handled(txn_body(&t.ops, key), t.handle.as_deref())?)) {
                 Ok(v) => return Written::of(&v),
                 // A failed `check` fails again in the same way: only `unchanged` is run again.
-                Err(Error::Api(p)) if p.status == 412 && p.field().is_none() && p.short_kind() != "condition-failed" => {
+                Err(Error::Api(p))
+                    if p.status == 412 && p.field().is_none() && p.short_kind() != "condition-failed" && t.handle.is_none() && t.may_run_again(&p) =>
+                {
                     last = Some(Error::Api(p));
                     refused = t.ops;
                 }
@@ -2090,7 +2582,7 @@ impl Db {
     /// db.txn_async(|t| Box::pin(async move {
     ///     let (note, v) = t.get_async(NotePath).await?;
     ///     t.unchanged_since(&NotePath, v)?;
-    ///     t.update(NotePath, NoteChange::default().title("x"))?;
+    ///     t.update(NotePath, NotePatch::default())?; // a generated patch (`NoteChange` is the watch enum)
     ///     Ok(())
     /// })).await?;
     /// ```
@@ -2110,6 +2602,13 @@ impl Db {
         self.txn_async_run(retries, None, f).await
     }
 
+    /// [`Db::txn_result`] for async code.
+    pub async fn txn_result_async(&self, key: &str) -> Result<Option<Written>> {
+        self.conn.require_async()?;
+        let body = lookup_body(key)?;
+        looked_up(self.conn.txn(&body).await)
+    }
+
     /// [`Db::txn_keyed`] for async code.
     pub async fn txn_async_keyed<F>(&self, key: &str, f: F) -> Result<Written>
     where
@@ -2126,15 +2625,21 @@ impl Db {
         let mut last = None;
         let mut refused: Vec<Value> = vec![];
         for attempt in 1..=retries + 1 {
-            let mut t = Txn { db: self, ops: vec![], bound: vec![], attempt };
+            if attempt > 1 {
+                self.conn.pause(rerun_pause(attempt - 1)).await;
+            }
+            let mut t = Txn { db: self, ops: vec![], bound: vec![], seen: vec![], attempt, refused: None, handle: None };
             f(&mut t).await?;
+            t.sendable()?;
             if last.is_some() && t.ops == refused {
                 break; // the refused operations again (OliviaDB/oliviadb#262)
             }
-            let body = txn_body(&t.ops, key);
+            let body = handled(txn_body(&t.ops, key), t.handle.as_deref())?;
             match self.conn.txn(&body).await {
                 Ok(v) => return Written::of(&v),
-                Err(Error::Api(p)) if p.status == 412 && p.field().is_none() && p.short_kind() != "condition-failed" => {
+                Err(Error::Api(p))
+                    if p.status == 412 && p.field().is_none() && p.short_kind() != "condition-failed" && t.handle.is_none() && t.may_run_again(&p) =>
+                {
                     last = Some(Error::Api(p));
                     refused = t.ops;
                 }
@@ -2145,12 +2650,70 @@ impl Db {
     }
 }
 
+/// The pause before the `k`-th further run of a transaction function refused with a 412: 1 ms to
+/// min(20 * 2^(k-1), 200) ms, drawn evenly, so that writers of one record do not push each other out
+/// (spec `sdk-dsl.md` 3, OliviaDB/oliviadb#351).
+pub(crate) fn rerun_pause(k: usize) -> Duration {
+    let end = (10u64 << k.min(5)).min(200);
+    let mut raw = [0u8; 8];
+    // Without the operating system's random source the pause is the longest one.
+    let drawn = getrandom::getrandom(&mut raw).map_or(end - 1, |()| u64::from_le_bytes(raw) % end);
+    Duration::from_millis(1 + drawn)
+}
+
 /// The body of `POST /v1/txn`.
 fn txn_body(ops: &[Value], key: Option<&str>) -> Value {
     match key {
         Some(k) => json!({"ops": ops, "idempotency_key": k}),
         None => json!({"ops": ops}),
     }
+}
+
+/// The body that asks for a key's stored result (spec `schema.md` 6.4).
+pub(crate) fn lookup_body(key: &str) -> Result<Value> {
+    Ok(json!({"idempotency_key": check_idempotency_key(key)?, "lookup": true}))
+}
+
+fn looked_up(answer: Result<Value>) -> Result<Option<Written>> {
+    stored_answer(answer)?.map(|v| Written::of(&v)).transpose()
+}
+
+/// The answer of a `lookup` request (both typed handles): `None` when the key has committed nothing.
+pub(crate) fn stored_answer(answer: Result<Value>) -> Result<Option<Value>> {
+    match answer {
+        Ok(v) => Ok(Some(v)),
+        Err(Error::Api(p)) if p.status == 404 && p.short_kind() == "not-found" => Ok(None),
+        // A server before 0.7 does not know `lookup`: it reads a transaction without operations.
+        Err(Error::Api(p)) if p.status == 422 && p.detail.starts_with("ops:") => {
+            Err(Error::NotSupported("txn_result needs a server of 0.7 or later (capability txn.idempotency-lookup)".into()))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The body of a transaction of one operation, under an idempotency key when there is one.
+fn one_op(op: Value, key: Option<&str>) -> Result<Value> {
+    Ok(match key {
+        Some(k) => json!({"ops": [op], "idempotency_key": check_idempotency_key(k)?}),
+        None => json!({"ops": [op]}),
+    })
+}
+
+/// A write takes a transaction handle or an idempotency key, never both.
+fn one_of(key: Option<&str>) -> Result<()> {
+    match key {
+        Some(_) => Err(Error::Config("give a transaction handle or an idempotency key, not both".into())),
+        None => Ok(()),
+    }
+}
+
+/// `body` of a transaction, under the caller's handle when there is one.
+fn handled(mut body: Value, txn_id: Option<&str>) -> Result<Value> {
+    if let Some(h) = txn_id {
+        one_of(body["idempotency_key"].as_str())?;
+        body["txn_id"] = h.into();
+    }
+    Ok(body)
 }
 
 /// An idempotency key is 1 to 255 characters (`network-api.md`, `POST /v1/txn`).
@@ -2161,13 +2724,33 @@ fn check_idempotency_key(key: &str) -> Result<&str> {
     Ok(key)
 }
 
+/// How often a transaction under an idempotency key is sent again after a 504.
+pub(crate) const KEYED_RESENDS: usize = 3;
+
 /// How often [`Db::txn`] runs its closure again after a 412.
 pub const TXN_RETRIES: usize = 3;
 
 /// A patch's `fields` and `add`; a patch that sets and adds nothing is refused instead of being sent
 /// as an update that looks like it did something (OliviaDB/oliviadb#338).
+/// Refuses a value that holds a reference built from a refused handle (OliviaDB/oliviadb#557).
+fn refuse_ref(fields: &Map<String, Value>) -> Result<()> {
+    fn holds(v: &Value) -> bool {
+        match v {
+            Value::String(s) => s == REFUSED,
+            Value::Array(a) => a.iter().any(holds),
+            Value::Object(o) => o.values().any(holds),
+            _ => false,
+        }
+    }
+    if fields.values().any(holds) {
+        return Err(Error::Config("a reference was built from a handle that is refused (see node()); nothing was sent".into()));
+    }
+    Ok(())
+}
+
 fn patch_parts<P: Patch>(patch: &P) -> Result<(Map<String, Value>, Map<String, Value>)> {
     let (f, a) = patch.body();
+    refuse_ref(&f)?;
     if f.is_empty() && a.is_empty() {
         return Err(Error::Config("the patch sets and adds no field (an empty patch is not sent)".into()));
     }
@@ -2243,11 +2826,21 @@ pub struct Written {
     pub results_omitted: bool,
     /// A transaction sent under an idempotency key ([`Db::txn_keyed`]): `Some(true)` when the server
     /// answered with the result it stored for the key (nothing was written again), `Some(false)` for
-    /// the first run; `None` for a write without a key (OliviaDB/oliviadb#322).
+    /// the first run; `None` for a write without a key (OliviaDB/oliviadb#322). It can be
+    /// `Some(true)` after one call of the application: the client sends a keyed request again when
+    /// the first answer did not come, and the result is then that of this call's own write.
     pub replayed: Option<bool>,
 }
 
 impl Written {
+    /// The stable identity of the twin this write inserted (a node of a child without a unique
+    /// key): give it to the path (`coll.note(&id)`) or to [`Position::before_twin`]. `None` when
+    /// the answer names no twin (OliviaDB/oliviadb#352).
+    pub fn twin_id(&self) -> Option<crate::typed::Twin> {
+        let (_, ordinal) = self.path.as_deref()?.rsplit('/').next()?.rsplit_once('~')?;
+        decoded_part(ordinal).map(crate::typed::Twin::Ord)
+    }
+
     fn of(v: &Value) -> Result<Written> {
         let values = v["results"].as_array().map(|a| a.iter().map(|r| r["values"].as_object().cloned().unwrap_or_default()).collect()).unwrap_or_default();
         let ops = v["results"].as_array().map(|a| a.iter().map(|r| r["op"].as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
@@ -2298,6 +2891,42 @@ impl Written {
     pub fn value(&self, b: &Bound) -> Option<&Value> {
         self.values.get(b.op)?.get(&b.field)
     }
+
+    /// The node an operation answered (`returning`), as the model `M`.
+    pub fn get<M: Model>(&self, h: &Returning<M>) -> Result<M> {
+        if self.results_omitted {
+            return Err(Error::Decode("the write is committed but the server left its results out: read the node back".into()));
+        }
+        let values = self
+            .values
+            .get(h.op)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| Error::Decode(format!("operation {} answered no values (ask for returning)", h.op)))?;
+        let last = h.path.rsplit('/').next().unwrap_or("");
+        let last = last.split('~').next().unwrap_or("");
+        let mut key = Map::new();
+        for (name, part) in M::KEY.iter().zip(last.split(',')) {
+            let part = decoded_part(part).ok_or_else(|| Error::Decode(format!("{}: not a percent-encoded UTF-8 path", h.path)))?;
+            key.insert((*name).to_string(), Value::String(part));
+        }
+        let node = json!({
+            "type": M::TYPE.rsplit('/').next().unwrap_or(M::TYPE),
+            "path": h.path,
+            "key": key,
+            "fields": values,
+            "layout": M::LAYOUT,
+        });
+        M::from_raw(&Raw { v: &node, layouts: None })
+    }
+}
+
+/// An operation of a transaction whose `returning` values are read as the model `M` after the commit
+/// ([`Txn::update_returning`], [`Written::get`]; OliviaDB/oliviadb#320).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Returning<M> {
+    op: usize,
+    path: String,
+    model: std::marker::PhantomData<M>,
 }
 
 /// `t` as RFC 3339 text in UTC with milliseconds (`2026-11-30T23:59:59.000Z`), rounded down: the
@@ -2554,6 +3183,28 @@ impl<M, T> fmt::Debug for Field<M, T> {
     }
 }
 
+/// What [`Txn::update_as`] binds: a field of the model `M` by its generated handle
+/// ([`Field`] of an integer or a [`Decimal`]) or by its name.
+pub trait Addable<M> {
+    /// The field's name in the schema.
+    fn field_name(&self) -> &str;
+}
+impl<M, T: Summable> Addable<M> for Field<M, T> {
+    fn field_name(&self) -> &str {
+        self.name
+    }
+}
+impl<M> Addable<M> for &str {
+    fn field_name(&self) -> &str {
+        self
+    }
+}
+impl<M> Addable<M> for &String {
+    fn field_name(&self) -> &str {
+        self
+    }
+}
+
 /// Field types that have an order, so a listing has their `min` and `max`: integers, floats,
 /// strings, [`Decimal`], [`Date`] and [`Timestamp`] (`spec/native-protocol.md` 4.7).
 pub trait Ordered: Val + PartialOrd {}
@@ -2608,7 +3259,7 @@ impl Summable for Decimal {
 /// # use oliviadb::dsl::{doc_fixture::*, Page};
 /// # use oliviadb::Version;
 /// #[allow(deprecated)]
-/// let page: Page<Note> = Page { nodes: vec![], next: None, version: Version(1) };
+/// let page: Page<Note> = Page { nodes: vec![], next: None, version: Version(1), one_state: true };
 /// assert!(page.cursor().is_none());
 /// ```
 #[derive(Debug, Clone, PartialEq)]
@@ -2619,6 +3270,20 @@ pub struct Page<M> {
     #[deprecated(since = "0.5.5", note = "use `page.cursor()`: a `next` given to `after` as a key was encoded twice (OliviaDB/oliviadb#346)")]
     pub next: Option<String>,
     pub version: Version,
+    /// Whether everything the listing read up to and including this page came from one state: false
+    /// once a page was read without the version of the first (OliviaDB/oliviadb#324).
+    pub one_state: bool,
+}
+
+/// `.snapshot(Snapshot::Required)` of a listing: every page and total from one state, or the server's
+/// refusal (the profile does not say `as_of allowed`). Without it such a profile is read over the data
+/// as they change, and `one_state` says so (OliviaDB/oliviadb#324).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Snapshot {
+    Required,
+    /// Read over the data as they change where the profile cannot read one state (what a listing
+    /// read does without the option; a total of API 2 asks for `Required` without it).
+    Any,
 }
 
 impl<M> Page<M> {
@@ -2739,9 +3404,19 @@ pub struct List<'a, C> {
     /// The `as_of` of `params` was pinned by [`List::continue_after`], not given by the caller: a
     /// profile that does not allow it (403) is read again without it (OliviaDB/oliviadb#252).
     soft_as_of: bool,
+    /// [`List::snapshot`].
+    required: bool,
+    /// The page this listing continues was not of one state.
+    lost: bool,
 }
 
 impl<'a, C: CanList> List<'a, C> {
+    /// Every page and total from one state, or the server's refusal ([`Snapshot`]).
+    pub fn snapshot(mut self, snapshot: Snapshot) -> Self {
+        self.required = snapshot == Snapshot::Required;
+        self
+    }
+
     pub fn after(mut self, k: impl IntoAfter) -> Self {
         let k = k.into_after().0;
         // The empty `next` of a listing a cut tree never started: no `after`.
@@ -2774,12 +3449,12 @@ impl<'a, C: CanList> List<'a, C> {
         self.params.push(("from", k.into().0));
         self
     }
-    /// At most `n` nodes **examined** per page. Without `where_` those are the nodes of the page; with
-    /// it the page holds the matches among the `n` examined and `next` continues behind the last
-    /// one examined (native-protocol.md 4.6), so **a page can be empty and still have a `next`**:
-    /// stop on `page.next == None`, never on an empty `page.nodes` ([`List::iter`] and
-    /// [`List::pages`] do that for you). `count`, `sum`, `min` and `max` read the whole listing and
-    /// use `n` only as the size of the pages they read (OliviaDB/oliviadb#340).
+    /// At most `n` nodes per page: with `where_`, at most `n` **matches**. A filtered page is also
+    /// cut after the server examined 1000 nodes (native-protocol.md 4.6), so **a page can be short
+    /// or empty and still have a `next`**: stop on `page.next == None`, never on an empty
+    /// `page.nodes` ([`List::iter`] and [`List::pages`] do that for you). `count`, `sum`, `min` and
+    /// `max` read the whole listing and use `n` only as the size of the pages they read
+    /// (OliviaDB/oliviadb#340).
     pub fn limit(mut self, n: u32) -> Self {
         self.params.push(("limit", n.to_string()));
         self
@@ -2836,11 +3511,13 @@ impl<'a, C: CanList> List<'a, C> {
             }
             _ => {}
         }
+        let required = self.required;
         let path = self.c.path();
+        path.usable()?;
         let mut total = 0u64;
         let mut pin = !p.iter().any(|(k, _)| *k == "as_of");
         loop {
-            let v = count_page(self.db, false, path.as_str(), &mut p, &mut pin).await?;
+            let v = count_page(self.db, false, path.as_str(), &mut p, &mut pin, required).await?;
             total += v["count"].as_u64().ok_or_else(|| Error::Decode("count: no count in the answer".into()))?;
             match v["next"].as_str() {
                 None => return Ok(total),
@@ -2925,17 +3602,19 @@ impl<'a, C: CanList> List<'a, C> {
             }
             _ => {}
         }
+        let required = self.required;
         p.push(("group_by", fields.join(",")));
         if let Some(f) = sum {
             p.push(("aggregate", format!("sum:{f}")));
         }
         let path = self.c.path();
+        path.usable()?;
         let mut out: Vec<Group<T::Sum>> = Vec::new();
         let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let mut last: Option<String> = None;
         let mut pin = !p.iter().any(|(k, _)| *k == "as_of");
         loop {
-            let v = count_page(self.db, false, path.as_str(), &mut p, &mut pin).await?;
+            let v = count_page(self.db, false, path.as_str(), &mut p, &mut pin, required).await?;
             let groups = v["groups"].as_array().ok_or_else(|| Error::Decode("group_by: no groups in the answer (the server lacks group_by?)".into()))?;
             for g in groups {
                 let key = g["key"].as_object().cloned().ok_or_else(|| Error::Decode("group_by: a group without a key".into()))?;
@@ -3026,13 +3705,15 @@ impl<'a, C: CanList> List<'a, C> {
             }
             _ => {}
         }
+        let required = self.required;
         p.push(("aggregate", format!("{op}:{field}")));
         let path = self.c.path();
+        path.usable()?;
         let mut pending: Option<Error> = None;
         let mut last: Option<String> = None;
         let mut pin = !p.iter().any(|(k, _)| *k == "as_of");
         loop {
-            let v = count_page(self.db, false, path.as_str(), &mut p, &mut pin).await?;
+            let v = count_page(self.db, false, path.as_str(), &mut p, &mut pin, required).await?;
             let a = &v["aggregate"];
             if !a.is_object() {
                 return Err(Error::Decode(format!("{op}: no aggregate in the answer")));
@@ -3087,27 +3768,33 @@ impl<'a, C: CanList> List<'a, C> {
             self.params.push(("as_of", page.version.0.to_string()));
             self.soft_as_of = true;
         }
+        self.lost = !page.one_state;
         Some(self)
     }
     /// Sends the listing. Without `.limit(n)` it asks for the profile's limit, when the profile
     /// has one (a server default above the grant is refused with 403); a `.limit(n)` above that
     /// limit is refused here, before anything is sent ([`Error::Config`]).
     ///
-    /// **One page.** With a `where_` filter (or a masked field) the page can be empty and still
-    /// have a [`Page::cursor`]: `limit` counts the nodes examined, not the ones returned, so an
-    /// empty page is not the end. Go on while `cursor()` is `Some`, or use [`List::iter`] or
-    /// [`List::pages`], which do (OliviaDB/oliviadb#340).
+    /// **One page.** With a `where_` filter (or a masked field) the page can be short or empty and
+    /// still have a [`Page::cursor`], so an empty page is not the end. Go on while `cursor()` is
+    /// `Some`, or use [`List::iter`] or [`List::pages`], which do (OliviaDB/oliviadb#340).
     pub fn send(self) -> Result<Page<C::Model>> {
-        let soft = self.soft_as_of;
-        self.db.conn.drive(async { Ok(list_page_soft::<C>(self.db, self.c.path(), self.params, soft).await?.0) })
+        let (db, soft, lost) = (self.db, self.soft_as_of && !self.required, self.lost);
+        db.conn.drive(async {
+            let mut page = list_page_soft::<C>(db, self.c.path(), self.params, soft).await?.0;
+            page.one_state &= !lost;
+            Ok(page)
+        })
     }
 
     /// [`List::send`] as a future (needs a `Db` over `AsyncNative`).
     #[cfg(feature = "async")]
     pub async fn send_async(self) -> Result<Page<C::Model>> {
         self.db.conn.require_async()?;
-        let soft = self.soft_as_of;
-        Ok(list_page_soft::<C>(self.db, self.c.path(), self.params, soft).await?.0)
+        let soft = self.soft_as_of && !self.required;
+        let mut page = list_page_soft::<C>(self.db, self.c.path(), self.params, soft).await?.0;
+        page.one_state &= !self.lost;
+        Ok(page)
     }
 
     /// [`List::iter`] for async code: `next().await` gives the nodes of every page as one
@@ -3182,7 +3869,18 @@ impl<'a, C: CanList> List<'a, C> {
     /// # Ok::<(), oliviadb::Error>(())
     /// ```
     pub fn iter(self) -> ListIter<'a, C> {
-        ListIter { db: self.db, c: self.c, params: self.params, buf: Default::default(), next: None, started: false, pinned: false, done: false }
+        ListIter {
+            db: self.db,
+            c: self.c,
+            params: self.params,
+            buf: Default::default(),
+            next: None,
+            started: false,
+            pinned: false,
+            done: false,
+            required: self.required,
+            one_state: !self.lost,
+        }
     }
 }
 
@@ -3224,7 +3922,7 @@ impl<C: CanList, P: CanGet> Include<'_, C, P> {
     }
     async fn run(self) -> Result<Included<C::Model, P::Model>> {
         let db = self.list.db;
-        let soft = self.list.soft_as_of;
+        let soft = self.list.soft_as_of && !self.list.required;
         let page = list_page_soft::<C>(db, self.list.c.path(), self.list.params, soft).await?.0;
         let mut asked: Vec<(String, P)> = vec![];
         for m in &page.nodes {
@@ -3256,10 +3954,9 @@ impl<C: CanList, P: CanGet> Include<'_, C, P> {
 }
 
 impl<C: CanFilter> List<'_, C> {
-    /// Keep the nodes that hold these field values (`FooWhere::default().status("open")`): over
-    /// a page of `limit` nodes **examined**; the page has the matches among them and a `next`
-    /// that continues behind the last one examined, also when none matched. A field the
-    /// profile masks is not offered (403 when sent).
+    /// Keep the nodes that hold these field values (`FooWhere::default().status("open")`): a
+    /// page has at most `limit` matches, and may have fewer, even none, with a `next` to follow.
+    /// A field the profile masks is not offered (403 when sent).
     pub fn where_(mut self, w: impl Into<<C as CanFilter>::Where>) -> Self {
         let cw: C::Where = w.into();
         let w: Where = cw.into();
@@ -3284,7 +3981,7 @@ async fn list_page<C: CanList>(db: &Db, path: Path, mut params: Vec<(&'static st
         .map(|a| a.iter().map(|n| C::Model::from_raw(&Raw { v: n, layouts: Some(db) })).collect::<Result<Vec<_>>>())
         .transpose()?
         .unwrap_or_default();
-    Ok(Page { nodes, next: v["next"].as_str().map(String::from), version: version_of(&v)? })
+    Ok(Page { nodes, next: v["next"].as_str().map(String::from), version: version_of(&v)?, one_state: true })
 }
 
 /// [`list_page`], read again without `as_of` when `soft` (the version was pinned by the client, not
@@ -3297,10 +3994,27 @@ async fn list_page_soft<C: CanList>(db: &Db, path: Path, mut params: Vec<(&'stat
     match list_page::<C>(db, path.clone(), params.clone()).await {
         Err(e) if e.refuses_as_of() && params.iter().any(|(k, _)| *k == "as_of") => {
             params.retain(|(k, _)| *k != "as_of");
-            Ok((list_page::<C>(db, path, params).await?, true))
+            let mut page = list_page::<C>(db, path, params).await?;
+            page.one_state = false;
+            Ok((page, true))
         }
         r => Ok((r?, false)),
     }
+}
+
+/// The key `year(field)` of [`List::group_by`]: the field's value cut to the first day of its year, as a date.
+pub fn year<M, T>(f: Field<M, T>) -> String {
+    format!("year({})", f.name)
+}
+
+/// The key `month(field)` of [`List::group_by`].
+pub fn month<M, T>(f: Field<M, T>) -> String {
+    format!("month({})", f.name)
+}
+
+/// The key `day(field)` of [`List::group_by`].
+pub fn day<M, T>(f: Field<M, T>) -> String {
+    format!("day({})", f.name)
 }
 
 /// One page of a count or an aggregate read at the version pinned by the first answer (`pin`);
@@ -3341,9 +4055,9 @@ impl<T: Summable> GroupSum for T {
     }
 }
 
-async fn count_page(db: &Db, lookup: bool, path: &str, p: &mut Vec<(&'static str, String)>, pin: &mut bool) -> Result<Value> {
+async fn count_page(db: &Db, lookup: bool, path: &str, p: &mut Vec<(&'static str, String)>, pin: &mut bool, required: bool) -> Result<Value> {
     match db.conn.count_read(lookup, path, p).await {
-        Err(e) if *pin && e.refuses_as_of() && p.iter().any(|(k, _)| *k == "as_of") => {
+        Err(e) if *pin && !required && e.refuses_as_of() && p.iter().any(|(k, _)| *k == "as_of") => {
             p.retain(|(k, _)| *k != "as_of");
             *pin = false;
             db.conn.count_read(lookup, path, p).await
@@ -3402,6 +4116,11 @@ pub struct ListStream<'a, C: CanList>(ListIter<'a, C>);
 
 #[cfg(feature = "async")]
 impl<C: CanList> ListStream<'_, C> {
+    /// [`ListIter::one_state`].
+    pub fn one_state(&self) -> bool {
+        self.0.one_state()
+    }
+
     /// The next node, `None` after the last.
     pub async fn next(&mut self) -> Option<Result<C::Model>> {
         self.0.next_async().await
@@ -3425,6 +4144,8 @@ pub struct ListIter<'a, C: CanList> {
     /// a profile that does not allow it (403) is read again without it (OliviaDB/oliviadb#252).
     pinned: bool,
     done: bool,
+    required: bool,
+    one_state: bool,
 }
 
 impl<C: CanList> Iterator for ListIter<'_, C> {
@@ -3435,6 +4156,11 @@ impl<C: CanList> Iterator for ListIter<'_, C> {
 }
 
 impl<C: CanList> ListIter<'_, C> {
+    /// Whether everything read so far, and at the end everything read, came from one state.
+    pub fn one_state(&self) -> bool {
+        self.one_state
+    }
+
     /// The next node, `None` after the last; the next page is one request on the runtime
     /// (needs a `Db` over `AsyncNative`).
     #[cfg(feature = "async")]
@@ -3465,12 +4191,13 @@ impl<C: CanList> ListIter<'_, C> {
                 }
             }
             let before = self.params.iter().find(|(k, _)| *k == "after").map(|(_, v)| v.clone());
-            match list_page_soft::<C>(self.db, self.c.path(), self.params.clone(), self.pinned).await {
+            match list_page_soft::<C>(self.db, self.c.path(), self.params.clone(), self.pinned && !self.required).await {
                 Err(e) => {
                     self.done = true;
                     return Some(Err(e));
                 }
                 Ok((p, refused)) => {
+                    self.one_state &= p.one_state;
                     if refused {
                         self.params.retain(|(k, _)| *k != "as_of");
                         self.pinned = false;
@@ -3680,7 +4407,7 @@ impl<'a, R: Model> Lookup<'a, Many<R>> {
         let mut total = 0u64;
         let mut pin = !p.iter().any(|(k, _)| *k == "as_of");
         loop {
-            let v = count_page(self.db, true, self.k.index, &mut p, &mut pin).await?;
+            let v = count_page(self.db, true, self.k.index, &mut p, &mut pin, false).await?;
             total += v["count"].as_u64().ok_or_else(|| Error::Decode("count: no count in the answer".into()))?;
             match v["next"].as_str() {
                 None => return Ok(total),
@@ -3766,9 +4493,25 @@ pub struct Insert<'a, C: CollPath> {
     c: C,
     new: C::New,
     position: Option<Position>,
+    key: Option<String>,
+    handle: Option<String>,
 }
 
 impl<C: CanInsert> Insert<'_, C> {
+    /// Sends the write under an idempotency key (1 to 255 characters; the profile must say
+    /// `idempotency keep <duration>`): a repeat within that time answers the stored result with
+    /// [`Written::replayed`] `Some(true)` and writes nothing, and a request that got no answer is sent
+    /// again under the key (OliviaDB/oliviadb#322).
+    pub fn idempotency_key(mut self, key: impl Into<String>) -> Self {
+        self.key = Some(key.into());
+        self
+    }
+    /// Sends the write under this transaction handle ([`crate::new_txn_id`], stored before the call), so
+    /// that [`Db::outcome`] can be asked about it (capability `txn.id`). Not together with a key.
+    pub fn txn_id(mut self, txn_id: impl Into<String>) -> Self {
+        self.handle = Some(txn_id.into());
+        self
+    }
     /// Where a new twin goes among the twins with its key.
     pub fn position(mut self, p: Position) -> Self {
         self.position = Some(p);
@@ -3785,7 +4528,7 @@ impl<C: CanInsert> Insert<'_, C> {
     }
     async fn run(self) -> Result<Written> {
         let (path, body) = insert_op(&self.c, &self.new, self.position.as_ref())?;
-        Written::of_sent(&self.db.conn.write("POST", &path, &body).await?, "insert")
+        Written::of_sent(&self.db.conn.write("POST", &path, &body, self.key.as_deref(), self.handle.as_deref()).await?, "insert")
     }
 }
 
@@ -3794,9 +4537,25 @@ pub struct Put<'a, C: CollPath> {
     db: &'a Db,
     c: C,
     new: C::New,
+    key: Option<String>,
+    handle: Option<String>,
 }
 
 impl<C: CanPut> Put<'_, C> {
+    /// Sends the write under an idempotency key (1 to 255 characters; the profile must say
+    /// `idempotency keep <duration>`): a repeat within that time answers the stored result with
+    /// [`Written::replayed`] `Some(true)` and writes nothing, and a request that got no answer is sent
+    /// again under the key (OliviaDB/oliviadb#322).
+    pub fn idempotency_key(mut self, key: impl Into<String>) -> Self {
+        self.key = Some(key.into());
+        self
+    }
+    /// Sends the write under this transaction handle ([`crate::new_txn_id`], stored before the call), so
+    /// that [`Db::outcome`] can be asked about it (capability `txn.id`). Not together with a key.
+    pub fn txn_id(mut self, txn_id: impl Into<String>) -> Self {
+        self.handle = Some(txn_id.into());
+        self
+    }
     pub fn send(self) -> Result<Written> {
         self.db.conn.drive(self.run())
     }
@@ -3810,18 +4569,21 @@ impl<C: CanPut> Put<'_, C> {
         let (path, mut body) = insert_op(&self.c, &self.new, None)?;
         body["op"] = json!("put");
         body["path"] = json!(path.as_str());
-        Written::of(&self.db.conn.txn(&json!({"ops": [body]})).await?)
+        Written::of(&self.db.conn.txn(&handled(one_op(body, self.key.as_deref())?, self.handle.as_deref())?).await?)
     }
 }
 
 fn insert_op<C: CollPath>(c: &C, new: &C::New, position: Option<&Position>) -> Result<(Path, Value)> {
     new.validate()?;
+    c.path().usable()?;
     let path = match new.level() {
         Some(l) => c.path().level(&l),
         None => c.path(),
     };
     path.usable()?;
-    let mut body = json!({"fields": Value::Object(new.fields())});
+    let fields = new.fields();
+    refuse_ref(&fields)?;
+    let mut body = json!({"fields": Value::Object(fields)});
     if let Some(p) = position.and_then(|p| p.json(&new.level().unwrap_or_default())) {
         body["position"] = p;
     }
@@ -3835,9 +4597,25 @@ pub struct Update<'a, P: CanUpdate> {
     p: P,
     patch: P::Patch,
     guards: Guards,
+    key: Option<String>,
+    handle: Option<String>,
 }
 
 impl<'a, P: CanUpdate> Update<'a, P> {
+    /// Sends the write under an idempotency key (1 to 255 characters; the profile must say
+    /// `idempotency keep <duration>`): a repeat within that time answers the stored result with
+    /// [`Written::replayed`] `Some(true)` and writes nothing, and a request that got no answer is sent
+    /// again under the key (OliviaDB/oliviadb#322).
+    pub fn idempotency_key(mut self, key: impl Into<String>) -> Self {
+        self.key = Some(key.into());
+        self
+    }
+    /// Sends the write under this transaction handle ([`crate::new_txn_id`], stored before the call), so
+    /// that [`Db::outcome`] can be asked about it (capability `txn.id`). Not together with a key.
+    pub fn txn_id(mut self, txn_id: impl Into<String>) -> Self {
+        self.handle = Some(txn_id.into());
+        self
+    }
     /// The conditions stated in the update ([`Guards`]); a later call replaces an earlier one.
     pub fn guards(mut self, guards: Guards) -> Self {
         self.guards = guards;
@@ -3845,14 +4623,14 @@ impl<'a, P: CanUpdate> Update<'a, P> {
     }
     /// Send the update.
     pub fn send(self) -> Result<Written> {
-        self.db.conn.drive(self.db.update_guarded_a(self.p, self.patch, self.guards))
+        self.db.conn.drive(self.db.update_guarded_a(self.p, self.patch, self.guards, self.key.as_deref(), self.handle.as_deref()))
     }
     /// [`Update::send`] as a future: socket work on the runtime, no thread held (needs a `Db` over
     /// [`crate::native::AsyncNative`]; dropping the future cancels the request on the server).
     #[cfg(feature = "async")]
     pub async fn send_async(self) -> Result<Written> {
         self.db.conn.require_async()?;
-        self.db.update_guarded_a(self.p, self.patch, self.guards).await
+        self.db.update_guarded_a(self.p, self.patch, self.guards, self.key.as_deref(), self.handle.as_deref()).await
     }
 }
 
@@ -3862,9 +4640,25 @@ pub struct Delete<'a, P> {
     p: P,
     if_exists: bool,
     guards: Guards,
+    key: Option<String>,
+    handle: Option<String>,
 }
 
 impl<P: CanDelete> Delete<'_, P> {
+    /// Sends the write under an idempotency key (1 to 255 characters; the profile must say
+    /// `idempotency keep <duration>`): a repeat within that time answers the stored result with
+    /// [`Written::replayed`] `Some(true)` and writes nothing, and a request that got no answer is sent
+    /// again under the key (OliviaDB/oliviadb#322).
+    pub fn idempotency_key(mut self, key: impl Into<String>) -> Self {
+        self.key = Some(key.into());
+        self
+    }
+    /// Sends the write under this transaction handle ([`crate::new_txn_id`], stored before the call), so
+    /// that [`Db::outcome`] can be asked about it (capability `txn.id`). Not together with a key.
+    pub fn txn_id(mut self, txn_id: impl Into<String>) -> Self {
+        self.handle = Some(txn_id.into());
+        self
+    }
     /// A missing node deletes nothing instead of answering 404 (in a transaction).
     pub fn if_exists(mut self) -> Self {
         self.if_exists = true;
@@ -3893,10 +4687,10 @@ impl<P: CanDelete> Delete<'_, P> {
                 op["if_exists"] = json!(true);
             }
             self.guards.apply(&mut op, false)?;
-            let v = self.db.conn.txn(&json!({"ops": [op]})).await?;
+            let v = self.db.conn.txn(&handled(one_op(op, self.key.as_deref())?, self.handle.as_deref())?).await?;
             return Written::of(&v);
         }
-        Written::of_sent(&self.db.conn.write("DELETE", &path, &json!({})).await?, "delete")
+        Written::of_sent(&self.db.conn.write("DELETE", &path, &json!({}), self.key.as_deref(), self.handle.as_deref()).await?, "delete")
     }
 }
 
@@ -4015,9 +4809,13 @@ impl<'p> RootBatch<'p> {
                         return;
                     }
                 }
-                // A chunk above the profile's bound on a transaction (413, `txn-too-large`, nothing
-                // applied) is cut in halves and sent again, down to one node (OliviaDB/oliviadb#269).
-                if r.len() > 1 && e.status() == Some(413) && e.problem().is_some_and(|p| p.kind.ends_with("txn-too-large")) {
+                // A chunk above the profile's bound on a transaction (413, `txn-too-large`;
+                // OliviaDB/oliviadb#269) or above the server's request limit (413, `body-too-large`;
+                // #1122) applied nothing: it is cut in halves and sent again, down to one node.
+                if r.len() > 1
+                    && e.status() == Some(413)
+                    && e.problem().is_some_and(|p| p.kind.ends_with("txn-too-large") || p.kind.ends_with("body-too-large"))
+                {
                     let mid = r.start + r.len() / 2;
                     self.todo.push_front(mid..r.end);
                     self.todo.push_front(r.start..mid);
@@ -4191,14 +4989,63 @@ pub struct Txn<'a> {
     db: &'a Db,
     ops: Vec<Value>,
     bound: Vec<String>,
+    /// The (path, version) pairs this run read itself: only such a version makes a run repeatable.
+    seen: Vec<(String, String)>,
     attempt: usize,
+    /// Why a step was refused: the transaction is then not sent, also when the closure ignored the
+    /// step's error (OliviaDB/oliviadb#557).
+    refused: Option<String>,
+    handle: Option<String>,
 }
 
 impl Txn<'_> {
+    /// Send the transaction under this transaction handle ([`crate::new_txn_id`], stored by the caller),
+    /// so that [`Db::outcome`] can be asked about it. One handle is one request: the function is not run
+    /// again after a refusal.
+    pub fn txn_id(&mut self, txn_id: impl Into<String>) {
+        self.handle = Some(txn_id.into());
+    }
+
+    fn saw(&mut self, path: String, v: Version) {
+        self.seen.push((path, v.0.to_string()));
+    }
+
+    /// Whether another run can succeed where this one was refused: the version the refused operation
+    /// states was read by this run, so the next run reads a newer one. A version the caller gave is
+    /// the same in every run (OliviaDB/oliviadb#351).
+    fn may_run_again(&self, p: &Problem) -> bool {
+        let guards: Vec<Option<(&str, String)>> = self
+            .ops
+            .iter()
+            .map(|op| {
+                let v = op.get("since").or_else(|| op.get("if_version"))?;
+                let v = v.as_str().map_or_else(|| v.to_string(), str::to_string);
+                Some((op["path"].as_str().unwrap_or(""), v))
+            })
+            .collect();
+        let read = |g: &(&str, String)| self.seen.iter().any(|s| s.0 == g.0 && s.1 == g.1);
+        match p.op_index().filter(|i| *i < guards.len()) {
+            Some(i) => guards[i].as_ref().is_some_and(read),
+            None => guards.iter().any(Option::is_some) && guards.iter().flatten().all(read),
+        }
+    }
+
     /// The number of the run of the closure in [`Db::txn`] (1, then 2, ... after each 412): a
     /// closure that is run again sees it, and must not repeat side effects.
     pub fn attempt(&self) -> usize {
         self.attempt
+    }
+
+    /// Every step starts here: a refused handle fails the step and the whole transaction.
+    fn usable(&mut self, path: &Path) -> Result<()> {
+        path.usable().inspect_err(|e| self.refused = Some(e.to_string()))
+    }
+
+    fn sendable(&mut self) -> Result<()> {
+        match self.refused.take() {
+            None => Ok(()),
+            Some(why) => Err(Error::Config(why)),
+        }
     }
 
     /// A precondition on field values: the transaction fails with a 412 `precondition-failed`
@@ -4206,13 +5053,19 @@ impl Txn<'_> {
     /// `unchanged_since` it ignores changes of other fields, so postings to one record do not
     /// conflict. Needs the profile's `get`; the fields are those the profile shows.
     pub fn check<P: CanCheck>(&mut self, p: P, f: impl FnOnce(P::Where) -> P::Where) -> Result<()> {
+        self.usable(&p.path())?;
         let w: Where = f(Where::default().into()).into();
         self.ops.push(json!({"op": "check", "path": p.path().as_str(), "where": w.json()}));
         Ok(())
     }
     /// An update whose `add` of one field is bound to `name` (letters, digits, `_`) for later
-    /// operations; the new value is in the answer ([`Written::value`]).
-    pub fn update_as<P: CanUpdate>(&mut self, p: P, patch: P::Patch, name: &str, field: &str) -> Result<Bound> {
+    /// operations; the new value is in the answer ([`Written::value`]). `field` is the generated
+    /// handle of an integer or decimal field of the node (`ShelfFields::count()`), so that a field
+    /// of another node type or without an `add` result does not compile; its name as a string is
+    /// taken too, and then a wrong one is refused when the transaction runs.
+    pub fn update_as<P: CanUpdate>(&mut self, p: P, patch: P::Patch, name: &str, field: impl Addable<P::Model>) -> Result<Bound> {
+        self.usable(&p.path())?;
+        let field = field.field_name();
         let (f, a) = patch_parts(&patch)?;
         check_limits(patch.limits(), &f)?;
         if !a.contains_key(field) {
@@ -4229,6 +5082,7 @@ impl Txn<'_> {
     /// An insert whose key (a single integer or decimal key part) is a value bound by `update_as`
     /// earlier in this transaction; the new node's own key part is replaced by it.
     pub fn insert_bound<C: CanInsert>(&mut self, c: C, b: &Bound, new: C::New) -> Result<()> {
+        self.usable(&c.path())?;
         if !self.bound.contains(&b.name) {
             return Err(Error::Config(format!("${} is not bound in this transaction", b.name)));
         }
@@ -4244,12 +5098,40 @@ impl Txn<'_> {
     /// it unless the closure gives the version to `unchanged_since` (or uses `update_checked`,
     /// which does).
     pub fn get<P: CanGet>(&mut self, p: P) -> Result<(P::Model, Version)> {
-        self.db.get(p).send_versioned()
+        let path = p.path().as_str().to_string();
+        let (node, v) = self.db.get(p).send_versioned()?;
+        self.saw(path, v);
+        Ok((node, v))
+    }
+    /// `get` whose node is part of the transaction: the commit fails with a 412 when the node changed
+    /// after this read (`unchanged since` the version returned, spec `sdk-dsl.md` 3), and
+    /// [`Db::txn`] then runs the closure again. What is under the node is not covered:
+    /// [`Txn::unchanged_since_aggregate`] covers it.
+    pub fn read<P: CanGet>(&mut self, p: P) -> Result<(P::Model, Version)> {
+        self.usable(&p.path())?;
+        let path = stable_path(&p)?;
+        let (node, v) = self.db.get(p).send_versioned()?;
+        self.saw(path.as_str().to_string(), v);
+        self.ops.push(json!({"op": "unchanged", "path": path.as_str(), "since": v}));
+        Ok((node, v))
+    }
+    /// [`Txn::read`] in a [`Db::txn_async`] closure.
+    #[cfg(feature = "async")]
+    pub async fn read_async<P: CanGet>(&mut self, p: P) -> Result<(P::Model, Version)> {
+        self.usable(&p.path())?;
+        let path = stable_path(&p)?;
+        let (node, v) = self.db.get(p).send_versioned_async().await?;
+        self.saw(path.as_str().to_string(), v);
+        self.ops.push(json!({"op": "unchanged", "path": path.as_str(), "since": v}));
+        Ok((node, v))
     }
     /// [`Txn::get`] in a [`Db::txn_async`] closure.
     #[cfg(feature = "async")]
     pub async fn get_async<P: CanGet>(&mut self, p: P) -> Result<(P::Model, Version)> {
-        self.db.get(p).send_versioned_async().await
+        let path = p.path().as_str().to_string();
+        let (node, v) = self.db.get(p).send_versioned_async().await?;
+        self.saw(path, v);
+        Ok((node, v))
     }
     /// [`Txn::update_checked`] in a [`Db::txn_async`] closure.
     #[cfg(feature = "async")]
@@ -4259,11 +5141,14 @@ impl Txn<'_> {
         P::Model: Clone,
         F: FnOnce(&mut P::Model),
     {
+        self.usable(&p.path())?;
         let path = stable_path(&p)?;
         let (before, v) = self.db.get(p).send_versioned_async().await?;
+        self.saw(path.as_str().to_string(), v);
         self.checked_ops::<P, F>(path, before, v, f)
     }
     pub fn insert<C: CanInsert>(&mut self, c: C, new: C::New) -> Result<()> {
+        self.usable(&c.path())?;
         let (path, mut body) = insert_op(&c, &new, None)?;
         body["op"] = json!("insert");
         body["path"] = json!(path.as_str());
@@ -4273,6 +5158,7 @@ impl Txn<'_> {
     /// An update when the node exists, an insert when it does not ([`Written::ops`] says which,
     /// per operation).
     pub fn put<C: CanPut>(&mut self, c: C, new: C::New) -> Result<()> {
+        self.usable(&c.path())?;
         let (path, mut body) = insert_op(&c, &new, None)?;
         body["op"] = json!("put");
         body["path"] = json!(path.as_str());
@@ -4280,6 +5166,7 @@ impl Txn<'_> {
         Ok(())
     }
     pub fn update<P: CanUpdate>(&mut self, p: P, patch: P::Patch) -> Result<()> {
+        self.usable(&p.path())?;
         let (f, a) = patch_parts(&patch)?;
         check_limits(patch.limits(), &f)?;
         let mut op = write_body(f, a);
@@ -4289,11 +5176,13 @@ impl Txn<'_> {
         Ok(())
     }
     pub fn delete<P: CanDelete>(&mut self, p: P) -> Result<()> {
+        self.usable(&p.path())?;
         self.ops.push(json!({"op": "delete", "path": stable_path(&p)?.as_str()}));
         Ok(())
     }
     /// [`Txn::update`] with the conditions of `guards` stated in the operation ([`Guards`]).
     pub fn update_guarded<P: CanUpdate>(&mut self, p: P, patch: P::Patch, guards: Guards) -> Result<()> {
+        self.usable(&p.path())?;
         let (f, a) = patch_parts(&patch)?;
         check_limits(patch.limits(), &f)?;
         let mut op = write_body(f, a);
@@ -4303,8 +5192,21 @@ impl Txn<'_> {
         self.ops.push(op);
         Ok(())
     }
+    /// [`Txn::update_guarded`] asking for `returning`: the handle's [`Written::get`] reads the node as the update
+    /// left it, as the model (OliviaDB/oliviadb#320). Needs generated code that lists the model's key parts
+    /// ([`Model::KEY`]).
+    pub fn update_returning<P: CanUpdate>(&mut self, p: P, patch: P::Patch, guards: Guards) -> Result<Returning<<P as NodePath>::Model>> {
+        self.usable(&p.path())?;
+        if <<P as NodePath>::Model as Model>::KEY.is_empty() {
+            return Err(Error::Config("update_returning: this model does not list its key parts (generate the code again with this release)".into()));
+        }
+        let path = stable_path(&p)?.as_str().to_string();
+        self.update_guarded(p, patch, guards.returning_all())?;
+        Ok(Returning { op: self.ops.len() - 1, path, model: std::marker::PhantomData })
+    }
     /// [`Txn::delete`] with the `where` and `if_version` of `guards`.
     pub fn delete_guarded<P: CanDelete>(&mut self, p: P, guards: Guards) -> Result<()> {
+        self.usable(&p.path())?;
         let mut op = json!({"op": "delete", "path": stable_path(&p)?.as_str()});
         guards.apply(&mut op, false)?;
         self.ops.push(op);
@@ -4312,7 +5214,16 @@ impl Txn<'_> {
     }
     /// The transaction applies only if the node is as it was at version `v` (412 otherwise).
     pub fn unchanged_since<P: NodePath>(&mut self, p: &P, v: Version) -> Result<()> {
+        self.usable(&p.path())?;
         self.ops.push(json!({"op": "unchanged", "path": p.path().as_str(), "since": v}));
+        Ok(())
+    }
+    /// The transaction applies only if the node **and everything under it** is as it was at `v`: a child
+    /// added, changed or removed since is a change (412). The server refuses it under a profile with
+    /// `rows` rules in the aggregate and above 100,000 nodes.
+    pub fn unchanged_since_aggregate<P: NodePath>(&mut self, p: &P, v: Version) -> Result<()> {
+        self.usable(&p.path())?;
+        self.ops.push(json!({"op": "unchanged", "path": p.path().as_str(), "since": v, "scope": "aggregate"}));
         Ok(())
     }
     /// Read the node, change its model with `f`, and write back the fields `f` changed, on the
@@ -4323,8 +5234,10 @@ impl Txn<'_> {
         P::Model: Clone,
         F: FnOnce(&mut P::Model),
     {
+        self.usable(&p.path())?;
         let path = stable_path(&p)?;
         let (before, v) = self.db.get(p).send_versioned()?;
+        self.saw(path.as_str().to_string(), v);
         self.checked_ops::<P, F>(path, before, v, f)
     }
     fn checked_ops<P, F>(&mut self, path: Path, before: P::Model, v: Version, f: F) -> Result<()>
@@ -4449,8 +5362,12 @@ pub struct Changes<C> {
 pub struct Watch<'a, C> {
     db: &'a Db,
     paths: Vec<String>,
+    /// Why one of the handles given is refused (OliviaDB/oliviadb#557).
+    refused: Option<String>,
     from: String,
     limit: Option<u32>,
+    buffer: usize,
+    poll: Duration,
     _c: PhantomData<C>,
 }
 
@@ -4459,6 +5376,9 @@ impl<C: AnyModel> Watch<'_, C> {
     /// server accepts such a watch and it delivers nothing, so it is refused here; a wildcard is
     /// a pattern (`Customer::any().accounts().any()`, OliviaDB/oliviadb#311).
     fn check_paths(&self) -> Result<()> {
+        if let Some(why) = &self.refused {
+            return Err(Error::Config(why.clone()));
+        }
         for p in &self.paths {
             Path::from_text(p).usable()?;
             if p.split('/').any(|l| l == "%2A") {
@@ -4471,7 +5391,9 @@ impl<C: AnyModel> Watch<'_, C> {
     }
     /// Another path whose changes decode into the same models.
     pub fn and<W: CanWatch<Change = C>>(mut self, w: W) -> Self {
-        self.paths.push(w.watch_path().as_str().to_string());
+        let path = w.watch_path();
+        self.refused = self.refused.or_else(|| path.usable().err().map(|e| e.to_string()));
+        self.paths.push(path.as_str().to_string());
         self
     }
     /// From `start`, `now` (the default) or a record's position.
@@ -4506,8 +5428,19 @@ impl<C: AnyModel> Watch<'_, C> {
             .unwrap_or_default();
         Ok(Changes { changes, position: v["position"].as_str().unwrap_or("").to_string() })
     }
-    /// The changes as they come, over the native protocol's change stream, until the iterator is
-    /// dropped (the stream is then cancelled). Over HTTP, read batches with [`Self::send`].
+    /// The most records the stream holds that the program has not taken (default
+    /// [`crate::native::DEFAULT_CHANGE_CREDIT`], at least 1): over the native protocol the credit
+    /// granted to the server, over HTTP the size of a batch (at most 1000). For [`Self::stream`].
+    pub fn buffer(mut self, n: usize) -> Self {
+        self.buffer = n.max(1);
+        self
+    }
+    /// Over HTTP, how long to wait before the next batch after one with no change (default
+    /// 500 ms). For [`Self::stream`].
+    pub fn poll(mut self, every: Duration) -> Self {
+        self.poll = every;
+        self
+    }
     /// [`Watch::stream`] as a future; read it with [`ChangeStream::next_async`] (needs a `Db` over
     /// `AsyncNative`; no thread is held, and dropping the stream cancels it on the server).
     #[cfg(feature = "async")]
@@ -4517,108 +5450,339 @@ impl<C: AnyModel> Watch<'_, C> {
             return self.db.conn.require_async().map(|()| unreachable!());
         };
         let paths: Vec<&str> = self.paths.iter().map(String::as_str).collect();
-        Ok(ChangeStream {
-            inner: StreamSrc::Async(Box::pin(a.n.changes(&paths, &self.from).await?), a.clone()),
-            conn: StreamConn::Async(a.n.clone()),
-            _c: PhantomData,
-        })
+        let c = a.n.changes_opened(&paths, &self.from, self.buffer, crate::native::DEFAULT_CHANGE_BUFFER).await?;
+        let start = c.start_position().map(String::from);
+        let conn = StreamConn::Async(a.clone());
+        Ok(ChangeStream::new(conn, StreamSrc::Async(Box::pin(c)), self.paths, start, self.buffer, self.poll))
     }
+    /// The changes as they come (spec `sdk-dsl.md` 8), over HTTP and the native protocol alike:
+    /// the call returns when the server has fixed the start, so a write made after it is on the
+    /// stream, and the iterator goes on until it is dropped (which ends the stream on the server).
+    ///
+    /// The program's pace is the flow control: a slow loop slows the stream, and nothing is
+    /// dropped. [`ChangeStream::position`] is where to open it again ([`Self::from`]). The
+    /// stream resumes by itself from there after a pause longer than the server waits, a lost
+    /// connection or a server that was busy or shutting down; a position older than the history
+    /// kept is [`Error::position_expired`] and ends it.
     pub fn stream(self) -> Result<ChangeStream<C>> {
         self.check_paths()?;
-        let paths: Vec<&str> = self.paths.iter().map(String::as_str).collect();
-        match &self.db.conn {
-            Conn::Native(n) => Ok(ChangeStream { inner: StreamSrc::Sync(n.changes(&paths, &self.from)?), conn: StreamConn::Sync(n.clone()), _c: PhantomData }),
+        let conn = match &self.db.conn {
+            Conn::Native(n) => StreamConn::Sync(n.clone()),
             #[cfg(feature = "async")]
-            Conn::Async(a) => Ok(ChangeStream {
-                inner: StreamSrc::Async(Box::pin(a.block(a.n.changes(&paths, &self.from))?), a.clone()),
-                conn: StreamConn::Async(a.n.clone()),
-                _c: PhantomData,
-            }),
-            Conn::Http(_) => Err(Error::Config("the change stream as it comes needs the native protocol; over HTTP read batches with send()".into())),
-        }
+            Conn::Async(a) => StreamConn::Async(a.clone()),
+            Conn::Http(t) => {
+                let owned = t.owned().ok_or_else(|| {
+                    Error::Config("a change stream over HTTP needs a transport that can give one of its own (Transport::owned); oliviadb::Client does".into())
+                })?;
+                StreamConn::Http(Box::new(Db::new(Conn::Http(owned))))
+            }
+        };
+        let (src, start) = conn.open(&self.paths, &self.from, self.buffer).map_err(|e| named(e, Some(&self.from)))?;
+        Ok(ChangeStream::new(conn, src, self.paths, start, self.buffer, self.poll))
     }
 }
 
-/// The change stream over the native protocol.
+/// How often a stream that was cut off tries again without getting a record or an answer.
+const RESUME_ATTEMPTS: u32 = 5;
+
+/// How long the HTTP stream waits after a batch with no change.
+const DEFAULT_POLL: Duration = Duration::from_millis(500);
+
+/// Whether a stream that ended with `e` can go on from its position: the server's `stream-paused`,
+/// `busy` and `shutting-down` (retryable 503), or a lost connection.
+fn resumable(e: &Error) -> bool {
+    match e {
+        Error::Api(p) => p.status == 503 && p.retryable,
+        Error::Io(_) | Error::Connect(_) => true,
+        _ => false,
+    }
+}
+
+/// A 410 of a change stream as `position-expired`, with the position (a server older than 0.7
+/// says only `gone`).
+fn named(mut e: Error, at: Option<&str>) -> Error {
+    if let Error::Api(p) = &mut e {
+        if p.status == 410 {
+            let m = p.members.get_or_insert_with(Default::default);
+            m.reason.get_or_insert_with(|| "position-expired".into());
+            if m.position.is_none() {
+                m.position = at.map(String::from);
+            }
+        }
+    }
+    e
+}
+
+/// The change stream of [`Watch::stream`]: records as they come, on either protocol.
 pub struct ChangeStream<C> {
-    inner: StreamSrc,
     conn: StreamConn,
+    src: StreamSrc,
+    paths: Vec<String>,
+    start: Option<String>,
+    /// The position after the last record taken.
+    at: Option<String>,
+    buffer: usize,
+    poll: Duration,
+    failures: u32,
+    ended: bool,
     _c: PhantomData<C>,
 }
 
 enum StreamSrc {
     Sync(crate::native::Changes),
     #[cfg(feature = "async")]
-    Async(std::pin::Pin<Box<crate::native::AsyncChanges>>, AsyncConn),
+    Async(std::pin::Pin<Box<crate::native::AsyncChanges>>),
+    /// The batch read and not yet taken, and where the next one starts.
+    Http {
+        pending: VecDeque<Value>,
+        next: String,
+    },
+    /// Cut off: open it again from the position.
+    Lost,
 }
 
 enum StreamConn {
     Sync(Native),
     #[cfg(feature = "async")]
-    Async(crate::native::AsyncNative),
+    Async(AsyncConn),
+    Http(Box<Db>),
 }
 
-impl StreamSrc {
-    fn start_position(&self) -> Option<&str> {
-        match self {
-            StreamSrc::Sync(c) => c.start_position(),
-            #[cfg(feature = "async")]
-            StreamSrc::Async(c, _) => c.start_position(),
-        }
+fn batch_path(paths: &[String], from: &str, limit: usize) -> String {
+    let mut q = crate::typed::Query::default();
+    for p in paths {
+        q.add("path", p);
     }
-    fn next(&mut self) -> Option<Result<crate::native::Change>> {
+    q.add("from", from);
+    q.add("limit", &limit.clamp(1, 1000).to_string());
+    format!("/v1/changes{}", q.as_str())
+}
+
+/// The records of a batch answer and the position it ends at.
+fn batch_of(mut v: Value) -> Result<(VecDeque<Value>, String)> {
+    let at = v["position"].as_str().ok_or_else(|| Error::Decode("a batch of changes without a position".into()))?.to_string();
+    let Value::Array(a) = v["changes"].take() else {
+        return Err(Error::Decode("a batch of changes without its changes".into()));
+    };
+    Ok((a.into(), at))
+}
+
+impl StreamConn {
+    /// Opens a stream from `from`: its source and the position it starts after.
+    fn open(&self, paths: &[String], from: &str, buffer: usize) -> Result<(StreamSrc, Option<String>)> {
+        let p: Vec<&str> = paths.iter().map(String::as_str).collect();
         match self {
-            StreamSrc::Sync(c) => c.next(),
+            StreamConn::Sync(n) => {
+                let c = n.changes_opened(&p, from, buffer, crate::native::DEFAULT_CHANGE_BUFFER)?;
+                let start = c.start_position().map(String::from);
+                Ok((StreamSrc::Sync(c), start))
+            }
             #[cfg(feature = "async")]
-            StreamSrc::Async(c, a) => {
-                use futures_core::Stream;
-                a.block_opt(std::future::poll_fn(|cx| c.as_mut().poll_next(cx)))
+            StreamConn::Async(a) => {
+                let c = a.block(a.n.changes_opened(&p, from, buffer, crate::native::DEFAULT_CHANGE_BUFFER))?;
+                let start = c.start_position().map(String::from);
+                Ok((StreamSrc::Async(Box::pin(c)), start))
+            }
+            StreamConn::Http(db) => {
+                let (pending, next) = batch_of(db.conn.http("GET", &batch_path(paths, from, buffer), None)?)?;
+                let start = if from == "now" { next.clone() } else { from.to_string() };
+                Ok((StreamSrc::Http { pending, next }, Some(start)))
             }
         }
+    }
+}
+
+/// Sleeps `d`, leaving early when `stop` says so; whether it did.
+fn pause(d: Duration, stop: &dyn Fn() -> bool) -> bool {
+    let end = std::time::Instant::now() + d;
+    loop {
+        if stop() {
+            return true;
+        }
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(20)));
     }
 }
 
 impl LayoutSource for StreamConn {
     fn layout_fields(&self, id: &str) -> Result<Option<crate::native::LayoutFields>> {
         match self {
-            StreamConn::Sync(n) => Ok(n.layout_fields(id)),
+            StreamConn::Sync(n) => n.known_layout(id),
             #[cfg(feature = "async")]
-            StreamConn::Async(n) => Ok(n.layout_fields(id)),
+            StreamConn::Async(a) => Ok(a.n.layout_fields(id)),
+            StreamConn::Http(db) => db.layout_fields(id),
         }
     }
 }
 
-#[cfg(feature = "async")]
-impl<C: AnyModel> ChangeStream<C> {
-    /// The next change as a future; `None` when the stream ended.
-    pub async fn next_async(&mut self) -> Option<Result<Change<C>>> {
-        use futures_core::Stream;
-        let StreamSrc::Async(c, _) = &mut self.inner else {
-            return Some(Err(Error::Config("next_async: the stream is not over a native connection on tokio".into())));
-        };
-        let item = std::future::poll_fn(|cx| c.as_mut().poll_next(cx)).await?;
-        Some(item.and_then(|c| c.to_json()).and_then(|v| Change::from_json_in(&v, Some(&self.conn))))
-    }
-}
-
 impl<C> ChangeStream<C> {
+    fn new(conn: StreamConn, src: StreamSrc, paths: Vec<String>, start: Option<String>, buffer: usize, poll: Duration) -> ChangeStream<C> {
+        ChangeStream { conn, src, paths, at: start.clone(), start, buffer, poll, failures: 0, ended: false, _c: PhantomData }
+    }
+
     /// The position the stream starts after, as the server fixed it when [`Watch::stream`]
     /// returned (OliviaDB/oliviadb#379): a write made after the call is on the stream. `None`
-    /// when the server did not confirm it (older than 0.6): the start was then fixed when it
-    /// first read the log, and a write made right after the call may fall before it.
+    /// when the server did not confirm it (native protocol, older than 0.6): the start was then
+    /// fixed when it first read the log, and a write made right after the call may fall before it.
     pub fn start_position(&self) -> Option<&str> {
-        self.inner.start_position()
+        self.start.as_deref()
     }
     /// Whether the server confirmed the start ([`ChangeStream::start_position`] is `Some`).
     pub fn start_confirmed(&self) -> bool {
-        self.start_position().is_some()
+        self.start.is_some()
+    }
+    /// The position after the last record taken from the stream (before the first, the start):
+    /// a stream opened [`Watch::from`] it has exactly the records after it.
+    pub fn position(&self) -> Option<&str> {
+        self.at.as_deref()
+    }
+
+    fn took(&mut self, v: &Value) {
+        if let Some(p) = v["position"].as_str() {
+            self.at = Some(p.to_string());
+        }
+        self.failures = 0;
+    }
+
+    /// What follows an error of the stream: how long to wait before it is opened again, or the
+    /// error the stream ends with.
+    fn cut_off(&mut self, e: Error) -> std::result::Result<Duration, Error> {
+        if resumable(&e) && self.at.is_some() && self.failures < RESUME_ATTEMPTS {
+            // `stream-paused` names the position after the last record it sent, all of which
+            // have been taken: records the caller may not see are passed over.
+            if let Error::Api(p) = &e {
+                if let Some(at) = p.members.as_deref().and_then(|m| m.position.as_deref()) {
+                    self.at = Some(at.to_string());
+                }
+            }
+            self.failures += 1;
+            self.src = StreamSrc::Lost;
+            return Ok(Duration::from_millis(50 << self.failures));
+        }
+        self.ended = true;
+        self.src = StreamSrc::Lost;
+        Err(named(e, self.at.as_deref()))
+    }
+
+    /// The next record in the HTTP JSON form, waiting for one; `None` when the stream is over or
+    /// `stop` said so.
+    fn next_value(&mut self, stop: &dyn Fn() -> bool) -> Option<Result<Value>> {
+        loop {
+            if self.ended || stop() {
+                return None;
+            }
+            let item: Result<Value> = match &mut self.src {
+                StreamSrc::Sync(c) => c.next_until(stop)?.and_then(|c| c.to_json()),
+                #[cfg(feature = "async")]
+                StreamSrc::Async(c) => {
+                    use futures_core::Stream;
+                    let StreamConn::Async(a) = &self.conn else { unreachable!() };
+                    a.block_opt(std::future::poll_fn(|cx| c.as_mut().poll_next(cx)))?.and_then(|c| c.to_json())
+                }
+                StreamSrc::Http { pending, next } => match pending.pop_front() {
+                    Some(v) => Ok(v),
+                    None => {
+                        let StreamConn::Http(db) = &self.conn else { unreachable!() };
+                        match db.conn.http("GET", &batch_path(&self.paths, next, self.buffer), None).and_then(batch_of) {
+                            Ok((batch, at)) => {
+                                self.failures = 0;
+                                let empty = batch.is_empty();
+                                *pending = batch;
+                                *next = at;
+                                if empty && pause(self.poll, stop) {
+                                    return None;
+                                }
+                                continue;
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                },
+                StreamSrc::Lost => {
+                    let from = self.at.clone().unwrap_or_default();
+                    match self.conn.open(&self.paths, &from, self.buffer) {
+                        Ok((src, _)) => {
+                            self.src = src;
+                            continue;
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            match item {
+                Ok(v) => {
+                    self.took(&v);
+                    return Some(Ok(v));
+                }
+                Err(e) => match self.cut_off(e) {
+                    Ok(wait) => {
+                        if pause(wait, stop) {
+                            return None;
+                        }
+                    }
+                    Err(e) => return Some(Err(e)),
+                },
+            }
+        }
+    }
+}
+
+impl<C: AnyModel> ChangeStream<C> {
+    /// The next change as a future; `None` when the stream ended. For a stream opened with
+    /// [`Watch::stream_async`]; dropping the future loses no record.
+    #[cfg(feature = "async")]
+    pub async fn next_async(&mut self) -> Option<Result<Change<C>>> {
+        use futures_core::Stream;
+        loop {
+            if self.ended {
+                return None;
+            }
+            let StreamConn::Async(a) = &self.conn else {
+                return Some(Err(Error::Config("next_async: the stream is not over a native connection on tokio".into())));
+            };
+            let item = match &mut self.src {
+                StreamSrc::Async(c) => std::future::poll_fn(|cx| c.as_mut().poll_next(cx)).await?.and_then(|c| c.to_json()),
+                StreamSrc::Lost => {
+                    let from = self.at.clone().unwrap_or_default();
+                    let p: Vec<&str> = self.paths.iter().map(String::as_str).collect();
+                    match a.n.changes_opened(&p, &from, self.buffer, crate::native::DEFAULT_CHANGE_BUFFER).await {
+                        Ok(c) => {
+                            self.src = StreamSrc::Async(Box::pin(c));
+                            continue;
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                _ => return Some(Err(Error::Config("next_async: the stream was not opened with stream_async".into()))),
+            };
+            match item {
+                Ok(v) => {
+                    self.took(&v);
+                    return Some(Change::from_json_in(&v, Some(&self.conn)));
+                }
+                Err(e) => match self.cut_off(e) {
+                    Ok(wait) => tokio::time::sleep(wait).await,
+                    Err(e) => return Some(Err(e)),
+                },
+            }
+        }
+    }
+
+    /// The next change as [`Iterator::next`] gives it, giving up (`None`) when `stop` says so
+    /// while the stream is silent: a thread that reads for a receiver that was dropped.
+    pub(crate) fn next_until(&mut self, stop: &dyn Fn() -> bool) -> Option<Result<Change<C>>> {
+        let item = self.next_value(stop)?;
+        Some(item.and_then(|v| Change::from_json_in(&v, Some(&self.conn))))
     }
 }
 
 impl<C: AnyModel> Iterator for ChangeStream<C> {
     type Item = Result<Change<C>>;
     fn next(&mut self) -> Option<Result<Change<C>>> {
-        self.inner.next().map(|c| c.and_then(|c| c.to_json()).and_then(|v| Change::from_json_in(&v, Some(&self.conn))))
+        self.next_until(&|| false)
     }
 }
 
@@ -4726,12 +5890,20 @@ impl UntypedList<'_> {
     async fn run(self) -> Result<Page<Node>> {
         let v = self.db.conn.read(&self.p, &self.params, true).await?;
         let nodes = v["nodes"].as_array().map(|a| a.iter().map(Node::from_json).collect()).unwrap_or_default();
-        Ok(Page { nodes, next: v["next"].as_str().map(String::from), version: version_of(&v)? })
+        Ok(Page { nodes, next: v["next"].as_str().map(String::from), version: version_of(&v)?, one_state: true })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_pause_before_a_further_run_is_drawn_up_to_an_end_that_doubles_up_to_200_ms() {
+        for (k, end) in [(1, 20), (2, 40), (3, 80), (4, 160), (5, 200), (1000, 200)] {
+            let drawn: Vec<u128> = (0..20_000).map(|_| super::rerun_pause(k).as_millis()).collect();
+            assert_eq!((drawn.iter().min(), drawn.iter().max()), (Some(&1), Some(&end)), "run {k}");
+        }
+    }
+
     // OliviaDB/oliviadb#344: a reference is built from a typed path, which encodes the key parts
     // (spec/path-keys.md: `%20` for a space, `%2C` for `,`), so the reference equals the one read
     // back from the server and needs no encoding by the caller.
@@ -4802,6 +5974,40 @@ mod tests {
         assert_eq!(big.cmp(&big), std::cmp::Ordering::Equal);
         assert!(Decimal::new(i128::MIN, 0) < Decimal::new(i128::MAX, 38));
     }
+    // Scenario "chars" (OliviaDB/oliviadb#647; spec schema.md 4.17, sdk-dsl.md 1): a `chars` limit counts Unicode
+    // scalar values, so the same texts pass and fail in every SDK.
+    #[test]
+    fn a_chars_limit_counts_scalar_values_and_a_plain_one_bytes() {
+        use super::{check_limits, compatible};
+        use serde_json::{json, Map};
+        let run = |limit: &str, v: &str| {
+            let mut m = Map::new();
+            m.insert("nick".into(), json!(v));
+            check_limits(&[("nick", limit)], &m)
+        };
+        let smile = "\u{1F600}"; // 1 character, 2 UTF-16 units, 4 bytes
+        let e = "e\u{301}"; // 2 characters (a combining mark), 3 bytes
+        let thumb = "\u{1F44D}\u{1F3FD}"; // 2 characters, 4 UTF-16 units, 8 bytes
+        for limit in ["string(4 chars)", "string(4 chars,ebcdic(37))"] {
+            for ok in [smile.repeat(4), e.repeat(2), thumb.repeat(2), "abcd".to_string()] {
+                assert!(run(limit, &ok).is_ok(), "{ok}");
+            }
+            for bad in [smile.repeat(5), e.repeat(2) + "e", "abcde".to_string()] {
+                let x = run(limit, &bad).unwrap_err();
+                assert_eq!((x.status(), x.field()), (Some(422), Some("nick")), "{bad}");
+                assert!(matches!(&x, crate::error::Error::Api(p) if p.members.as_ref().and_then(|m| m.limit) == Some(4)), "{x:?}");
+            }
+        }
+        assert!(run("string(4)", smile).is_ok() && run("string(4,ebcdic(37))", "abcd").is_ok());
+        assert!(run("string(4)", &format!("{smile}a")).is_err() && run("string(4,ebcdic(37))", "abcde").is_err());
+        // a widening to characters reads older nodes, and code a version behind reads newer ones
+        assert!(compatible("string(4)", "string(4 chars)") && compatible("string(4)", "string(9 chars)"));
+        assert!(compatible("string(4 chars)", "string(4)") && compatible("string(4 chars)", "string(9 chars)"));
+        assert!(compatible("string(4,ebcdic(37))", "string(4 chars,ebcdic(37))"));
+        assert!(!compatible("string(8)", "string(4 chars)") && !compatible("string(4)", "string(8)"));
+        assert!(!compatible("string(4)", "string(4 chars,ebcdic(37))"));
+    }
+
     // OliviaDB/oliviadb#120. The server's codec enforces these on a write (`string(n)` in UTF-8
     // bytes, `decimal(p,s)`: fraction digits then total digits, an integer's range, `bytes(n)`:
     // exactly n bytes); expected values follow from the descriptors' definitions.
@@ -4987,6 +6193,24 @@ mod tests {
         assert!(b.next_tx().is_none());
     }
 
+    // OliviaDB/oliviadb#1122: the server limits a request body to 1 MiB (413 `body-too-large`,
+    // nothing applied). 20 nodes of 90 KB are 1.8 MB: halved, all are stored.
+    #[test]
+    fn a_chunk_above_the_request_size_limit_is_halved_after_a_413() {
+        let paths = ["R/a"; 20];
+        let by_root = std::sync::atomic::AtomicBool::new(false);
+        let mut b = RootBatch::new(&paths, 0..20, &by_root, true);
+        let mut sent = vec![];
+        while let Some(r) = b.next_tx() {
+            sent.push(r.len());
+            let too_large = Problem { kind: "https://olivia-db.com/problems/body-too-large".into(), status: 413, ..Default::default() };
+            let res = if r.len() * 90_000 > 1 << 20 { Err(Error::Api(too_large)) } else { Ok(()) };
+            b.done(r, res, &by_root);
+        }
+        assert_eq!(sent, [20, 10, 10]);
+        assert!(b.out.iter().all(|(_, r)| matches!(r, Some(Ok(())))));
+    }
+
     #[test]
     fn a_403_of_one_root_is_a_failure_and_stops_the_rest_in_order() {
         let paths = ["Shelf/a", "Shelf/b", "Shelf/c"];
@@ -5043,6 +6267,30 @@ mod tests {
         assert!(c.erased && c.op == Op::Delete && c.before.is_none() && c.after.is_none());
         let plain = json!({"key": "k1", "position": "agg_7", "path": "Customer/C1", "type": "Customer", "op": "delete", "version": 7});
         assert!(!Change::<M>::from_json(&plain).unwrap().erased);
+    }
+
+    /// spec/sdk-dsl.md 1: a name under another number is read only when the server has the model's
+    /// layout; else the two were numbered in two places.
+    #[test]
+    fn a_name_numbered_elsewhere_is_refused_unless_the_server_has_the_models_layout() {
+        struct Server(bool);
+        impl LayoutSource for Server {
+            fn layout_fields(&self, id: &str) -> Result<Option<crate::native::LayoutFields>> {
+                let f = |a: &[(u32, &str)]| std::sync::Arc::new(a.iter().map(|(n, x)| (*n, x.to_string(), "string(8)".to_string())).collect::<Vec<_>>());
+                Ok(match id {
+                    "sha256:server" => Some(f(&[(1, "memo"), (2, "name")])),
+                    "sha256:model" if self.0 => Some(f(&[(5, "memo")])),
+                    _ => None,
+                })
+            }
+        }
+        let v = json!({"type": "A", "path": "A/1", "layout": "sha256:server", "fields": {"memo": "m", "name": "n"}});
+        let model = [(1, "name", "string(8)"), (2, "memo", "string(8)")];
+        let e = Raw { v: &v, layouts: Some(&Server(false)) }.adapt("A", "sha256:model", &model).unwrap_err().to_string();
+        assert!(e.contains("A.name") && e.contains("field 1") && e.contains("field 2"), "{e}");
+        // Code generated after `memo` was removed and added again reads an older node.
+        let a = Raw { v: &v, layouts: Some(&Server(true)) }.adapt("A", "sha256:model", &[(5, "memo", "string(8)")]).unwrap().unwrap();
+        assert!(a["fields"]["memo"].is_string());
     }
 
     #[test]

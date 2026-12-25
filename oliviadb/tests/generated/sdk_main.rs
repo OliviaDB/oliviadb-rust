@@ -108,6 +108,16 @@ fn main() {
         })
         .unwrap();
     let n = w.value(seq.as_ref().unwrap()).unwrap().as_i64().unwrap();
+    // #262: the field as its generated handle, sent as the same operation.
+    let mut again = None;
+    let w = db
+        .txn(|t| {
+            again = Some(t.update_as(Shelf::key(&id), ShelfPatch::new().add_count(1), "s", ShelfFields::count())?);
+            t.update_as(Shelf::key(&id), ShelfPatch::new().add_count(-1), "back", ShelfFields::count())?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(w.value(again.as_ref().unwrap()).unwrap().as_i64(), Some(n + 1));
     assert_eq!(n, 4);
     assert_eq!(db.get(Shelf::key(&id).entry(n)).send().unwrap().memo, "posted");
 
@@ -204,12 +214,12 @@ fn main() {
     let cents: Vec<i128> = all_books.iter().map(|b| b.price.unscaled).collect();
     assert!(all_books.iter().all(|b| b.price.scale == 2) && cents.len() >= 3);
     let bk = || db.list(Shelf::key(&id).books());
-    assert_eq!(bk().sum(BookFields::price()).unwrap(), Some(Decimal::new(cents.iter().sum(), 2)));
-    assert_eq!(bk().min(BookFields::price()).unwrap(), Some(Decimal::new(*cents.iter().min().unwrap(), 2)));
-    assert_eq!(bk().max(BookFields::price()).unwrap(), Some(Decimal::new(*cents.iter().max().unwrap(), 2)));
+    assert_eq!(bk().sum(BookFields::price()).unwrap(), Some(Decimal::checked_new(cents.iter().sum(), 2).unwrap()));
+    assert_eq!(bk().min(BookFields::price()).unwrap(), Some(Decimal::checked_new(*cents.iter().min().unwrap(), 2).unwrap()));
+    assert_eq!(bk().max(BookFields::price()).unwrap(), Some(Decimal::checked_new(*cents.iter().max().unwrap(), 2).unwrap()));
     // One node examined per request: every page is one request, and the total is the same.
-    assert_eq!(bk().limit(1).sum(BookFields::price()).unwrap(), Some(Decimal::new(cents.iter().sum(), 2)));
-    assert_eq!(bk().limit(1).max(BookFields::price()).unwrap(), Some(Decimal::new(*cents.iter().max().unwrap(), 2)));
+    assert_eq!(bk().limit(1).sum(BookFields::price()).unwrap(), Some(Decimal::checked_new(cents.iter().sum(), 2).unwrap()));
+    assert_eq!(bk().limit(1).max(BookFields::price()).unwrap(), Some(Decimal::checked_new(*cents.iter().max().unwrap(), 2).unwrap()));
     let titles: Vec<String> = all_books.iter().map(|b| b.title.clone()).collect();
     assert_eq!(bk().min(BookFields::title()).unwrap(), titles.iter().min().cloned());
     assert_eq!(bk().max(BookFields::title()).unwrap(), titles.iter().max().cloned());

@@ -265,8 +265,8 @@ impl Client {
         self.call(Req::get(path))
     }
 
-    /// Erase a data subject of an aggregate (crypto-shredding; admin profile). It needs the
-    /// confirmation of another principal with the admin profile: the first call (`request_state`
+    /// Erase a data subject of an aggregate (crypto-shredding; admin scope). It needs the
+    /// confirmation of another principal with the admin scope: the first call (`request_state`
     /// `None`) answers `{"input_required": {...the confirmation URL...}, "request_state": ...}`;
     /// after that principal confirmed, call again with the `request_state`.
     pub fn agg_erase_subject(&self, aggregate: &str, subject: &str, request_state: Option<&str>) -> Result<Value> {
@@ -330,7 +330,7 @@ impl Client {
         self.call(Req::post(&format!("/v1/proposals/{}/withdraw", enc(id)), &json!({"reason": reason.unwrap_or("")}), false))
     }
 
-    /// The operator reports (`stats` or `check`; admin profile).
+    /// The operator reports (`stats` or `check`; admin scope).
     pub fn admin_report(&self, which: &str) -> Result<Value> {
         if which != "stats" && which != "check" {
             return Err(Error::Config(format!("{which}: the reports are stats and check")));

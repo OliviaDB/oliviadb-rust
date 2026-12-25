@@ -39,7 +39,10 @@ fn connect(addr: &str, key: &str, ca: Option<String>) -> oliviadb::Result<Native
 
 #[test]
 fn tls_handshake_checks_the_chain_and_the_name() {
-    let Some(addr) = env("OLIVIADB_NATIVE_ADDR") else { return };
+    let Some(addr) = env("OLIVIADB_NATIVE_ADDR") else {
+        assert!(env("OLIVIADB_REQUIRE_SERVER").as_deref() != Some("1"), "OLIVIADB_REQUIRE_SERVER=1 but OLIVIADB_NATIVE_ADDR is not set");
+        return;
+    };
     if env("OLIVIADB_NATIVE_TLS").as_deref() != Some("1") {
         assert!(env("OLIVIADB_REQUIRE_SERVER").as_deref() != Some("1"), "OLIVIADB_REQUIRE_SERVER=1 but the native protocol is not TLS");
         eprintln!("the native protocol is not TLS here: the TLS tests are NOT run");

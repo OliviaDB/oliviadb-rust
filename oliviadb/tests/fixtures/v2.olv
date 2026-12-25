@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: Apache-2.0
+// The schema of tests/v2_live.rs; the same in every SDK.
+schema sdk version 1
+
+aggregate Shelf {
+  key id: string(16)
+  1 label: string(40)
+  2 count: int32
+  3 opened: date optional
+  4 nick: string(4 chars) optional
+
+  child Mark [id: string(16)] unique {
+    label: string(40)
+  }
+}
+
+index shelf_by_label on Shelf(label)
+index shelf_text vector on Shelf(label) using lexical
+
+profile sdk for service "sdk-agent" {
+  consistency strong, as_of allowed
+  idempotency keep 1h
+  txn scope cross max 4 records
+
+  get    Shelf/{id}/**
+  list   Shelf limit 100
+  insert Shelf
+  insert Shelf/{id}/Mark
+  update Shelf/{id} fields(label, count)
+  delete Shelf/{id}
+  watch  Shelf/**
+  lookup shelf_by_label -> Shelf
+  search Shelf by text budget 2000 tokens
+}

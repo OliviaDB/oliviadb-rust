@@ -3,6 +3,7 @@
 
 use crate::num::Version;
 use serde::Deserialize;
+use serde_json::Value;
 use std::fmt;
 
 /// A member that is text, or nothing when it is of another type: a member of an unexpected shape
@@ -90,6 +91,9 @@ pub struct Members {
     /// The node the problem is about.
     #[serde(default, deserialize_with = "lenient_text")]
     pub path: Option<String>,
+    /// The handle of the write the problem is about.
+    #[serde(default, deserialize_with = "lenient_text")]
+    pub txn_id: Option<String>,
     /// What the problem is, in a word, where its status says too little (`node-missing`,
     /// `parent-missing`, `exists`, `unique-index`, `referenced`, `alias`, `changed`).
     #[serde(default, deserialize_with = "lenient_text")]
@@ -106,9 +110,53 @@ pub struct Members {
     /// The version an `if_version` guard named (`reason` `changed`).
     #[serde(default, deserialize_with = "lenient_scalar")]
     pub since: Option<String>,
+    /// The position of a change stream the problem is about (`stream-paused`: where to resume;
+    /// `position-expired`: the one refused).
+    #[serde(default, deserialize_with = "lenient_text")]
+    pub position: Option<String>,
+    /// The oldest position the server accepts (`position-expired`; spec `native-protocol.md` 4).
+    #[serde(default, deserialize_with = "lenient_text")]
+    pub oldest_position: Option<String>,
     /// `node` or `aggregate`: what the version guard covered.
     #[serde(default, deserialize_with = "lenient_text")]
     pub scope: Option<String>,
+    /// The condition of the request that did not hold, filled by the version 2 handle
+    /// ([`Error::failed`]).
+    #[serde(skip)]
+    pub failed: Option<Value>,
+    /// The refused condition is one the schema declares (asked for with `require`).
+    #[serde(default)]
+    pub declared: Value,
+    /// Every `exists` and `unique-index` conflict of the transaction.
+    #[serde(default)]
+    pub conflicts: Value,
+    /// The revision a state write named (409, version conflict).
+    #[serde(default, deserialize_with = "lenient_number")]
+    pub expected_revision: Option<u64>,
+    /// The revision the document has (409, version conflict of a state write).
+    #[serde(default, deserialize_with = "lenient_number")]
+    pub actual_revision: Option<u64>,
+}
+
+/// One conflict of a refused transaction ([`Problem::conflicts`]; spec `native-protocol.md` 4.11).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub struct Conflict {
+    /// The place of the operation in the transaction.
+    #[serde(default, deserialize_with = "lenient_number")]
+    pub op_index: Option<u64>,
+    /// `exists` or `unique-index`.
+    #[serde(default, deserialize_with = "lenient_text")]
+    pub reason: Option<String>,
+    /// The node the operation writes.
+    #[serde(default, deserialize_with = "lenient_text")]
+    pub path: Option<String>,
+    /// The node that holds the key.
+    #[serde(default, deserialize_with = "lenient_text")]
+    pub existing: Option<String>,
+    /// The unique index, for `unique-index`.
+    #[serde(default, deserialize_with = "lenient_text")]
+    pub index: Option<String>,
 }
 
 /// Why a write was refused, by the problem's type and `reason` (OliviaDB/oliviadb#326). Match on it
@@ -130,8 +178,9 @@ pub enum Refusal<'a> {
     Gone,
     /// 409, reason `exists`: a node with this key is there already.
     Exists { existing: Option<&'a str>, op_index: Option<u64>, path: Option<&'a str> },
-    /// 409, reason `unique-index`: a unique index holds the key.
-    Unique { index: Option<&'a str>, existing: Option<&'a str>, op_index: Option<u64> },
+    /// 409, reason `unique-index`: a unique index holds the key; `path` is the node written, `existing`
+    /// the node that holds the key (spec native-protocol.md 4.11).
+    Unique { index: Option<&'a str>, existing: Option<&'a str>, op_index: Option<u64>, path: Option<&'a str> },
     /// 409, reason `referenced`: a reference blocks the delete.
     Referenced { target: Option<&'a str>, op_index: Option<u64> },
     /// 409 `idempotency-conflict`: the key was used with another request.
@@ -154,8 +203,12 @@ pub enum ErrorKind {
     Conflict,
     /// 412: the node changed since the version the write named (`expected_version`).
     PreconditionFailed,
+    /// 401: the credential does not authenticate. Sending it again fails again.
+    Unauthenticated,
     /// 403: no grant covers the request.
     Forbidden,
+    /// 413: the request or the transaction is larger than allowed; nothing was written.
+    TooLarge,
     /// 400 or 422: the request is not valid.
     InvalidRequest,
     /// 429 or 503: the request was not done; sending it again, later or to another node, is safe.
@@ -200,6 +253,16 @@ impl Problem {
     /// The limit that was exceeded (a listing above the grant's `limit`).
     pub fn limit(&self) -> Option<u64> {
         self.member(|m| m.limit)
+    }
+
+    /// On a version conflict of a state write: the revision the write named.
+    pub fn expected_revision(&self) -> Option<u64> {
+        self.member(|m| m.expected_revision)
+    }
+
+    /// On a version conflict of a state write: the revision the document has.
+    pub fn actual_revision(&self) -> Option<u64> {
+        self.member(|m| m.actual_revision)
     }
 
     /// The field a validation failure is about.
@@ -253,6 +316,19 @@ impl Problem {
         self.members.as_deref().and_then(|m| m.scope.as_deref())
     }
 
+    /// Every `exists` and `unique-index` conflict of the refused transaction, in the order of its
+    /// operations, at most 32; empty when the server does not send them (capability
+    /// `errors.conflicts`). The problem's own `index` and `existing` are those of the first.
+    pub fn conflicts(&self) -> Vec<Conflict> {
+        let list = self.members.as_deref().and_then(|m| m.conflicts.as_array());
+        list.map_or_else(Vec::new, |l| l.iter().filter_map(|c| serde_json::from_value(c.clone()).ok()).collect())
+    }
+
+    /// Whether the condition that did not hold is one the schema declares (asked for with `require`).
+    pub fn declared(&self) -> bool {
+        self.members.as_deref().is_some_and(|m| m.declared == Value::Bool(true))
+    }
+
     /// Why the write was refused, when the status, type and `reason` say it ([`Refusal`]).
     pub fn refusal(&self) -> Option<Refusal<'_>> {
         let (op_index, path) = (self.member(|m| m.op_index), self.path());
@@ -265,7 +341,7 @@ impl Problem {
             (410, _, _) => Refusal::Gone,
             (409, "idempotency-conflict", _) => Refusal::IdempotencyConflict,
             (409, _, Some("exists")) => Refusal::Exists { existing: self.existing(), op_index, path },
-            (409, _, Some("unique-index")) => Refusal::Unique { index: self.index(), existing: self.existing(), op_index },
+            (409, _, Some("unique-index")) => Refusal::Unique { index: self.index(), existing: self.existing(), op_index, path },
             (409, _, Some("referenced")) => Refusal::Referenced { target: self.target(), op_index },
             (404, _, _) => Refusal::NotFound { reason, op_index, path },
             (403, _, _) => Refusal::Forbidden { grant: self.grant() },
@@ -283,7 +359,9 @@ impl Problem {
             404 => ErrorKind::NotFound,
             409 => ErrorKind::Conflict,
             412 => ErrorKind::PreconditionFailed,
+            401 => ErrorKind::Unauthenticated,
             403 => ErrorKind::Forbidden,
+            413 => ErrorKind::TooLarge,
             400 | 422 => ErrorKind::InvalidRequest,
             429 | 503 => ErrorKind::Unavailable,
             _ => ErrorKind::Other,
@@ -308,22 +386,36 @@ impl Problem {
 #[derive(Debug)]
 pub struct Cause {
     text: String,
+    txn_id: Option<String>,
     io: Option<std::io::Error>,
 }
 
 impl Cause {
     /// An I/O failure, with `context` in front of its text (`"host:port"`, `"TLS handshake"`).
     pub fn io_in(context: impl fmt::Display, e: std::io::Error) -> Cause {
-        Cause { text: format!("{context}: {e}"), io: Some(e) }
+        Cause { text: format!("{context}: {e}"), io: Some(e), txn_id: None }
     }
-    fn untrusted_certificate(&self) -> bool {
+    /// A failure of the connection that the same request would meet again (spec
+    /// `transport-errors.md`): a certificate, or a peer that does not speak TLS (or does, to a
+    /// plain connection).
+    pub(crate) fn final_failure(&self) -> bool {
+        let inner = self.io.as_ref().and_then(|e| e.get_ref());
         #[cfg(feature = "tls")]
-        {
-            let tls = self.io.as_ref().and_then(|e| e.get_ref()).and_then(|e| e.downcast_ref::<rustls::Error>());
-            matches!(tls, Some(rustls::Error::InvalidCertificate(_)))
-        }
+        let tls = {
+            use rustls::Error as T;
+            matches!(
+                inner.and_then(|e| e.downcast_ref::<T>()),
+                Some(T::InvalidCertificate(_) | T::InvalidMessage(_) | T::PeerIncompatible(_) | T::NoApplicationProtocol)
+            )
+        };
         #[cfg(not(feature = "tls"))]
-        false
+        let tls = false;
+        tls || inner.is_some_and(|e| e.is::<TlsAlert>())
+    }
+    /// More text after the failure's own.
+    #[cfg(feature = "tls")]
+    pub(crate) fn append(&mut self, more: &str) {
+        self.text.push_str(more);
     }
     /// The `std::io::Error` behind this failure, when it was one.
     pub fn io_error(&self) -> Option<&std::io::Error> {
@@ -354,21 +446,33 @@ impl std::error::Error for Cause {
 
 impl From<String> for Cause {
     fn from(text: String) -> Cause {
-        Cause { text, io: None }
+        Cause { text, io: None, txn_id: None }
     }
 }
 
 impl From<&str> for Cause {
     fn from(text: &str) -> Cause {
-        Cause { text: text.into(), io: None }
+        Cause { text: text.into(), io: None, txn_id: None }
     }
 }
 
 impl From<std::io::Error> for Cause {
     fn from(e: std::io::Error) -> Cause {
-        Cause { text: e.to_string(), io: Some(e) }
+        Cause { text: e.to_string(), io: Some(e), txn_id: None }
     }
 }
+
+/// The peer of a plain connection answered with a TLS alert.
+#[derive(Debug)]
+pub(crate) struct TlsAlert;
+
+impl fmt::Display for TlsAlert {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the peer answered with a TLS alert (is this a TLS port? use connect_tls)")
+    }
+}
+
+impl std::error::Error for TlsAlert {}
 
 /// Everything a call can fail with. New variants are not a breaking change (`#[non_exhaustive]`):
 /// match with a `_` arm, or on [`Error::kind`].
@@ -394,9 +498,57 @@ pub enum Error {
     /// A node written with a layout that conflicts with the generated code's (`dsl`): another type
     /// under the same field number, or a layout the connection cannot describe.
     SchemaMismatch(String),
+    /// The server is older than the call needs; nothing was written.
+    NotSupported(String),
+}
+
+/// A change stream's position is older than the changes the server keeps (spec `sdk-dsl.md` 8):
+/// the changes after it are gone, so read the current data again and open a new stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PositionExpired<'a> {
+    /// The position that was refused.
+    pub position: Option<&'a str>,
+    /// The oldest one the server accepts (`None` from a server older than 0.7).
+    pub oldest_position: Option<&'a str>,
 }
 
 impl Error {
+    /// This error as [`PositionExpired`], the named error of a change stream that fell behind
+    /// the history the server keeps.
+    pub fn position_expired(&self) -> Option<PositionExpired<'_>> {
+        match self {
+            Error::Api(p) if p.status == 410 => {
+                let m = p.members.as_deref()?;
+                (m.reason.as_deref() == Some("position-expired"))
+                    .then_some(PositionExpired { position: m.position.as_deref(), oldest_position: m.oldest_position.as_deref() })
+            }
+            _ => None,
+        }
+    }
+
+    /// The transaction handle of a write whose outcome is unknown (capability `txn.id`):
+    /// `outcome(txn_id)` says what became of it.
+    pub fn txn_id(&self) -> Option<&str> {
+        match self {
+            Error::Io(c) => c.txn_id.as_deref(),
+            Error::Api(p) => p.members.as_deref()?.txn_id.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// This error with the handle of the write, when its outcome is unknown.
+    pub(crate) fn carrying(mut self, handle: Option<&str>) -> Error {
+        let Some(h) = handle else { return self };
+        match &mut self {
+            Error::Io(c) => c.txn_id = Some(h.to_string()),
+            Error::Api(p) if p.error_kind() == ErrorKind::OutcomeUnknown => {
+                p.members.get_or_insert_with(Default::default).txn_id = Some(h.to_string());
+            }
+            _ => {}
+        }
+        self
+    }
+
     /// A failure to connect (nothing was sent).
     pub fn connect(c: impl Into<Cause>) -> Error {
         Error::Connect(c.into())
@@ -437,6 +589,7 @@ impl Error {
         match self {
             Error::Api(p) => p.error_kind(),
             Error::Connect(_) | Error::Closed => ErrorKind::Unavailable,
+            Error::NotSupported(_) => ErrorKind::InvalidRequest,
             Error::Io(_) => ErrorKind::OutcomeUnknown,
             _ => ErrorKind::Other,
         }
@@ -461,6 +614,13 @@ impl Error {
     /// refusals of [`Refusal`] and for a failure that is not an answer.
     pub fn refusal(&self) -> Option<Refusal<'_>> {
         self.problem().and_then(|p| p.refusal())
+    }
+
+    /// Whether this is the 412 of a version 2 write whose condition `c` did not hold: `c` is matched
+    /// by what it says, so the application keeps a condition as a value and writes no name
+    /// (OliviaDB/oliviadb#321). `false` for any other error.
+    pub fn failed(&self, c: &crate::v2::db::Condition) -> bool {
+        self.problem().and_then(|p| p.members.as_deref()).is_some_and(|m| m.failed.as_ref() == Some(&c.wire()))
     }
 
     /// The index the problem names (`Problem::index`).
@@ -509,9 +669,9 @@ impl Error {
     pub fn retryable(&self) -> bool {
         match self {
             Error::Api(p) => p.retryable,
-            Error::Connect(c) => !c.untrusted_certificate(),
+            Error::Connect(c) => !c.final_failure(),
             Error::Closed => true,
-            Error::Io(_) | Error::Decode(_) | Error::Config(_) | Error::SchemaMismatch(_) => false,
+            Error::Io(_) | Error::Decode(_) | Error::Config(_) | Error::SchemaMismatch(_) | Error::NotSupported(_) => false,
         }
     }
 
@@ -535,6 +695,7 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "connection failed after sending: {e}"),
             Error::Decode(e) => write!(f, "decode: {e}"),
             Error::Config(e) => write!(f, "configuration: {e}"),
+            Error::NotSupported(e) => write!(f, "not supported by this server: {e}"),
             Error::SchemaMismatch(e) => write!(f, "schema mismatch: {e}"),
         }
     }

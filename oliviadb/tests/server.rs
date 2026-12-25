@@ -168,7 +168,7 @@ fn errors_are_problem_documents() {
     let e = client_with("wrong-key").recall(&Recall { query: "x".into(), budget: Some(100), ..Default::default() }).unwrap_err();
     assert_eq!((e.status(), e.retryable()), (Some(401), false));
     let admin = client_with(&env("OLIVIADB_ADMIN_KEY").unwrap());
-    // A key without the admin profile is refused an admin route.
+    // A key without the admin scope is refused an admin route.
     if env("OLIVIADB_API_KEY") != env("OLIVIADB_ADMIN_KEY") {
         assert_eq!(client().unwrap().export_subject("Ann").unwrap_err().status(), Some(403));
     }
