@@ -24,6 +24,16 @@ and [upgrading to 0.7.1](https://docs.olivia-db.com/latest/upgrade-0.7.1/).
 
 ### Fixed
 
+- A native request that waited to be sent (the server's `max_streams` requests in flight, for
+  example held by change streams, or another request still being written) waited without limit or
+  past the connection's timeout. It now fails with `Error::Connect` ("timed out before the request was
+  sent") when the timeout passes. A write already on the wire is still bounded by the connection's
+  write limit.
+- A write that the server committed is no longer reported as failed when the returned node cannot be
+  read (an enum value the struct does not have, a value that does not fit): `save`, `save_by_field`
+  and the other saves returned the decode error, and a caller who repeated made the change twice. They
+  return the receipt; `Receipt::value` returns the error, which says that the change is committed and
+  must not be repeated, also for a receipt of `txn_result`. The value that was saved is stale.
 - The blocking `Client` keeps up to 128 idle connections per node (ureq's default kept 3): with more
   than 3 concurrent callers it closed and opened connections in normal operation (hundreds for
   2,000 requests), and a busy program could use up its local ports.

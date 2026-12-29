@@ -1339,6 +1339,26 @@ impl Inner {
     }
 }
 
+/// The mutex, waiting until `until` (`None`: without limit); `None` when it was still held then.
+fn lock_until<T>(m: &std::sync::Mutex<T>, until: Option<Instant>) -> Option<std::sync::MutexGuard<'_, T>> {
+    let Some(until) = until else {
+        return Some(m.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    };
+    loop {
+        match m.try_lock() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if Instant::now() < until => std::thread::sleep(Duration::from_millis(1)),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        }
+    }
+}
+
+/// A request whose time was up before it could be sent: nothing was applied.
+fn not_sent_in_time(at: &str, why: &str) -> Error {
+    Error::connect(format!("{at}: timed out before the request was sent: {why}"))
+}
+
 /// Writes one frame. Any error, whatever its kind and however many bytes went out (none
 /// included), ends the connection: part of the frame may have reached the peer, and on a stream
 /// socket whose write timed out the peer's state is unknown, so the next frame could follow a
@@ -2482,14 +2502,15 @@ impl Native {
         matches!(route, 0x04 | 0x05) && params.iter().any(|(k, _)| *k == "idempotency-key")
     }
 
-    fn send(h: &Arc<Handle>, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<(u32, Receiver<Received>)> {
-        Native::send_bounded(h, route, path, params, body, None).map(|(s, rx, _)| (s, rx))
+    fn send(h: &Arc<Handle>, timeout_ms: u64, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<(u32, Receiver<Received>)> {
+        Native::send_bounded(h, timeout_ms, route, path, params, body, None).map(|(s, rx, _)| (s, rx))
     }
 
     /// As [`Native::send`]; with `bound` the stream's queue holds at most that many frames
     /// (the counter of the frames queued is returned for the reader to count off).
     fn send_bounded(
         h: &Arc<Handle>,
+        timeout_ms: u64,
         route: u8,
         path: &str,
         params: &[(&str, &str)],
@@ -2513,12 +2534,23 @@ impl Native {
         let (tx, rx) = channel();
         let queued = Arc::new(AtomicUsize::new(0));
         let tx = Tx { tx, bound: bound.map(|cap| (queued.clone(), cap)) };
+        // The connection's timeout also covers the wait to be sent.
+        let until = (timeout_ms != 0).then(|| Instant::now() + Duration::from_millis(timeout_ms));
         let s = {
             let mut st = h.inner.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             // At most `max_streams` requests in flight: wait for a slot (the wait ends with the
-            // connection) rather than have the server answer 429.
+            // connection, or with the timeout) rather than have the server answer 429.
             while st.closed.is_none() && st.open.len() >= h.inner.max_streams {
-                st = h.inner.slots.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
+                st = match until {
+                    None => h.inner.slots.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner),
+                    Some(t) => {
+                        let left = t.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            return Err(not_sent_in_time(&h.inner.at, "the server's max_streams requests are in flight"));
+                        }
+                        h.inner.slots.wait_timeout(st, left).unwrap_or_else(std::sync::PoisonError::into_inner).0
+                    }
+                };
             }
             if let Some(why) = &st.closed {
                 // The request never left: nothing was applied.
@@ -2529,7 +2561,10 @@ impl Native {
             s
         };
         let fr = frame(op::REQUEST, s, &b);
-        let mut out = h.inner.out.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(mut out) = lock_until(&h.inner.out, until) else {
+            h.inner.release(s);
+            return Err(not_sent_in_time(&h.inner.at, "another request is still being written"));
+        };
         if let Err(e) = write_or_end(&mut **out, &fr, &h.inner, s) {
             return Err(Error::io(e));
         }
@@ -2618,7 +2653,7 @@ impl Native {
 
     fn rows0(&self, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<Rows> {
         self.request(Native::mutating(route, params), Native::keyed(route, params), |h| {
-            let (s, rx) = Native::send(h, route, path, params, body)?;
+            let (s, rx) = Native::send(h, self.c.timeout_ms.load(Ordering::Relaxed), route, path, params, body)?;
             let mut rows = Rows { frames: vec![], version: None, next: None, base: String::new(), applied_through: None, tokens: None, cuts: BTreeMap::new() };
             let r = loop {
                 match self.wait(h, s, &rx) {
@@ -2675,7 +2710,7 @@ impl Native {
 
     fn json0(&self, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<(u16, Value)> {
         self.request(Native::mutating(route, params), Native::keyed(route, params), |h| {
-            let (s, rx) = Native::send(h, route, path, params, body)?;
+            let (s, rx) = Native::send(h, self.c.timeout_ms.load(Ordering::Relaxed), route, path, params, body)?;
             let r = match self.wait(h, s, &rx) {
                 Ok(Received::Frame(op::JSON, _, b, _)) => (|| {
                     let mut r = Rd::new(&b);
@@ -2842,7 +2877,10 @@ impl Native {
 
     /// Cancels a stream in flight (a change stream).
     fn cancel_on(h: &Arc<Handle>, stream: u32) {
-        let _ = h.inner.out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).write_all(&frame(op::CANCEL, 0, &stream.to_be_bytes()));
+        // A caller whose time is up does not wait behind a stalled write: CANCEL is best effort.
+        if let Some(mut out) = lock_until(&h.inner.out, Some(Instant::now() + Duration::from_millis(100))) {
+            let _ = out.write_all(&frame(op::CANCEL, 0, &stream.to_be_bytes()));
+        }
         h.inner.release(stream);
     }
 
@@ -2879,7 +2917,7 @@ impl Native {
             // With credit the server never sends more than the window: the bound then guards
             // against a server that does (STARTED, END and ERROR are queued too).
             let cap = if credit { window.saturating_add(8) } else { old_cap.max(1) };
-            let (s, rx, queued) = Native::send_bounded(h, 0x06, "", &params, b"", Some(cap))?;
+            let (s, rx, queued) = Native::send_bounded(h, self.c.timeout_ms.load(Ordering::Relaxed), 0x06, "", &params, b"", Some(cap))?;
             let grant = credit.then_some(Grant { window, taken: 0 });
             let mut c = Changes { conn: h.clone(), stream: s, rx, queued, start: None, grant };
             if h.inner.change_started {

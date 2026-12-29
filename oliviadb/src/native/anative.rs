@@ -715,14 +715,15 @@ impl AsyncNative {
         }
     }
 
-    async fn send(h: &Arc<AHandle>, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<Pending> {
-        AsyncNative::send_bounded(h, route, path, params, body, None).await.map(|(p, _)| p)
+    async fn send(h: &Arc<AHandle>, timeout_ms: u64, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<Pending> {
+        AsyncNative::send_bounded(h, timeout_ms, route, path, params, body, None).await.map(|(p, _)| p)
     }
 
     /// As [`AsyncNative::send`]; with `bound` the stream's queue holds at most that many frames
     /// (the counter of frames queued is returned for the reader to count off).
     async fn send_bounded(
         h: &Arc<AHandle>,
+        timeout_ms: u64,
         route: u8,
         path: &str,
         params: &[(&str, &str)],
@@ -743,7 +744,14 @@ impl AsyncNative {
         }
         // At most `max_streams` requests in flight: wait for a slot (the wait ends with the
         // connection) rather than have the server answer 429.
-        let slot = h.inner.slots.clone().acquire_owned().await.map_err(|_| {
+        let acquired = h.inner.slots.clone().acquire_owned();
+        let acquired = match timeout_ms {
+            0 => acquired.await,
+            ms => tokio::time::timeout(Duration::from_millis(ms), acquired).await.map_err(|_| {
+                Error::connect(format!("{}: timed out before the request was sent: the server's max_streams requests are in flight", h.inner.at))
+            })?,
+        };
+        let slot = acquired.map_err(|_| {
             let why = h.inner.lock().closed.clone().unwrap_or_default();
             Error::connect(format!("the connection is closed: {why}"))
         })?;
@@ -841,7 +849,7 @@ impl AsyncNative {
     async fn rows0(&self, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<Rows> {
         let ms = self.c.timeout_ms.load(Ordering::Relaxed);
         self.request(Native::mutating(route, params), Native::keyed(route, params), |h| async move {
-            let mut p = AsyncNative::send(&h, route, path, params, body).await?;
+            let mut p = AsyncNative::send(&h, self.c.timeout_ms.load(Ordering::Relaxed), route, path, params, body).await?;
             let mut rows = Rows { frames: vec![], version: None, next: None, base: String::new(), applied_through: None, tokens: None, cuts: BTreeMap::new() };
             loop {
                 match p.next(ms).await? {
@@ -890,7 +898,7 @@ impl AsyncNative {
     async fn json0(&self, route: u8, path: &str, params: &[(&str, &str)], body: &[u8]) -> Result<(u16, Value)> {
         let ms = self.c.timeout_ms.load(Ordering::Relaxed);
         self.request(Native::mutating(route, params), Native::keyed(route, params), |h| async move {
-            let mut p = AsyncNative::send(&h, route, path, params, body).await?;
+            let mut p = AsyncNative::send(&h, self.c.timeout_ms.load(Ordering::Relaxed), route, path, params, body).await?;
             let r = p.next(ms).await?;
             p.done = true;
             match r {
@@ -1038,7 +1046,7 @@ impl AsyncNative {
                     params.push(("credit", &n));
                 }
                 let cap = if credit { window.saturating_add(8) } else { old_cap.max(1) };
-                let (mut p, queued) = AsyncNative::send_bounded(&h, 0x06, "", &params, b"", Some(cap)).await?;
+                let (mut p, queued) = AsyncNative::send_bounded(&h, self.c.timeout_ms.load(Ordering::Relaxed), 0x06, "", &params, b"", Some(cap)).await?;
                 let grant = credit.then_some(Grant { window, taken: 0 });
                 let mut start = None;
                 if h.inner.change_started {

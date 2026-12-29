@@ -311,16 +311,37 @@ impl<T> Receipt<T> {
         Ok(self.filled()?.replayed)
     }
     /// The node as the write left it, read as `U`; none when the server did not return it whole.
+    ///
+    /// # Errors
+    ///
+    /// A returned node that cannot be read as `U` (an enum value it does not have, a value that does
+    /// not fit) is the error a read of the node gives ([`Error::Decode`] or
+    /// [`Error::SchemaMismatch`]), here and not at the commit: the change is committed and must not
+    /// be repeated, as the error's text says.
     pub fn value_as<U: Entity>(&self) -> Result<Option<Loaded<U>>> {
         let f = self.filled()?;
-        match &f.node {
-            Some(n) => {
-                let mut n = n.clone();
-                n["key"] = EntityDb::key_of::<U>(self.path())?;
-                self.db.build::<U>(self.path(), &n, None).map(Some)
-            }
-            None => Ok(None),
-        }
+        let Some(n) = &f.node else { return Ok(None) };
+        let read = || {
+            let mut n = n.clone();
+            n["key"] = EntityDb::key_of::<U>(self.path())?;
+            self.db.build::<U>(self.path(), &n, None)
+        };
+        read().map(Some).map_err(|e| match f.outcome {
+            Outcome::Unchanged => e,
+            _ => committed_unreadable(f.version, e),
+        })
+    }
+}
+
+/// The error of a committed write whose returned node cannot be read: it must not look like a
+/// failure of the write, which a caller would send again.
+fn committed_unreadable(version: Option<Version>, why: Error) -> Error {
+    let at = version.map(|v| format!(" at version {v}")).unwrap_or_default();
+    let text = |why: &str| format!("the change is committed{at} and must not be repeated; its returned value cannot be read: {why}");
+    match why {
+        Error::Decode(why) => Error::Decode(text(&why)),
+        Error::SchemaMismatch(why) => Error::SchemaMismatch(text(&why)),
+        other => Error::Decode(text(&other.to_string())),
     }
 }
 impl<T: Entity> Receipt<T> {
@@ -1230,8 +1251,9 @@ impl EntityDb {
         if receipt.outcome()? == Outcome::Unchanged {
             return Ok(receipt);
         }
-        // Refreshed in place when the server returned the node whole; stale otherwise.
-        if let Some(mut fresh) = receipt.value()? {
+        // Refreshed in place when the server returned the node whole and it can be read; stale
+        // otherwise. The write is committed: nothing here fails it ([`Receipt::value`] says why).
+        if let Ok(Some(mut fresh)) = receipt.value() {
             fresh.state.key = state.key;
             let old = std::mem::replace(&mut value.value, fresh.value);
             value.value.adopt(old);
