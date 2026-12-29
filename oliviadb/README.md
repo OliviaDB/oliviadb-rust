@@ -1,11 +1,13 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # oliviadb
 
-The Rust client of [OliviaDB](https://olivia-db.com/)'s network API: agent memory
-(remember, recall), agent state, native aggregates (reads, listings, transactions, lookups),
-change streams, with failover across the nodes of a high-availability pair; and the runtime of
-the typed clients `oliviadb schema client --lang rust` generates. Blocking, on `ureq` with
-rustls.
+The Rust client of [OliviaDB](https://olivia-db.com/), the next-generation database for the agentic
+enterprise, where business applications and AI agents operate on the same transactional data. Your own
+structs are business records, saved and read as a whole, changed in ACID transactions, queried, with history
+and change streams; the same server keeps memory and state for AI agents. It is also the runtime of the typed
+clients `oliviadb schema client --lang rust` generates, and speaks the native protocol
+(`oliviadb::native`). Failover across the nodes of a high-availability pair. Blocking, on `ureq` with rustls;
+async with a feature.
 
 ## Install
 
@@ -15,34 +17,164 @@ cargo add oliviadb
 
 ## Example
 
-A server from the core image (`docker run -d -p 8443:8443 -v oliviadb-data:/data
-ghcr.io/oliviadb/oliviadb`), its API key in `OLIVIADB_API_KEY` and its certificate in
-`oliviadb-ca.pem` (`docker cp <container>:/data/tls/server.pem oliviadb-ca.pem`):
+You write two structs and a program that saves an account, withdraws money in a transaction and is
+refused when the balance would go below zero. You need a current Rust toolchain and Docker.
+
+`Cargo.toml`:
+
+```toml
+[package]
+name = "bank"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+oliviadb = { version = "0.7.1" }
+```
+
+An aggregate is a root object with its key; a child belongs to one parent and is stored with it. `funds` is a
+condition the server checks on a write that asks for it. `#[olv(model)]` makes a struct the model. The
+profile says what the program may do.
+
+`src/lib.rs`:
 
 ```rust
-use oliviadb::Client;
-use oliviadb::memory::{Fact, Recall, Remember};
+use oliviadb::model::{Children, Decimal};
+use oliviadb::schema::{Profile, Schema};
 
-fn main() -> oliviadb::Result<()> {
-    let db = Client::builder(["https://localhost:8443"])
-        .api_key(&std::env::var("OLIVIADB_API_KEY").expect("OLIVIADB_API_KEY"))
-        .ca_file("oliviadb-ca.pem")?
-        .build()?;
-    db.remember(&Remember {
-        thread: "t1".into(),
-        step_id: "ann-1".into(),
-        text: "Ann works at Acme.".into(),
-        facts: vec![Fact { entity: "Ann".into(), attr: "employer".into(), value: "Acme".into() }],
-        ..Default::default()
+#[derive(oliviadb::Node, Debug)]
+#[olv(aggregate, model, condition(funds = "after balance >= 0"))]
+pub struct Account {
+    #[olv(key, ty = "string(12)")]
+    pub number: String,
+    #[olv(field, ty = "string(80)")]
+    pub owner: String,
+    #[olv(field, ty = "decimal(12,2)")]
+    pub balance: Decimal,
+    #[olv(children)]
+    pub postings: Children<Posting>,
+}
+
+#[derive(oliviadb::Node, Debug)]
+#[olv(child, parent = Account, unique, model)]
+pub struct Posting {
+    #[olv(key, ty = "string(36)")]
+    pub r#ref: String,
+    #[olv(field, ty = "decimal(12,2)")]
+    pub amount: Decimal,
+}
+
+pub fn schema() -> Schema {
+    let mut app = Profile::new("app").service("dev");
+    for line in [
+        "consistency strong",
+        "idempotency keep 1d",
+        "get Account/{id}/**",
+        "insert Account",
+        "update Account/{id}",
+        "insert Account/{id}/Posting",
+    ] {
+        app = app.line(line);
+    }
+    Schema::new("bank", 1).node::<Account>().node::<Posting>().profile(app)
+}
+```
+
+`src/bin/schema.rs`, which writes the schema file:
+
+```rust
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    std::process::exit(oliviadb::schema::cli::run(&bank::schema(), &args));
+}
+```
+
+`src/main.rs`:
+
+```rust
+use bank::{Account, Posting};
+use oliviadb::model::{Decimal, EntityDb, RefusalKind};
+use oliviadb::{Client, Error};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let url = std::env::var("OLIVIADB_URL").unwrap_or_else(|_| "https://localhost:8443".into());
+    let client = Client::builder([url]).api_key(&std::env::var("OLIVIADB_API_KEY")?).ca_file("server.pem")?.build()?;
+    let db = EntityDb::open(client, &bank::schema())?;
+
+    db.insert(&Account {
+        number: "A-1".into(),
+        owner: "Ann".into(),
+        balance: Decimal::parse("100.00")?,
+        postings: Default::default(),
     })?;
-    let pack = db.recall(&Recall { query: "Where does Ann work?".into(), budget: Some(300), ..Default::default() })?;
-    println!("{}", pack["text"].as_str().unwrap_or_default());
+    let account = db.reference::<Account>("A-1"); // an address: nothing is read yet
+    let accounts = db.repository::<Account>();
+
+    let mut loaded = accounts.get(&account)?;
+    loaded.owner = "Ann Baker".into();
+    db.save(&mut loaded)?; // refused if somebody else changed the account since it was read
+
+    let withdraw = |name: &str, amount: &str| -> Result<(), Box<dyn std::error::Error>> {
+        let change = Decimal::parse(&format!("-{amount}"))?;
+        db.run_txn(|tx| -> oliviadb::Result<()> {
+            tx.increment(&account, Account::BALANCE, change.clone())?;
+            tx.require(&account, Account::FUNDS)?;
+            tx.insert_under(&account, &Posting { r#ref: name.into(), amount: change.clone() })?;
+            Ok(())
+        })?;
+        Ok(())
+    };
+
+    withdraw("p-1", "30.00")?;
+    match withdraw("p-2", "500.00") {
+        Err(e) => match e.downcast_ref::<Error>() {
+            Some(Error::Refused(r)) if r.kind == RefusalKind::Condition => println!("refused: insufficient funds"),
+            _ => return Err(e),
+        },
+        Ok(()) => unreachable!("the balance would be below zero"),
+    }
+
+    let ann = accounts.get_with(&account, &[Account::POSTINGS])?;
+    let mut postings = Vec::new();
+    for p in ann.postings.iter()? {
+        let p = p?;
+        postings.push(format!("{} {}", p.r#ref, p.amount));
+    }
+    println!("{} {} {postings:?}", ann.owner, ann.balance);
     Ok(())
 }
 ```
 
-Requests are sent again only when that cannot apply them twice (the network API's
-`retryable`); `Error::outcome_unknown()` says a write may or may not be in.
+Write the schema from the structs, start a server that has it (with a new key for the principal `dev`), take
+the certificate it made and run the program. `docker rm -f oliviadb` removes the server with its data.
+
+```sh
+cargo run -q --bin schema -- --out schema.olv
+export OLIVIADB_API_KEY=$(openssl rand -hex 24)
+docker run -d --name oliviadb -p 127.0.0.1:8443:8443 \
+  -e OLIVIADB_API_KEY -e OLIVIADB_PRINCIPAL=dev -e OLIVIADB_DEMO=0 \
+  -e OLIVIADB_SCHEMA=/schema.olv -v "$PWD/schema.olv:/schema.olv:ro" \
+  ghcr.io/oliviadb/oliviadb:0.7.1
+until docker cp oliviadb:/data/tls/server.pem server.pem 2>/dev/null &&
+  curl -fs --cacert server.pem -o /dev/null https://localhost:8443/readyz; do sleep 0.5; done
+cargo run -q --bin bank
+```
+
+It prints:
+
+```text
+refused: insufficient funds
+Ann Baker 70.00 ["p-1 -30.00"]
+```
+
+[Ten minutes to a first object](https://docs.olivia-db.com/latest/sdk2/rust/start/) explains every step and
+shows the server without Docker (`oliviadb dev`).
+
+## Failures, retries and certificates
+
+Requests are sent again only when that cannot apply them twice (the server marks a refusal `retryable`);
+`Error::outcome_unknown()` says a write may or may not be in. Give `.ca_file(..)` the certificate of a server
+that signed its own.
 
 ## A token that expires
 
@@ -412,6 +544,33 @@ run and a write is safe to send again), for 10 s by default (`BUSY_RETRY`), paus
 `Error::op_index()` and `Error::reason()` (also on `Problem`) give the place of the refused operation in the
 transaction (`Option<usize>`; a single write is operation 0) and the server's stable word for why (`exists`,
 `unique-index`, `referenced`, `changed`, ...). Branch on them, not on `detail`; `Refusal` (above) is the typed form.
+
+## Memory and state for agents
+
+The same server and client keep what an agent learns, beside the business data. It needs no schema. Save this as
+`src/bin/memory.rs` in the project above and run it against the same server with `cargo run -q --bin memory`:
+
+```rust
+use oliviadb::Client;
+use oliviadb::memory::{Fact, Recall, Remember};
+
+fn main() -> oliviadb::Result<()> {
+    let db = Client::builder(["https://localhost:8443"])
+        .api_key(&std::env::var("OLIVIADB_API_KEY").expect("OLIVIADB_API_KEY"))
+        .ca_file("server.pem")?
+        .build()?;
+    db.remember(&Remember {
+        thread: "t1".into(),
+        step_id: "ann-1".into(),
+        text: "Ann works at Acme.".into(),
+        facts: vec![Fact { entity: "Ann".into(), attr: "employer".into(), value: "Acme".into() }],
+        ..Default::default()
+    })?;
+    let pack = db.recall(&Recall { query: "Where does Ann work?".into(), budget: Some(300), ..Default::default() })?;
+    println!("{}", pack["text"].as_str().unwrap_or_default());
+    Ok(())
+}
+```
 
 ## Links
 

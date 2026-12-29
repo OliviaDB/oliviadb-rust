@@ -20,26 +20,207 @@
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
-The Rust SDK of OliviaDB's network API, crate `oliviadb` (`oliviadb/`), and the runtime of
-the typed clients `oliviadb schema client --lang rust` generates. Apache-2.0 (`LICENSE`).
+[OliviaDB](https://olivia-db.com) is the next-generation database for the agentic enterprise, where business
+applications and AI agents operate on the same transactional data. This is its Rust client, crate
+`oliviadb` (`oliviadb/`): your own structs as business records, ACID transactions, queries, history and
+change streams, together with memory and state for AI agents. Apache-2.0 (`LICENSE`).
 The crate `oliviadb-dli` (`oliviadb-dli/`) makes DL/I calls on OliviaDB's DL/I library, which
 it loads at run time (see its [README](oliviadb-dli/README.md)).
+
+## Quick start
+
+You write two structs and a program that saves an account, withdraws money in a transaction and is
+refused when the balance would go below zero. You need a current Rust toolchain and Docker.
+
+`Cargo.toml`:
+
+```toml
+[package]
+name = "bank"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+oliviadb = { version = "0.7.1" }
+```
+
+An aggregate is a root object with its key; a child belongs to one parent and is stored with it. `funds` is a
+condition the server checks on a write that asks for it. `#[olv(model)]` makes a struct the model. The
+profile says what the program may do.
+
+`src/lib.rs`:
+
+```rust
+use oliviadb::model::{Children, Decimal};
+use oliviadb::schema::{Profile, Schema};
+
+#[derive(oliviadb::Node, Debug)]
+#[olv(aggregate, model, condition(funds = "after balance >= 0"))]
+pub struct Account {
+    #[olv(key, ty = "string(12)")]
+    pub number: String,
+    #[olv(field, ty = "string(80)")]
+    pub owner: String,
+    #[olv(field, ty = "decimal(12,2)")]
+    pub balance: Decimal,
+    #[olv(children)]
+    pub postings: Children<Posting>,
+}
+
+#[derive(oliviadb::Node, Debug)]
+#[olv(child, parent = Account, unique, model)]
+pub struct Posting {
+    #[olv(key, ty = "string(36)")]
+    pub r#ref: String,
+    #[olv(field, ty = "decimal(12,2)")]
+    pub amount: Decimal,
+}
+
+pub fn schema() -> Schema {
+    let mut app = Profile::new("app").service("dev");
+    for line in [
+        "consistency strong",
+        "idempotency keep 1d",
+        "get Account/{id}/**",
+        "insert Account",
+        "update Account/{id}",
+        "insert Account/{id}/Posting",
+    ] {
+        app = app.line(line);
+    }
+    Schema::new("bank", 1).node::<Account>().node::<Posting>().profile(app)
+}
+```
+
+`src/bin/schema.rs`, which writes the schema file:
+
+```rust
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    std::process::exit(oliviadb::schema::cli::run(&bank::schema(), &args));
+}
+```
+
+`src/main.rs`:
+
+```rust
+use bank::{Account, Posting};
+use oliviadb::model::{Decimal, EntityDb, RefusalKind};
+use oliviadb::{Client, Error};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let url = std::env::var("OLIVIADB_URL").unwrap_or_else(|_| "https://localhost:8443".into());
+    let client = Client::builder([url]).api_key(&std::env::var("OLIVIADB_API_KEY")?).ca_file("server.pem")?.build()?;
+    let db = EntityDb::open(client, &bank::schema())?;
+
+    db.insert(&Account {
+        number: "A-1".into(),
+        owner: "Ann".into(),
+        balance: Decimal::parse("100.00")?,
+        postings: Default::default(),
+    })?;
+    let account = db.reference::<Account>("A-1"); // an address: nothing is read yet
+    let accounts = db.repository::<Account>();
+
+    let mut loaded = accounts.get(&account)?;
+    loaded.owner = "Ann Baker".into();
+    db.save(&mut loaded)?; // refused if somebody else changed the account since it was read
+
+    let withdraw = |name: &str, amount: &str| -> Result<(), Box<dyn std::error::Error>> {
+        let change = Decimal::parse(&format!("-{amount}"))?;
+        db.run_txn(|tx| -> oliviadb::Result<()> {
+            tx.increment(&account, Account::BALANCE, change.clone())?;
+            tx.require(&account, Account::FUNDS)?;
+            tx.insert_under(&account, &Posting { r#ref: name.into(), amount: change.clone() })?;
+            Ok(())
+        })?;
+        Ok(())
+    };
+
+    withdraw("p-1", "30.00")?;
+    match withdraw("p-2", "500.00") {
+        Err(e) => match e.downcast_ref::<Error>() {
+            Some(Error::Refused(r)) if r.kind == RefusalKind::Condition => println!("refused: insufficient funds"),
+            _ => return Err(e),
+        },
+        Ok(()) => unreachable!("the balance would be below zero"),
+    }
+
+    let ann = accounts.get_with(&account, &[Account::POSTINGS])?;
+    let mut postings = Vec::new();
+    for p in ann.postings.iter()? {
+        let p = p?;
+        postings.push(format!("{} {}", p.r#ref, p.amount));
+    }
+    println!("{} {} {postings:?}", ann.owner, ann.balance);
+    Ok(())
+}
+```
+
+Write the schema from the structs, start a server that has it (with a new key for the principal `dev`), take
+the certificate it made and run the program. `docker rm -f oliviadb` removes the server with its data.
+
+```sh
+cargo run -q --bin schema -- --out schema.olv
+export OLIVIADB_API_KEY=$(openssl rand -hex 24)
+docker run -d --name oliviadb -p 127.0.0.1:8443:8443 \
+  -e OLIVIADB_API_KEY -e OLIVIADB_PRINCIPAL=dev -e OLIVIADB_DEMO=0 \
+  -e OLIVIADB_SCHEMA=/schema.olv -v "$PWD/schema.olv:/schema.olv:ro" \
+  ghcr.io/oliviadb/oliviadb:0.7.1
+until docker cp oliviadb:/data/tls/server.pem server.pem 2>/dev/null &&
+  curl -fs --cacert server.pem -o /dev/null https://localhost:8443/readyz; do sleep 0.5; done
+cargo run -q --bin bank
+```
+
+It prints:
+
+```text
+refused: insufficient funds
+Ann Baker 70.00 ["p-1 -30.00"]
+```
+
+[Ten minutes to a first object](https://docs.olivia-db.com/latest/sdk2/rust/start/) explains every step and
+shows the server without Docker (`oliviadb dev`).
+
+## Memory and state for agents
+
+The same server and client keep what an agent learns, beside the business data. It needs no schema. Save this as
+`src/bin/memory.rs` in the project above and run it against the same server with `cargo run -q --bin memory`:
+
+```rust
+use oliviadb::Client;
+use oliviadb::memory::{Fact, Recall, Remember};
+
+fn main() -> oliviadb::Result<()> {
+    let db = Client::builder(["https://localhost:8443"])
+        .api_key(&std::env::var("OLIVIADB_API_KEY").expect("OLIVIADB_API_KEY"))
+        .ca_file("server.pem")?
+        .build()?;
+    db.remember(&Remember {
+        thread: "t1".into(),
+        step_id: "ann-1".into(),
+        text: "Ann works at Acme.".into(),
+        facts: vec![Fact { entity: "Ann".into(), attr: "employer".into(), value: "Acme".into() }],
+        ..Default::default()
+    })?;
+    let pack = db.recall(&Recall { query: "Where does Ann work?".into(), budget: Some(300), ..Default::default() })?;
+    println!("{}", pack["text"].as_str().unwrap_or_default());
+    Ok(())
+}
+```
+
+## In your process
 
 The cargo feature `embedded` (off by default) runs the database inside your process:
 `oliviadb::embedded::Embedded` loads `liboliviadb_embedded_ffi` of the release archives at run
 time, from `OLIVIADB_EMBEDDED_LIB` or the system's library search path, and `EntityDb::open` takes
 its client as it takes a server connection.
 
-```rust
-use oliviadb::{AggPath, Client, Since};
-use oliviadb::memory::{Fact, Recall, Remember};
+## What is in the crate
 
-let db = Client::builder(["https://a.example:8443", "https://b.example:8443"])
-    .token(&token)          // or .api_key(..); .ca_file(..) for a certificate of your own
-    .build()?;
-db.remember(&Remember { thread: "t1".into(), text: "Ann works at Acme.".into(), step_id: "s1".into(),
-    facts: vec![Fact { entity: "Ann".into(), attr: "employer".into(), value: "Acme".into() }], ..Default::default() })?;
-let pack = db.recall(&Recall { query: "Where does Ann work?".into(), budget: Some(500), ..Default::default() })?;
+A record by its path and the change stream, without a model:
+
+```rust,ignore
 let node = db.agg_get(&AggPath::new("Customer").key(["C1"]), None)?;
 for ev in db.change_stream(&["Customer/*/Account"], &Since::Now) {
     let record: serde_json::Value = ev?.json()?;

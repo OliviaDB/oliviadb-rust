@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 [package]
 name = "oliviadb"
-description = "Client of OliviaDB's network API: agent memory, agent state, native aggregates, change streams, with failover across the nodes of a high-availability pair; and the runtime of generated typed clients"
+description = "Rust client of OliviaDB, the database for the agentic enterprise: your structs as business records, ACID transactions, queries, change streams, and memory and state for AI agents"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,7 +10,7 @@ rust-version.workspace = true
 homepage = "https://olivia-db.com/"
 documentation = "https://docs.rs/oliviadb"
 readme = "README.md"
-keywords = ["oliviadb", "database", "agent-memory", "cdc"]
+keywords = ["oliviadb", "database", "transactions", "agents", "cdc"]
 
 [features]
 default = ["http", "tls", "derive"]
