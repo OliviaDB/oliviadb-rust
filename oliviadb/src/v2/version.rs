@@ -6,7 +6,17 @@ use std::fmt;
 
 /// A commit's read snapshot. Canonical decimal text, strict equality, unsigned order. It is
 /// not a record's modification time (`observedAt` and `unchangedSince` say what is meant).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///
+/// ```
+/// use oliviadb::v2::Version;
+/// use serde_json::json;
+///
+/// let v1 = Version::parse("1").unwrap();
+/// let v2 = Version::member(&json!({"version": "2"}), "version").unwrap();
+/// assert!(v2 > v1);
+/// assert_eq!(v2.to_string(), "2");
+/// ```
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Version(u64);
 
 /// Why a text or JSON value is not a version.

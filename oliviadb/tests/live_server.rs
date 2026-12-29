@@ -154,7 +154,7 @@ fn a_body_over_the_servers_limit_is_a_413_and_not_an_unknown_outcome() {
         key: "k".into(),
         value: json!({"c": "x".repeat(2 << 20)}),
         ttl_ms: None,
-        expected_version: None,
+        expected_revision: None,
         index: None,
         ..Default::default()
     };

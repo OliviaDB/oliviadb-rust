@@ -111,14 +111,36 @@ fn a_required_snapshot_pins_and_keeps_the_servers_refusal() {
 fn a_cursor_is_of_one_listing_and_order_and_carries_the_state() {
     let (db, t) = db(vec![page(&["A1"], Some("A1"), 9), page(&["A2"], None, 9)]);
     let cursor = db.list(&accounts(true, "C1")).unwrap().cursor.unwrap();
-    for wrong in
-        [accounts(true, "C2").after(cursor.clone()), accounts(true, "C1").descending().after(cursor.clone()), accounts(true, "C1").after(Cursor::new("zz"))]
-    {
+    let text = cursor.to_string();
+    for wrong in [
+        accounts(true, "C2").after(cursor.clone()),
+        accounts(true, "C1").descending().after(cursor.clone()),
+        accounts(true, "C1").after(Cursor::new("zz")),
+        accounts(true, "C1").after(Cursor::new(&text[..text.len() - 1])),
+        accounts(true, "C1").after(Cursor::new(format!("{text}0"))),
+        accounts(true, "C1").after(Cursor::new("")),
+    ] {
         assert!(db.list(&wrong).is_err());
     }
     assert_eq!(asked(&t).len(), 1);
     db.list(&accounts(true, "C1").after(Cursor::new(cursor.to_string()))).unwrap();
     assert_eq!(asked(&t)[1], "/v1/aggregates/Customer/C1/Account?after=A1&as_of=9");
+}
+
+#[test]
+fn the_text_of_a_cursor() {
+    let (db, _) = db(vec![page(&["A1"], Some("A1"), 9)]);
+    let cursor = db.list(&accounts(true, "C1")).unwrap().cursor.unwrap();
+    assert_eq!(cursor.to_string(), "ol1.WyI5IiwiQTEiXQ.829b4aa3bb3610d4");
+}
+
+#[test]
+fn a_cursor_of_0_7_0_goes_on() {
+    // What 0.7.0 gave out: the hex of ["listing","order","state","next"].
+    let older: String = r#"["Customer/C1/Account","asc","9","A1"]"#.bytes().map(|b| format!("{b:02x}")).collect();
+    let (db, t) = db(vec![page(&["A2"], None, 9)]);
+    db.list(&accounts(true, "C1").after(Cursor::new(older))).unwrap();
+    assert_eq!(asked(&t)[0], "/v1/aggregates/Customer/C1/Account?after=A1&as_of=9");
 }
 
 #[test]

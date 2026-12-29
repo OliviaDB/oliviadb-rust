@@ -3,6 +3,8 @@
 //! `path` is the path of another record (the same key under another parent) is not written to that
 //! record, by a single request, a batch or a transaction; a copy that keeps the path still writes.
 
+#![allow(deprecated)] // tests API 1 generated client
+
 use sdk_sdk::*;
 
 fn main() {

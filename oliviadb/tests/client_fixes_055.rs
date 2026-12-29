@@ -6,6 +6,7 @@
 //! (docs/network-api.md; RFC 3339 section 5.6; the cursor encoding of spec/path-keys.md), not from
 //! what this client printed.
 
+#![allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb
 use oliviadb::dsl::doc_fixture::Notes;
 use oliviadb::dsl::{CanGet, CanUpdate, Conn, Db, LayoutSource, Model, NodePath, Patch, Path, Raw, Timestamp};
 use oliviadb::{Error, Result, Transport};

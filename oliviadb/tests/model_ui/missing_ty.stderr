@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: name: give its schema type, #[olv(.., ty = "string(80)")]
+ --> tests/model_ui/missing_ty.rs:3:10
+  |
+3 | #[derive(oliviadb::Node)]
+  |          ^^^^^^^^^^^^^^ evaluation of `_` failed here

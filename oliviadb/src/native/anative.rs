@@ -30,6 +30,7 @@
 //! ```
 
 use super::*;
+use crate::TokenSource;
 use futures_core::Stream;
 use std::future::Future;
 use std::pin::Pin;
@@ -38,6 +39,13 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::AbortHandle;
+
+/// What a reconnecting connection authenticates with.
+#[derive(Clone)]
+enum Credential {
+    Fixed(String, String),
+    Source(TokenSource),
+}
 
 /// What a connection shares between its handles and its two tasks.
 struct AInner {
@@ -50,7 +58,7 @@ struct AInner {
     max_frame: u32,
     /// Whether the server sends STARTED first on a change stream (see the sync client).
     change_started: bool,
-    txn_ids: bool,
+    ready: super::Ready,
     /// Whether the server does credit for change streams.
     credit: bool,
     /// One permit per request the server accepts in flight; closed when the connection ends.
@@ -59,6 +67,8 @@ struct AInner {
     kill: Notify,
     /// Writer layouts a descriptor described, by id (as [`Native::layout_fields`]).
     layouts: Mutex<HashMap<String, LayoutFields>>,
+    /// The source of the token this connection was opened with, and that token.
+    token: std::sync::OnceLock<(TokenSource, String)>,
 }
 
 /// The sending side of a stream's queue, with the bound of a change stream when it has one
@@ -141,7 +151,7 @@ struct ACell {
 }
 
 /// A native-protocol connection on tokio: cheap to clone, shared by any number of tasks (see the
-/// [module](self)). The methods are those of [`Native`] as `async fn`s and return the same
+/// [native module](crate::native)). The methods are those of [`Native`] as `async fn`s and return the same
 /// [`Rows`] and [`Change`]s.
 #[derive(Clone)]
 pub struct AsyncNative {
@@ -158,6 +168,7 @@ impl std::fmt::Debug for AsyncNative {
 async fn read_frame_async<R: AsyncRead + Unpin>(rd: &mut R, buf: &mut Vec<u8>, max_frame: u32) -> std::io::Result<Option<(u8, u8, Vec<u8>)>> {
     let mut c = vec![0u8; 64 << 10];
     loop {
+        super::tls_alert(buf)?;
         if buf.len() >= 4 {
             let len = u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize;
             if len < 6 {
@@ -172,7 +183,6 @@ async fn read_frame_async<R: AsyncRead + Unpin>(rd: &mut R, buf: &mut Vec<u8>, m
                 return Ok(Some((f[4], f[5], f[6..].to_vec())));
             }
         }
-        super::tls_alert(buf)?;
         let n = rd.read(&mut c).await?;
         if n == 0 {
             return Ok(None);
@@ -264,6 +274,7 @@ impl AsyncNative {
     }
 
     #[cfg(feature = "async-tls")]
+    /// Connects over TLS with ALPN `oliviadb/1` and authenticates within `timeout`.
     pub async fn connect_tls_timeout(addr: &str, tls: &TlsOptions, scheme: &str, credential: &str, timeout: Duration) -> Result<AsyncNative> {
         let (cfg, name) = tls::client_config(addr, tls)?;
         within(addr, timeout, async {
@@ -274,6 +285,52 @@ impl AsyncNative {
             AsyncNative::start(t, scheme, credential, timeout, addr).await
         })
         .await
+    }
+
+    /// [`AsyncNative::connect_tcp`] with the access token a [`TokenSource`] gives, as
+    /// [`Native::connect_tcp_token`]. The function runs on tokio's blocking pool.
+    pub async fn connect_tcp_token(addr: &str, source: &TokenSource) -> Result<AsyncNative> {
+        AsyncNative::with_token(source, |token| async move { AsyncNative::connect_tcp(addr, "bearer", &token).await }).await
+    }
+
+    /// [`AsyncNative::connect_tcp_token`] over TLS.
+    #[cfg(feature = "async-tls")]
+    pub async fn connect_tls_token(addr: &str, tls: &TlsOptions, source: &TokenSource) -> Result<AsyncNative> {
+        AsyncNative::with_token(source, |token| async move { AsyncNative::connect_tls(addr, tls, "bearer", &token).await }).await
+    }
+
+    /// [`AsyncNative::reconnecting_tcp`] with the access token a [`TokenSource`] gives, as
+    /// [`Native::reconnecting_tcp_token`].
+    pub async fn reconnecting_tcp_token(addrs: &[&str], source: &TokenSource) -> Result<AsyncNative> {
+        AsyncNative::reconnecting_tcp_by(addrs, Credential::Source(source.clone()), CONNECT_TIMEOUT, Retry::default()).await
+    }
+
+    async fn with_token<F, Fut>(source: &TokenSource, connect: F) -> Result<AsyncNative>
+    where
+        F: Fn(String) -> Fut,
+        Fut: Future<Output = Result<AsyncNative>>,
+    {
+        let mut token = source.get_async().await?;
+        let n = match connect(token.clone()).await {
+            Err(e) if e.status() == Some(401) => {
+                source.rejected(&token);
+                match source.get_async().await {
+                    Ok(newer) if newer != token => {
+                        token = newer;
+                        connect(token.clone()).await?
+                    }
+                    _ => return Err(e),
+                }
+            }
+            r => r?,
+        };
+        let _ = n.handle().inner.token.set((source.clone(), token));
+        Ok(n)
+    }
+
+    /// Whether this connection is made again when it ends.
+    pub(crate) fn reconnects(&self) -> bool {
+        self.c.connector.is_some()
     }
 
     /// A connection that connects again by itself, as [`Native::reconnecting`]: `connector` makes
@@ -327,18 +384,29 @@ impl AsyncNative {
 
     /// [`AsyncNative::reconnecting_tcp`] that tries a request again for `retry`.
     pub async fn reconnecting_tcp_with(addrs: &[&str], scheme: &str, credential: &str, timeout: Duration, retry: Retry) -> Result<AsyncNative> {
+        AsyncNative::reconnecting_tcp_by(addrs, Credential::Fixed(scheme.to_string(), credential.to_string()), timeout, retry).await
+    }
+
+    async fn reconnecting_tcp_by(addrs: &[&str], credential: Credential, timeout: Duration, retry: Retry) -> Result<AsyncNative> {
         let addrs: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
-        let (scheme, credential) = (scheme.to_string(), credential.to_string());
         let good = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let nodes = (good.clone(), addrs.len().max(1));
         AsyncNative::over(retry, Some(nodes), move || {
-            let (addrs, scheme, credential, good) = (addrs.clone(), scheme.clone(), credential.clone(), good.clone());
+            let (addrs, credential, good) = (addrs.clone(), credential.clone(), good.clone());
             async move {
                 let mut last = Error::Config("no node address".into());
                 let mut settled = None; // spec 2.1: stays the answer after one pass
                 for k in 0..addrs.len() {
                     let i = (good.load(Ordering::Relaxed) + k) % addrs.len();
-                    match AsyncNative::connect_tcp_timeout(&addrs[i], &scheme, &credential, timeout).await {
+                    let connected = match &credential {
+                        Credential::Fixed(scheme, c) => AsyncNative::connect_tcp_timeout(&addrs[i], scheme, c, timeout).await,
+                        Credential::Source(source) => {
+                            let addr = &addrs[i];
+                            AsyncNative::with_token(source, |token| async move { AsyncNative::connect_tcp_timeout(addr, "bearer", &token, timeout).await })
+                                .await
+                        }
+                    };
+                    match connected {
                         Ok(n) => {
                             good.store(i, Ordering::Relaxed);
                             return Ok(n);
@@ -364,7 +432,7 @@ impl AsyncNative {
         wr.flush().await.map_err(failed)?;
         let mut buf = vec![];
         let (mut max_frame, mut max_streams, mut change_started, mut credit) = (1u32 << 20, 1024usize, false, false);
-        let mut txn_ids = false;
+        let mut ready = super::Ready::default();
         for want in [op::READY, op::AUTH_OK] {
             let (o, _, body) = read_frame_async(&mut rd, &mut buf, max_frame)
                 .await
@@ -378,8 +446,8 @@ impl AsyncNative {
                 return Err(Error::Decode(format!("opcode {o:#04x} in the handshake")));
             }
             if o == op::READY {
-                if let Ok((f, st, cs, cr, ids)) = parse_ready(&body) {
-                    txn_ids = ids;
+                if let Ok((f, st, cs, cr, r)) = parse_ready(&body) {
+                    ready = r;
                     credit = cr;
                     max_frame = f;
                     change_started = cs;
@@ -397,11 +465,12 @@ impl AsyncNative {
             next: AtomicU32::new(3),
             max_frame,
             change_started,
-            txn_ids,
+            ready,
             credit,
             slots: Arc::new(Semaphore::new(max_streams)),
             kill: Notify::new(),
             layouts: Mutex::new(HashMap::new()),
+            token: Default::default(),
         });
         // The reader: frames to their streams, descriptors kept in arrival order.
         let i2 = inner.clone();
@@ -521,7 +590,7 @@ impl AsyncNative {
     }
 
     async fn has_txn_ids(&self) -> Result<bool> {
-        Ok(self.live().await?.inner.txn_ids)
+        Ok(self.live().await?.inner.ready.txn_ids)
     }
 
     async fn live(&self) -> Result<Arc<AHandle>> {
@@ -529,8 +598,17 @@ impl AsyncNative {
             return Err(Error::Closed);
         }
         let h = self.handle();
-        if self.c.connector.is_some() && h.inner.is_closed() {
+        if self.c.connector.is_none() {
+            return Ok(h);
+        }
+        if h.inner.is_closed() {
             return self.replace(&h).await;
+        }
+        // As the blocking client: moved before the token ends.
+        if let Some((source, used)) = h.inner.token.get() {
+            if source.get_async().await.is_ok_and(|now| now != *used) {
+                return Ok(self.replace(&h).await.unwrap_or(h));
+            }
         }
         Ok(h)
     }
@@ -584,6 +662,7 @@ impl AsyncNative {
         let mut attempt = 0;
         // A keyed write whose answer was lost: what the first copy said.
         let mut unknown: Option<String> = None;
+        let mut reauthenticated = false;
         loop {
             let (h, e) = match self.live().await {
                 Ok(h) => match f(h.clone()).await {
@@ -595,15 +674,31 @@ impl AsyncNative {
             if self.c.closed_by_client.load(Ordering::Relaxed) {
                 return Err(e);
             }
+            if let Some(h) = h.as_ref().filter(|_| e.status() == Some(401) && !reauthenticated) {
+                if let Some((source, used)) = h.inner.token.get() {
+                    source.rejected(used);
+                    if source.get_async().await.is_ok_and(|now| now != *used) {
+                        reauthenticated = true;
+                        let _ = self.replace(h).await;
+                        continue;
+                    }
+                }
+            }
             if !tried_again(&e, mutating, keyed) {
                 return Err(match unknown {
-                    Some(first) if matches!(e, Error::Connect(_)) => given_up(e, mutating, Some(first)),
+                    Some(first) if e.retryable() || matches!(e, Error::Connect(_) | Error::Token(_)) || matches!(e.status(), Some(401 | 429 | 503)) => {
+                        given_up(e, mutating, Some(first))
+                    }
                     _ => e,
                 });
             }
             if keyed && unknown.is_none() {
-                if let Error::Io(c) = &e {
-                    unknown = Some(c.to_string());
+                match &e {
+                    Error::Io(c) => unknown = Some(format!("{c}; the first copy got no answer")),
+                    Error::Api(p) if p.status == 504 || p.short_kind() == "outcome-unknown" => {
+                        unknown = Some(format!("the first copy answered {} {}: {}", p.status, p.short_kind(), p.detail));
+                    }
+                    _ => {}
                 }
             }
             attempt += 1;
@@ -856,6 +951,18 @@ impl AsyncNative {
         }
     }
 
+    /// As [`Native::catalog`](super::Native::catalog).
+    pub async fn catalog(&self) -> Result<(u16, Value)> {
+        if !self.ready().await?.catalog_native {
+            return Err(Error::NotSupported("the server lacks catalog.native: read the data catalog over HTTP".into()));
+        }
+        self.json(0x16, "", &[], b"").await
+    }
+
+    pub(crate) async fn ready(&self) -> Result<super::Ready> {
+        Ok(self.live().await?.inner.ready)
+    }
+
     /// `POST /v1/aggregates:batchGet`: several nodes in one snapshot.
     pub async fn batch_get(&self, body: &Value) -> Result<(u16, Value)> {
         self.json(0x12, "", &[], body.to_string().as_bytes()).await
@@ -944,7 +1051,7 @@ impl AsyncNative {
                             p.done = true;
                             return Err(problem(&b));
                         }
-                        Received::Closed(why) => return Err(Error::io(why)),
+                        Received::Closed(why) => return Err(super::lost_stream(&why)),
                         Received::Overflow(cap) => return Err(overflow_error(cap)),
                         Received::Frame(o, ..) => return Err(Error::Decode(format!("opcode {o:#04x} before STARTED"))),
                     }
@@ -1007,7 +1114,7 @@ impl Stream for AsyncChanges {
             Some(Received::Frame(op::END, ..)) => None,
             Some(Received::Frame(op::ERROR, _, b, _)) => Some(Err(problem(&b))),
             Some(Received::Frame(o, ..)) => return Poll::Ready(Some(Err(Error::Decode(format!("opcode {o:#04x} in a change stream"))))),
-            Some(Received::Closed(why)) => Some(Err(Error::io(why))),
+            Some(Received::Closed(why)) => Some(Err(super::lost_stream(&why))),
             Some(Received::Overflow(cap)) => Some(Err(overflow_error(cap))),
             None => None,
         };
@@ -1026,6 +1133,7 @@ async fn within<T>(addr: &str, timeout: Duration, f: impl Future<Output = Result
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // tests AsyncConn layout decoding via API 1 Db
 mod tests {
     use super::*;
     use crate::dsl::{AsyncConn, Db, Raw};

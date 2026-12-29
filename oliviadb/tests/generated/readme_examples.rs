@@ -7,6 +7,8 @@
 //! expected values follow from the writes made here (the clock aside: the instant is taken between
 //! two writes) and from core `network-api.md`, `write-conditions.md`.
 
+#![allow(deprecated)] // tests API 1 generated client
+
 use oliviadb::native::{Native, TlsOptions};
 use oliviadb::Refusal;
 use sdk_sdk::*;

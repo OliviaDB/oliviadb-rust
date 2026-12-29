@@ -3,6 +3,7 @@
 //! under a key that got no answer may be sent again. OliviaDB/oliviadb#322. The server's answers are
 //! written from the spec.
 
+#![allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb
 use oliviadb::dsl::doc_fixture::NotePath;
 use oliviadb::dsl::{Conn, Db};
 use oliviadb::{Result, Transport};

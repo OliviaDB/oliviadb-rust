@@ -38,12 +38,22 @@ tracing = ["dep:tracing"]
 # `trace::otel_traceparent`: the current OpenTelemetry span's context as a `traceparent` source.
 opentelemetry = ["dep:opentelemetry"]
 
+# Conversions between `Decimal`, `Date`, `Timestamp` and the types of these crates, which also
+# become field types of a model.
+rust_decimal = ["dep:rust_decimal"]
+chrono = ["dep:chrono"]
+time = ["dep:time"]
+
 # `testing::OliviaDbContainer`: a server in a Docker container for tests (the `docker` command; no
 # dependency is added).
 testing = []
 
+# `embedded::Embedded`: the database in your own process, through the library
+# `liboliviadb_embedded_ffi`, loaded at run time (nothing is downloaded or built).
+embedded = ["dep:libloading"]
+
 [dependencies]
-oliviadb-derive = { version = "0.7.0", path = "../oliviadb-derive", optional = true }
+oliviadb-derive = { version = "0.7.1", path = "../oliviadb-derive", optional = true }
 tokio = { version = "1", optional = true, default-features = false, features = ["rt", "sync", "net", "io-util", "time", "macros"] }
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
 opentelemetry = { version = "0.33", optional = true, default-features = false, features = ["trace"] }
@@ -51,9 +61,13 @@ tracing = { version = "0.1", optional = true, default-features = false, features
 futures-core = { version = "0.3", optional = true, default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
+libloading = { version = "0.9", optional = true }
+rust_decimal = { version = "1", optional = true, default-features = false, features = ["std"] }
+chrono = { version = "0.4.35", optional = true, default-features = false, features = ["std"] }
+time = { version = "0.3", optional = true, default-features = false, features = ["std"] }
 num-bigint = "0.5"
 num-traits = "0.2"
-getrandom = "0.2"
+getrandom = "0.4"
 # No crypto provider of ureq's choice (its "rustls" feature adds aws-lc-rs from 3.6): the client
 # passes rustls' ring provider itself. That setter is `unversioned_`, so one minor version of ureq.
 ureq = { version = "~3.6", optional = true, default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
@@ -68,6 +82,8 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
+# tests/model_ui.rs: the compile errors of the model.
+trybuild = "1"
 
 [[test]]
 name = "tracing_hook"

@@ -1,0 +1,19 @@
+error[E0277]: a condition is on fields, not on a key part: the address names the node
+  --> tests/model_ui/condition_on_key.rs:42:32
+   |
+42 |     let _ = Account::NUMBER.eq("1".to_string());
+   |                             -- ^^^^^^^^^^^^^^^ the trait `oliviadb::model::NotAKey` is not implemented for `std::string::String`
+   |                             |
+   |                             required by a bound introduced by this call
+   |
+note: required by a bound in `KeyField::<T, V>::eq`
+  --> src/model/mod.rs
+   |
+   |         pub fn $op<K: NotAKey>(&self, _: K) -> Cond<T> {
+   |                       ^^^^^^^ required by this bound in `KeyField::<T, V>::eq`
+...
+   | impl<T, V> KeyField<T, V> {
+...
+   |     no_comparison!(eq, ne, gt, ge, lt, le);
+   |     -------------------------------------- in this macro invocation
+   = note: this error originates in the macro `no_comparison` (in Nightly builds, run with -Z macro-backtrace for more info)

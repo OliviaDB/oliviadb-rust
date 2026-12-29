@@ -1,0 +1,25 @@
+error[E0277]: `increment` adds to a number, and `std::string::String` is none
+  --> tests/model_ui/increment_text.rs:43:31
+   |
+43 |     let _ = tx.increment(&at, Account::STATUS, "1".to_string());
+   |                ---------      ^^^^^^^^^^^^^^^ the trait `Numeric` is not implemented for `std::string::String`
+   |                |
+   |                required by a bound introduced by this call
+   |
+   = help: the following other types implement trait `Numeric`:
+             Option<f64>
+             Option<i16>
+             Option<i32>
+             Option<i64>
+             Option<i8>
+             Option<oliviadb::model::Decimal>
+             Option<u16>
+             Option<u32>
+           and $N others
+note: required by a bound in `Tx::increment`
+  --> src/model/db.rs
+   |
+   | impl Tx {
+...
+   |     pub fn increment<T: Writable, V: Numeric>(&mut self, target: &impl Target<T>, field: Field<T, V>, amount: V::Amount) -> Result...
+   |                                      ^^^^^^^ required by this bound in `Tx::increment`

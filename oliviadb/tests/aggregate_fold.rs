@@ -4,6 +4,7 @@
 //! the peak must not grow with the number of pages, and the results are the ones of the spec
 //! (`spec/native-protocol.md` 4.7: the sum of the pages' sums, the least of their minimums).
 
+#![allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb
 use oliviadb::dsl::doc_fixture::{Note, Notes};
 use oliviadb::dsl::{Conn, Db, Field};
 use oliviadb::{Error, Result, Transport};

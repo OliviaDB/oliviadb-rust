@@ -14,6 +14,22 @@ use super::wire::WireError;
 use serde_json::Value;
 
 /// One question of a typed `find`: the node type, the fields asked by and their values.
+///
+/// ```
+/// use oliviadb::v2::Find;
+/// use serde_json::json;
+///
+/// let find = Find::new("Customer", &["email"], vec!["ada@example.com".into()], |v| {
+///     Ok(v["name"].as_str().unwrap_or_default().to_string())
+/// });
+/// let raw = json!({
+///     "index": "by_email",
+///     "items": [{"path": "Customer/C1", "record": "Customer/C1", "node": {"name": "Ada"}}],
+/// });
+/// let ans = find.answer(&raw).unwrap();
+/// assert_eq!(ans.index, "by_email");
+/// assert_eq!(ans.hits[0].root.as_deref(), Some("Ada"));
+/// ```
 #[derive(Debug, Clone)]
 pub struct Find<T> {
     type_path: &'static str,
@@ -38,6 +54,7 @@ pub struct FindHit<T> {
 pub struct FindAnswer<T> {
     /// The index the server chose.
     pub index: String,
+    /// Matching index entries returned on this page.
     pub hits: Vec<FindHit<T>>,
     /// Pass it as `after` to read the next page; `None` after the last.
     pub next: Option<String>,
@@ -65,12 +82,20 @@ impl<T> Find<T> {
         &self.key
     }
 
-    /// Reads the JSON answer of the request.
+    /// Reads the JSON answer of the request, in either the canonical `shape=v2` form
+    /// (`items`/`node`) or the deprecated v1 form (`results`/`root`).
     pub fn answer(&self, v: &Value) -> Result<FindAnswer<T>, WireError> {
         let text = |x: &Value, what: &str| x.as_str().map(String::from).ok_or_else(|| WireError(format!("find answer: {what} is missing")));
+        let (raw, node_key) = if let Some(a) = v["results"].as_array() {
+            (a, "root")
+        } else if let Some(a) = v["items"].as_array() {
+            (a, "node")
+        } else {
+            return Err(WireError("find answer: results or items is missing".into()));
+        };
         let mut hits = vec![];
-        for r in v["results"].as_array().ok_or_else(|| WireError("find answer: results is missing".into()))? {
-            let root = match r.get("root") {
+        for r in raw {
+            let root = match r.get(node_key) {
                 Some(n) if !n.is_null() => Some((self.root)(n)?),
                 _ => None,
             };

@@ -4,6 +4,7 @@
 //! does not advance is an error that names it (the Python client's behaviour), and text `min` and
 //! `max` follow the server's order, UTF-8 bytes (U+E000 sorts before U+10000).
 
+#![allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb
 use oliviadb::dsl::doc_fixture::{Note, Notes};
 use oliviadb::dsl::{Conn, Db, Field};
 use oliviadb::{Error, Result, Transport};

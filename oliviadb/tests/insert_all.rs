@@ -3,6 +3,7 @@
 //! (16, `txn_limits.default_records`), where `insert_many` starts at 100 and a server of the default
 //! configuration answers 413 `txn-too-large` for the first attempt of every chunk.
 
+#![allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb
 use oliviadb::dsl::doc_fixture::{NewNote, Notes};
 use oliviadb::dsl::{Conn, Db};
 use oliviadb::{Result, Transport};

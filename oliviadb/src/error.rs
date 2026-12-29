@@ -6,6 +6,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::fmt;
 
+pub(crate) const EMPTY_KEY: &str = "a key part is not empty";
+pub(crate) const NOT_A_CURSOR: &str =
+    "this text is not a cursor of this listing: it is of another listing, index, bounds, order or condition, or it was changed";
+
 /// A member that is text, or nothing when it is of another type: a member of an unexpected shape
 /// must not make the whole problem unreadable.
 fn lenient_text<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
@@ -39,11 +43,13 @@ pub struct Problem {
     /// The problem type, a URL such as `https://olivia-db.com/problems/conflict`.
     #[serde(rename = "type", default)]
     pub kind: String,
+    /// Short, human-readable summary of the problem type (RFC 9457 `title`).
     #[serde(default)]
     pub title: String,
     /// The HTTP status (set from the response when the document leaves it out).
     #[serde(default)]
     pub status: u16,
+    /// Human-readable explanation specific to this occurrence of the problem (RFC 9457 `detail`).
     #[serde(default)]
     pub detail: String,
     /// The request was **not done**: the same request may succeed later (after
@@ -166,31 +172,90 @@ pub struct Conflict {
 #[non_exhaustive]
 pub enum Refusal<'a> {
     /// 412 `condition-failed`: a `where` or `after` of the operation did not hold.
-    Condition { name: Option<&'a str>, phase: Option<&'a str>, op_index: Option<u64>, path: Option<&'a str> },
+    Condition {
+        /// Optional name of the failed condition.
+        name: Option<&'a str>,
+        /// Condition phase (`"where"` or `"after"`).
+        phase: Option<&'a str>,
+        /// Zero-based index of the failed operation in the transaction.
+        op_index: Option<u64>,
+        /// Canonical path of the node that failed the condition.
+        path: Option<&'a str>,
+    },
     /// 412 `precondition-failed`, reason `changed`: the node (or with scope `aggregate` its subtree)
     /// changed since the version `since`.
-    Stale { since: Option<&'a str>, scope: Option<&'a str>, op_index: Option<u64>, path: Option<&'a str> },
+    Stale {
+        /// Version named by the failed guard.
+        since: Option<&'a str>,
+        /// Scope covered by the guard (`"node"` or `"aggregate"`).
+        scope: Option<&'a str>,
+        /// Zero-based index of the failed operation in the transaction.
+        op_index: Option<u64>,
+        /// Canonical path of the changed node.
+        path: Option<&'a str>,
+    },
     /// 412 `precondition-failed` of a `check` or an `unchanged` that names a field.
-    CheckFailed { field: Option<&'a str>, op_index: Option<u64>, path: Option<&'a str> },
+    CheckFailed {
+        /// Name of the field whose check did not hold.
+        field: Option<&'a str>,
+        /// Zero-based index of the failed operation in the transaction.
+        op_index: Option<u64>,
+        /// Canonical path of the checked node.
+        path: Option<&'a str>,
+    },
     /// 412 `not-yet-visible`: the `as_of` is still to come; ask again once it has passed.
     NotYetVisible,
     /// 410: the version is older than the history kept.
     Gone,
     /// 409, reason `exists`: a node with this key is there already.
-    Exists { existing: Option<&'a str>, op_index: Option<u64>, path: Option<&'a str> },
+    Exists {
+        /// Canonical path of the existing node holding the key.
+        existing: Option<&'a str>,
+        /// Zero-based index of the conflicting operation in the transaction.
+        op_index: Option<u64>,
+        /// Canonical path of the node the operation attempted to insert.
+        path: Option<&'a str>,
+    },
     /// 409, reason `unique-index`: a unique index holds the key; `path` is the node written, `existing`
     /// the node that holds the key (spec native-protocol.md 4.11).
-    Unique { index: Option<&'a str>, existing: Option<&'a str>, op_index: Option<u64>, path: Option<&'a str> },
+    Unique {
+        /// Name of the unique index that rejected the write.
+        index: Option<&'a str>,
+        /// Canonical path of the node already holding the index key.
+        existing: Option<&'a str>,
+        /// Zero-based index of the conflicting operation in the transaction.
+        op_index: Option<u64>,
+        /// Canonical path of the node being written.
+        path: Option<&'a str>,
+    },
     /// 409, reason `referenced`: a reference blocks the delete.
-    Referenced { target: Option<&'a str>, op_index: Option<u64> },
+    Referenced {
+        /// Canonical path of the referencing node or target blocking the delete.
+        target: Option<&'a str>,
+        /// Zero-based index of the blocked delete operation in the transaction.
+        op_index: Option<u64>,
+    },
     /// 409 `idempotency-conflict`: the key was used with another request.
     IdempotencyConflict,
     /// 404: the node (`reason` `node-missing`) or its parent (`parent-missing`) is not there.
-    NotFound { reason: Option<&'a str>, op_index: Option<u64>, path: Option<&'a str> },
+    NotFound {
+        /// Server reason token (`"node-missing"` or `"parent-missing"`).
+        reason: Option<&'a str>,
+        /// Zero-based index of the operation that missed a node.
+        op_index: Option<u64>,
+        /// Canonical path of the missing node or parent.
+        path: Option<&'a str>,
+    },
     /// 403: no grant covers the request.
-    Forbidden { grant: Option<&'a str> },
+    Forbidden {
+        /// Name of the grant that refused the request, if reported.
+        grant: Option<&'a str>,
+    },
     /// 413 `txn-too-large`.
-    TooLarge { limit: Option<u64> },
+    TooLarge {
+        /// Server limit that was exceeded, if reported.
+        limit: Option<u64>,
+    },
 }
 
 /// What kind of refusal or failure a call ended in: the cases a caller handles apart.
@@ -352,7 +417,7 @@ impl Problem {
 
     /// The kind of this problem, from its status and type.
     pub fn error_kind(&self) -> ErrorKind {
-        if self.short_kind() == "outcome-unknown" || (self.status == 504 && !self.retryable) {
+        if self.short_kind() == "outcome-unknown" || self.status == 504 {
             return ErrorKind::OutcomeUnknown;
         }
         match self.status {
@@ -476,6 +541,18 @@ impl std::error::Error for TlsAlert {}
 
 /// Everything a call can fail with. New variants are not a breaking change (`#[non_exhaustive]`):
 /// match with a `_` arm, or on [`Error::kind`].
+///
+/// ```
+/// use oliviadb::{Error, ErrorKind, Problem};
+///
+/// let err = Error::Api(Problem {
+///     kind: "https://olivia-db.com/problems/conflict".into(),
+///     status: 409,
+///     title: "Conflict".into(),
+///     ..Default::default()
+/// });
+/// assert_eq!(err.kind(), ErrorKind::Conflict);
+/// ```
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
@@ -500,6 +577,38 @@ pub enum Error {
     SchemaMismatch(String),
     /// The server is older than the call needs; nothing was written.
     NotSupported(String),
+    /// The token function ([`TokenSource`](crate::TokenSource)) gave no token: the request was
+    /// **not sent**.
+    Token(Cause),
+    /// [`model`](crate::model): a collection the read did not fetch, or a receipt of a transaction
+    /// that has not committed.
+    NotLoaded(String),
+    /// [`model`](crate::model): a node under a guard of a read, save, update or delete changed.
+    ConcurrentUpdate(Box<Problem>),
+    /// [`model`](crate::model): this value was not read by this handle, or is older than a write of it.
+    StaleEntity(String),
+    /// [`model`](crate::model): a read after a write of the same run.
+    ReadAfterWrite(String),
+    /// [`model`](crate::model): a second `save` or `update` of one node in one run.
+    DuplicateWrite(String),
+    /// [`model`](crate::model): no answer came, also not to the same request under the same key:
+    /// `txn_result(key)` says what happened.
+    OutcomeUnknown {
+        /// Idempotency key supplied for the ambiguous transaction, if any.
+        key: Option<String>,
+        /// Underlying transport or timeout error.
+        cause: Box<Error>,
+    },
+    /// [`model`](crate::model): the work under this key has committed and was not run. After a restart
+    /// this is the success path.
+    AlreadyCommitted {
+        /// Idempotency key whose stored commit result was found.
+        key: String,
+        /// Stored commit version and receipts returned by the server.
+        result: Box<crate::model::TxnResult>,
+    },
+    /// [`model`](crate::model): the server refused a write or a read for what the data are.
+    Refused(Box<crate::model::Refusal>),
 }
 
 /// A change stream's position is older than the changes the server keeps (spec `sdk-dsl.md` 8):
@@ -588,9 +697,14 @@ impl Error {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Error::Api(p) => p.error_kind(),
-            Error::Connect(_) | Error::Closed => ErrorKind::Unavailable,
+            Error::Connect(_) | Error::Closed | Error::Token(_) => ErrorKind::Unavailable,
             Error::NotSupported(_) => ErrorKind::InvalidRequest,
-            Error::Io(_) => ErrorKind::OutcomeUnknown,
+            Error::Io(_) | Error::OutcomeUnknown { .. } => ErrorKind::OutcomeUnknown,
+            Error::ConcurrentUpdate(p) => p.error_kind(),
+            Error::Refused(r) => r.cause.error_kind(),
+            // Refused before anything is sent: a key part with no text, and a cursor that is not
+            // one or is of another listing.
+            Error::Config(m) if m == EMPTY_KEY || m == NOT_A_CURSOR || m.starts_with("the cursor ") => ErrorKind::InvalidRequest,
             _ => ErrorKind::Other,
         }
     }
@@ -670,17 +784,19 @@ impl Error {
         match self {
             Error::Api(p) => p.retryable,
             Error::Connect(c) => !c.final_failure(),
-            Error::Closed => true,
+            Error::Closed | Error::Token(_) => true,
             Error::Io(_) | Error::Decode(_) | Error::Config(_) | Error::SchemaMismatch(_) | Error::NotSupported(_) => false,
+            Error::NotLoaded(_) | Error::ConcurrentUpdate(_) | Error::StaleEntity(_) | Error::ReadAfterWrite(_) => false,
+            Error::DuplicateWrite(_) | Error::OutcomeUnknown { .. } | Error::AlreadyCommitted { .. } | Error::Refused(_) => false,
         }
     }
 
-    /// A write that may or may not have been applied: 504 `outcome-unknown` (not
-    /// retryable), or a connection lost after sending.
+    /// A write that may or may not have been applied: 504 `outcome-unknown` (including
+    /// retryable `REMEMBER` 504s), or a connection lost after sending.
     pub fn outcome_unknown(&self) -> bool {
         match self {
-            Error::Api(p) => p.status == 504 && !p.retryable,
-            Error::Io(_) => true,
+            Error::Api(p) => p.status == 504 || p.short_kind() == "outcome-unknown",
+            Error::Io(_) | Error::OutcomeUnknown { .. } => true,
             _ => false,
         }
     }
@@ -692,11 +808,23 @@ impl fmt::Display for Error {
             Error::Api(p) => write!(f, "{} {}: {}", p.status, p.short_kind(), p.detail),
             Error::Connect(e) => write!(f, "not sent: {e}"),
             Error::Closed => f.write_str("not sent: the client was closed"),
+            Error::Token(e) => write!(f, "not sent: the token function failed: {e}"),
             Error::Io(e) => write!(f, "connection failed after sending: {e}"),
             Error::Decode(e) => write!(f, "decode: {e}"),
             Error::Config(e) => write!(f, "configuration: {e}"),
             Error::NotSupported(e) => write!(f, "not supported by this server: {e}"),
             Error::SchemaMismatch(e) => write!(f, "schema mismatch: {e}"),
+            Error::NotLoaded(e) => write!(f, "not loaded: {e}"),
+            Error::ConcurrentUpdate(p) => write!(f, "changed by another writer: {}", p.detail),
+            Error::StaleEntity(e) => write!(f, "stale value: {e}"),
+            Error::ReadAfterWrite(e) => write!(f, "read after write: {e}"),
+            Error::DuplicateWrite(e) => write!(f, "written twice: {e}"),
+            Error::OutcomeUnknown { key, cause } => match key {
+                Some(k) => write!(f, "outcome unknown (ask txn_result({k:?})): {cause}"),
+                None => write!(f, "outcome unknown: {cause}"),
+            },
+            Error::AlreadyCommitted { key, .. } => write!(f, "the transaction under the idempotency key {key:?} has committed"),
+            Error::Refused(r) => write!(f, "{r}"),
         }
     }
 }
@@ -716,12 +844,16 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Api(p) => Some(p as &(dyn std::error::Error + 'static)),
-            Error::Connect(c) | Error::Io(c) => Some(c as &(dyn std::error::Error + 'static)),
+            Error::Connect(c) | Error::Io(c) | Error::Token(c) => Some(c as &(dyn std::error::Error + 'static)),
+            Error::ConcurrentUpdate(p) => Some(p.as_ref() as &(dyn std::error::Error + 'static)),
+            Error::Refused(r) => Some(&r.cause as &(dyn std::error::Error + 'static)),
+            Error::OutcomeUnknown { cause, .. } => Some(cause.as_ref() as &(dyn std::error::Error + 'static)),
             _ => None,
         }
     }
 }
 
+/// Result alias for OliviaDB client operations returning [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]

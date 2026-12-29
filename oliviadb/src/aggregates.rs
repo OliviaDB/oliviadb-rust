@@ -15,10 +15,17 @@ use std::fmt;
 /// `AggPath::new("Customer").key(["C1"]).child("Account").key(["A1"])` is
 /// `Customer/C1/Account/A1`. Key parts are percent-encoded and joined by `,`
 /// (`spec/path-keys.md`).
+///
+/// ```
+/// use oliviadb::AggPath;
+/// let p = AggPath::new("Customer").key(["C1"]).child("Account").key(["A1"]);
+/// assert_eq!(p.as_str(), "Customer/C1/Account/A1");
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AggPath(String);
 
 impl AggPath {
+    /// Starts a path at root aggregate type `aggregate`.
     pub fn new(aggregate: &str) -> AggPath {
         AggPath(enc(aggregate))
     }
@@ -82,29 +89,42 @@ pub type AnyNode = Node<serde_json::Map<String, Value>, Value>;
 /// One operation of [`Client::txn`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum TxnOp {
+    /// Insert a new node at `path` with `fields` and optional twin `position`.
     Insert {
+        /// Encoded target collection or node path.
         path: AggPath,
+        /// JSON object of field values to store.
         fields: Value,
+        /// Optional twin placement selector (`"first"`, `"last"`, `{"before": ...}`, or `{"after": ...}`).
         position: Option<Value>,
     },
+    /// Patch existing node fields at `path`.
     Update {
+        /// Encoded path of the existing node.
         path: AggPath,
+        /// JSON object of field updates.
         fields: Value,
     },
     /// An update when the node exists, an insert when not (each under its own grant).
     Put {
+        /// Encoded target node path.
         path: AggPath,
+        /// JSON object of all field values for the node.
         fields: Value,
     },
     /// `if_exists`: a missing node deletes nothing (else 404 fails the transaction).
     Delete {
+        /// Encoded path of the node to delete.
         path: AggPath,
+        /// When `true`, a missing node is ignored instead of failing with 404.
         if_exists: bool,
     },
     /// A precondition: the node's stored value is what it was at `since` (412 otherwise,
     /// 410 when `since` is older than the history kept).
     Unchanged {
+        /// Encoded path of the guarded node.
         path: AggPath,
+        /// Expected version from an earlier read.
         since: Version,
     },
 }
@@ -139,6 +159,7 @@ impl Serialize for TxnOp {
 pub struct TxnResult {
     /// One per operation, in order.
     pub results: Vec<Value>,
+    /// Store version at which the transaction committed.
     pub version: Version,
     /// Tries the optimistic transaction took on the server.
     pub attempts: u32,
@@ -343,6 +364,7 @@ impl Client {
 mod tests {
     use super::*;
 
+    #[allow(deprecated)]
     #[test]
     fn paths_as_grants_write_them() {
         let p = AggPath::new("Customer").key(["C 4/x"]).child("Account").key(["A1"]).child("Txn").twin(["2026-01-02T03:04:05Z", "1"], &Twin::Ord("a".into()));

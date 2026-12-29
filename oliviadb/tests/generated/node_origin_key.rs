@@ -3,6 +3,8 @@
 //! key was changed after the read is not written to the record its `path` names; a copy that keeps the
 //! key still writes.
 
+#![allow(deprecated)] // tests API 1 generated client
+
 use sdk_sdk::*;
 
 fn main() {

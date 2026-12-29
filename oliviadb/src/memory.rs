@@ -13,25 +13,52 @@ use serde_json::{json, Value};
 /// A fact stated by an episode.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct Fact {
+    /// Subject entity identifier the fact describes.
     pub entity: String,
+    /// Attribute name for the fact.
     pub attr: String,
+    /// Attribute value for the fact.
     pub value: String,
 }
 
 /// `POST /v1/memory/remember`: an episode and its facts, idempotent per `step_id` (the
 /// same step sent again replays the first call's result instead of writing twice, which
 /// is why the server marks REMEMBER's 504 retryable).
+///
+/// ```no_run
+/// use oliviadb::memory::{Fact, Recall, Remember};
+/// use oliviadb::Client;
+///
+/// # fn run(client: &Client) -> oliviadb::Result<()> {
+/// client.remember(&Remember {
+///     thread: "thread-1".into(),
+///     text: "Customer prefers email".into(),
+///     step_id: "step-1".into(),
+///     entities: vec!["cust:1".into()],
+///     facts: vec![Fact { entity: "cust:1".into(), attr: "contact".into(), value: "email".into() }],
+///     ..Default::default()
+/// })?;
+/// let _pack = client.recall(&Recall { query: "email preference".into(), budget: Some(500), ..Default::default() })?;
+/// # Ok(()) }
+/// ```
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct Remember {
+    /// Conversation or workflow thread identifier.
     pub thread: String,
+    /// Episode text to store and index.
     pub text: String,
+    /// Caller-chosen idempotency key for this step within the thread.
     pub step_id: String,
+    /// Optional entity identifiers mentioned in the episode.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub entities: Vec<String>,
+    /// Optional structured facts asserted by this episode.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub facts: Vec<Fact>,
+    /// Optional durability mode (`"synced"` or `"volatile"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub durability: Option<String>,
+    /// Optional visibility scope (`"private"` or `"tenant"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub visibility: Option<String>,
 }
@@ -39,18 +66,24 @@ pub struct Remember {
 /// `POST /v1/memory/recall`: context for a query within a token budget.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct Recall {
+    /// Natural-language query text to recall context for.
     pub query: String,
+    /// Maximum token budget for the returned context pack.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget: Option<u32>,
+    /// Optional thread identifier to prioritize or scope recall.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread: Option<String>,
+    /// Optional valid-time timestamp for bitemporal fact lookup.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub valid_at: Option<Version>,
+    /// Optional transaction-time version for point-in-time recall.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub known_at: Option<Version>,
     /// Answer only from a state that has this transaction time (412 until then).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_ts: Option<Version>,
+    /// Reference IDs already present in the prompt so recall avoids repeating them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub already: Vec<String>,
 }
@@ -58,21 +91,48 @@ pub struct Recall {
 /// `POST /v1/memory/feedback`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct Feedback {
+    /// Context pack identifier returned by [`Client::recall`](crate::Client::recall).
     pub pack: String,
+    /// Reference IDs from the pack that were used in the answer.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub used_refs: Vec<String>,
+    /// Optional answer text produced using the recalled pack.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
+    /// Optional outcome label (for example `"helpful"` or `"irrelevant"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
 }
 
 /// `POST /v1/state/put`: a document of agent state.
+///
+/// ```no_run
+/// use oliviadb::memory::StatePut;
+/// use oliviadb::{Client, Version};
+/// use serde_json::json;
+///
+/// # fn run(client: &Client) -> oliviadb::Result<()> {
+/// client.state_put(&StatePut {
+///     namespace: vec!["demo".into()],
+///     key: "k1".into(),
+///     value: json!({"n": 1}),
+///     ttl_ms: Some(60_000),
+///     expected_revision: Some(Version(0)),
+///     ..Default::default()
+/// })?;
+/// let _doc = client.state_get(&["demo"], "k1")?;
+/// # Ok(()) }
+/// ```
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
+#[allow(deprecated)] // derives touch deprecated `expected_version`
 pub struct StatePut {
+    /// Hierarchical namespace path segments for the document.
     pub namespace: Vec<String>,
+    /// Document key within [`namespace`](Self::namespace).
     pub key: String,
+    /// Arbitrary JSON value stored at `(namespace, key)`.
     pub value: Value,
+    /// Optional time-to-live in milliseconds before automatic expiry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ttl_ms: Option<u64>,
     /// `Some(Version(0))`: only if absent; else only if the document is at this revision (409
@@ -80,13 +140,16 @@ pub struct StatePut {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<Version>,
     /// The deprecated name of `expected_revision`: sent as it. Setting both is an error.
+    #[deprecated(since = "0.6.0", note = "use `expected_revision`")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_version: Option<Version>,
     /// Fields to index for search (`Some(vec![])`: none).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index: Option<Vec<String>>,
+    /// Optional precomputed embedding vector stored alongside the document.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vector: Option<Vec<f32>>,
+    /// Optional visibility scope (`"private"` or `"tenant"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub visibility: Option<String>,
 }
@@ -97,18 +160,26 @@ pub struct StatePut {
 pub enum StateOp {
     /// Add `by` to the number at `path` (a JSON pointer): `1.into()`, or a fraction.
     Inc {
+        /// JSON Pointer to the numeric field to increment.
         path: String,
+        /// Signed numeric delta to add.
         by: serde_json::Number,
     },
+    /// Set the JSON value at `path`.
     Set {
+        /// JSON Pointer to the field to set or create.
         path: String,
+        /// Replacement JSON value.
         value: Value,
     },
+    /// Remove the field at `path`.
     Remove {
+        /// JSON Pointer to the field to delete.
         path: String,
     },
     /// Merge an object into the document.
     Merge {
+        /// JSON object whose entries are merged into the document root.
         value: Value,
     },
 }
@@ -116,24 +187,34 @@ pub enum StateOp {
 /// The answer of [`Client::state_update`].
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct StateUpdated {
+    /// Resulting JSON document value after applying the operations.
     pub value: Value,
+    /// Store version at which the update committed.
     pub version: Version,
+    /// Number of optimistic retry attempts performed by the server.
     pub attempts: u32,
+    /// `true` if the server fell back to pessimistic locking after contention.
     pub pessimistic: bool,
 }
 
 /// `POST /v1/state/search`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct StateSearch {
+    /// Namespace prefix restricting which documents are searched.
     pub namespace_prefix: Vec<String>,
+    /// Optional text query for lexical, hybrid, or semantic search.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
+    /// Optional dense query embedding vector for vector similarity search.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vector: Option<Vec<f32>>,
+    /// Optional structured filter predicates on document fields.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filter: Option<serde_json::Map<String, Value>>,
+    /// Maximum number of matching items to return.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+    /// Number of leading matches to skip (prefer cursor paging via `state_search_page`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<u32>,
     /// Rank a text query by the server embedder's cosine only.
@@ -141,15 +222,16 @@ pub struct StateSearch {
     pub semantic: Option<bool>,
 }
 
-/// The request body of [`Client::state_put`]: the deprecated `expected_version` is sent as
-/// `expected_revision`; both set is an error.
+/// The request body of [`Client::state_put`]: the guard goes as `expected_version`, the name every
+/// server release reads (an old one ignores the newer name); setting both fields is an error.
+#[allow(deprecated)] // accepts deprecated `expected_version` for 0.7 compatibility
 fn state_put_body(p: &StatePut) -> Result<Value> {
     if p.expected_revision.is_some() && p.expected_version.is_some() {
         return Err(Error::Config("StatePut: set expected_revision or its deprecated alias expected_version, not both".into()));
     }
     let mut v = body(p)?;
-    if let Some(old) = v.as_object_mut().and_then(|o| o.remove("expected_version")) {
-        v["expected_revision"] = old;
+    if let Some(guard) = v.as_object_mut().and_then(|o| o.remove("expected_revision")) {
+        v["expected_version"] = guard;
     }
     Ok(v)
 }
@@ -186,10 +268,12 @@ impl Client {
         self.post("/v1/memory/recall", body(r)?, true)
     }
 
+    /// Expands one item reference `ref` from a previous recall `pack` (`POST /v1/memory/expand`).
     pub fn expand(&self, pack: &str, r#ref: &str) -> Result<Value> {
         self.post("/v1/memory/expand", json!({"pack": pack, "ref": r#ref}), true)
     }
 
+    /// Records recall feedback (used references, answer, outcome) for a pack (`POST /v1/memory/feedback`).
     pub fn feedback(&self, f: &Feedback) -> Result<Value> {
         self.post("/v1/memory/feedback", body(f)?, false)
     }
@@ -203,6 +287,7 @@ impl Client {
         )
     }
 
+    /// Retracts a previously asserted fact by `fact_id` with an optional `reason` (`POST /v1/memory/facts/retract`).
     pub fn retract(&self, fact_id: Version, reason: &str) -> Result<Value> {
         self.post("/v1/memory/facts/retract", json!({"fact_id": fact_id, "reason": reason}), false)
     }
@@ -278,6 +363,15 @@ impl Client {
             Some(k) => json!({"namespace": namespace, "key": k}),
             None => json!({"namespace": namespace, "prefix": true}),
         };
+        let v: Value = self.post("/v1/state/delete", b, false)?;
+        v["deleted"].as_u64().ok_or_else(|| Error::Decode(format!("state_delete: {v}")))
+    }
+
+    /// Delete one of your two documents of a key: `visibility` is `"private"` or `"tenant"`
+    /// (without it, [`Client::state_delete`] takes the private one first). The number deleted. A
+    /// server before 0.7.1 refuses it with a 422 and deletes nothing.
+    pub fn state_delete_visible(&self, namespace: &[&str], key: &str, visibility: &str) -> Result<u64> {
+        let b = json!({"namespace": namespace, "key": key, "visibility": visibility});
         let v: Value = self.post("/v1/state/delete", b, false)?;
         v["deleted"].as_u64().ok_or_else(|| Error::Decode(format!("state_delete: {v}")))
     }
@@ -367,7 +461,9 @@ impl Client {
 /// One page of an agent state listing and the cursor of the next (`None` on the last page).
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatePage<T> {
+    /// Items returned on this page.
     pub items: Vec<T>,
+    /// Opaque continuation cursor for the next page, or `None` after the last page.
     pub next: Option<String>,
 }
 
@@ -398,13 +494,14 @@ mod state_revision_tests {
         StatePut { namespace: vec!["n".into()], key: "k".into(), value: json!({}), ..Default::default() }
     }
 
-    /// OliviaDB/oliviadb#257: the revision is sent under its name; the old field maps to it.
+    /// OliviaDB/oliviadb#257: either field is sent as `expected_version`, which every server reads.
     #[test]
-    fn expected_revision_is_sent_and_the_old_name_maps_to_it() {
+    #[allow(deprecated)] // tests deprecated expected_version mapping
+    fn the_guard_goes_under_the_name_every_server_reads() {
         let b = state_put_body(&StatePut { expected_revision: Some(Version(3)), ..put() }).unwrap();
-        assert_eq!((b["expected_revision"].clone(), b.get("expected_version")), (json!(3), None));
+        assert_eq!((b["expected_version"].clone(), b.get("expected_revision")), (json!(3), None));
         let b = state_put_body(&StatePut { expected_version: Some(Version(0)), ..put() }).unwrap();
-        assert_eq!((b["expected_revision"].clone(), b.get("expected_version")), (json!(0), None));
+        assert_eq!((b["expected_version"].clone(), b.get("expected_revision")), (json!(0), None));
         assert!(state_put_body(&StatePut { expected_revision: Some(Version(1)), expected_version: Some(Version(1)), ..put() }).is_err());
     }
 }

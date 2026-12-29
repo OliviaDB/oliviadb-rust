@@ -124,9 +124,11 @@ pub enum Twin {
     /// By its ordinal (`key.ord` of a node read): stable.
     Ord(String),
     /// The n-th twin with that key now, from 0.
+    #[deprecated(since = "0.7.1", note = "a position names another node after a concurrent insert or delete: use `Twin::Ord`")]
     At(u32),
 }
 
+#[allow(deprecated)] // the variant still works
 impl Twin {
     /// The suffix of the path level: `~<ordinal>` or `@<n>`.
     pub fn suffix(&self) -> String {
@@ -140,8 +142,10 @@ impl Twin {
 /// Where an insert puts a new twin among the twins with its key.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Position {
+    /// Append after all existing twins with the same key.
     #[default]
     Last,
+    /// Insert before all existing twins with the same key.
     First,
     /// Before the twin with this ordinal.
     Before(String),
@@ -149,6 +153,7 @@ pub enum Position {
     After(String),
 }
 
+#[allow(deprecated)]
 impl Position {
     /// Before the twin `t` names by its ordinal (its stable identity); `None` for [`Twin::At`],
     /// which names no one twin.
@@ -186,11 +191,15 @@ fn none<R>() -> Option<R> {
 /// A node as a read shows it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Node<F, K> {
+    /// Canonical slash-separated path of the node.
     pub path: String,
+    /// Decoded key object for this node's level.
     pub key: K,
+    /// Decoded non-key fields visible to the caller's profile.
     pub fields: F,
     /// The layout the node was written with.
     pub layout: String,
+    /// Store version at which this node was read, if included in the response.
     #[serde(default)]
     pub version: Option<Version>,
 }
@@ -198,9 +207,11 @@ pub struct Node<F, K> {
 /// One page of a listing.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Page<T> {
+    /// Nodes returned on this page.
     pub nodes: Vec<T>,
     /// Give it as `after` for the next page; `None` after the last.
     pub next: Option<String>,
+    /// Store version at which this page was read.
     pub version: Version,
 }
 
@@ -218,35 +229,46 @@ pub struct PageOpts {
 /// An insert's or update's answer.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Written {
+    /// Canonical path of the inserted or updated node.
     pub path: String,
+    /// Store version at which the write committed.
     pub version: Version,
 }
 
 /// A delete's answer.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Deleted {
+    /// Canonical path of the deleted root of the removed subtree.
     pub path: String,
     /// Nodes deleted, the subtree's included.
     pub deleted: u64,
+    /// Store version at which the delete committed.
     pub version: Version,
 }
 
 /// A search result.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Hit<F, K> {
+    /// Canonical path of the matched node.
     pub path: String,
+    /// Decoded key object of the matched node.
     pub key: K,
+    /// Decoded fields of the matched node.
     pub fields: F,
+    /// Layout fingerprint with which the node was written.
     pub layout: String,
+    /// Relevance score assigned by the server.
     pub score: f64,
 }
 
 /// The answer of a search: ranked results within the token budget.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Search<H> {
+    /// Ranked search hits returned within the token budget.
     pub results: Vec<H>,
     /// Tokens the results take (within the budget).
     pub tokens: u64,
+    /// Store version at which the search ran.
     pub version: Version,
 }
 
@@ -265,14 +287,19 @@ pub struct LookupHit<R> {
 /// The answer of a lookup through an index.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Lookup<R> {
+    /// Name of the index that answered the lookup.
     pub index: String,
+    /// Matching index hits in index order.
     pub results: Vec<LookupHit<R>>,
+    /// Store version at which the lookup ran.
     pub version: Version,
     /// An index maintained after the commit: `pending` when newer changes are not in it yet.
     #[serde(rename = "async", default)]
     pub asynchronous: bool,
+    /// Highest store version applied to an asynchronous index so far, if applicable.
     #[serde(default)]
     pub applied_through: Option<Version>,
+    /// `Some(true)` if an asynchronous index has unapplied commits pending.
     #[serde(default)]
     pub pending: Option<bool>,
 }
@@ -281,8 +308,11 @@ pub struct Lookup<R> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Op {
+    /// Node was newly inserted.
     Insert,
+    /// Existing node was updated or replaced.
     Replace,
+    /// Node was deleted.
     Delete,
 }
 
@@ -293,15 +323,23 @@ pub struct Change<F, K> {
     pub key: String,
     /// Resume after this record with it.
     pub position: String,
+    /// Aggregate collection name containing the changed node.
     pub collection: String,
+    /// Canonical path of the changed node.
     pub path: String,
+    /// Decoded key object of the changed node.
     pub node_key: K,
+    /// Mutation kind applied to the node.
     pub op: Op,
+    /// Store version at which the change committed.
     pub version: Version,
+    /// Node fields before the mutation (`None` on insert or when omitted).
     #[serde(default = "none")]
     pub before: Option<F>,
+    /// Node fields after the mutation (`None` on delete or when omitted).
     #[serde(default = "none")]
     pub after: Option<F>,
+    /// Layout fingerprint of the latest version shown in the change record, if present.
     #[serde(default)]
     pub layout: Option<String>,
     /// The data subject was erased: no fields can be shown.
@@ -312,6 +350,7 @@ pub struct Change<F, K> {
 /// A batch of the change stream.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Changes<C> {
+    /// Ordered change records returned in this batch.
     pub changes: Vec<C>,
     /// Where to go on from.
     pub position: String,
@@ -333,10 +372,18 @@ pub fn enc(s: &str) -> String {
 }
 
 /// A query string being built: `?k=v&k=v`, values encoded with [`enc`].
+///
+/// ```
+/// use oliviadb::typed::Query;
+/// let mut q = Query::default();
+/// q.add("from", "A/1");
+/// assert_eq!(q.as_str(), "?from=A%2F1");
+/// ```
 #[derive(Debug, Default, Clone)]
 pub struct Query(String);
 
 impl Query {
+    /// Appends key `k` and percent-encoded value `v` to this query string.
     pub fn add(&mut self, k: &str, v: &str) {
         self.0.push(if self.0.is_empty() { '?' } else { '&' });
         self.0.push_str(k);
@@ -367,6 +414,7 @@ mod tests {
         assert_eq!(q.as_str(), "?path=Customer%2F%2A%2FAccount&from=start");
     }
 
+    #[allow(deprecated)]
     #[test]
     fn twin_and_position() {
         assert_eq!(Twin::Ord("1f".into()).suffix(), "~1f");

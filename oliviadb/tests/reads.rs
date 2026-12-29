@@ -4,6 +4,7 @@
 //! aggregate}]`) are those of `GET /v1/aggregates/{path}` in the server's OpenAPI description. The
 //! transport is a fake.
 
+#![allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb
 use oliviadb::dsl::doc_fixture::{Note, Notes};
 use oliviadb::dsl::{Conn, Db, Field};
 use oliviadb::{Error, Result, Transport};

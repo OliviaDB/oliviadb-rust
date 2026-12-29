@@ -3,6 +3,7 @@
 //! after its `next`, at the first page's version; `None` after the last. The server's answers are
 //! written here from the HTTP API's listing form (`nodes`, `next`, `version`).
 
+#![allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb
 use oliviadb::dsl::doc_fixture::Notes;
 use oliviadb::dsl::{Conn, Db};
 use oliviadb::{Result, Transport};

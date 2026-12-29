@@ -37,11 +37,20 @@
 //! many requests at once, each on its own stream. Answers never cross between threads:
 //! `tests/concurrency.rs` runs transactions and reads on one client from many threads.
 
+#![deny(missing_docs)]
+
 #[cfg(feature = "async")]
 pub mod aio;
 mod cleartext;
+mod cursor;
 pub mod dsl;
+#[cfg(feature = "embedded")]
+pub mod embedded;
 mod error;
+mod interop;
+pub mod model;
+mod token;
+pub use token::TokenSource;
 pub mod native;
 mod num;
 pub mod schema;
@@ -65,7 +74,7 @@ pub mod memory;
 pub use error::{Cause, Conflict, Error, ErrorKind, Members, PositionExpired, Problem, Refusal, Result};
 pub use num::{Int64, Uint64, Version};
 #[cfg(feature = "derive")]
-pub use oliviadb_derive::Node;
+pub use oliviadb_derive::{Node, Value, Variant};
 pub use trace::{new_traceparent, Protocol, RequestEvent, Traceparent};
 pub use txnid::{new_txn_id, txn_route};
 pub use typed::Transport;

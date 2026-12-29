@@ -184,9 +184,9 @@ dependencies = [
 
 [[package]]
 name = "oliviadb"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "num-bigint",
  "num-traits",
  "oliviadb-derive",
@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "oliviadb-derive"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "proc-macro2",
  "quote",

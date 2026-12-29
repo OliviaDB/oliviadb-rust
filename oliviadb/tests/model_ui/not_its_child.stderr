@@ -1,0 +1,20 @@
+error[E0271]: type mismatch resolving `<Posting as Child>::Parent == Card`
+  --> tests/model_ui/not_its_child.rs:42:47
+   |
+42 |     let _ = db.reference::<Card>("1").child::<Posting>("p");
+   |                                               ^^^^^^^ type mismatch resolving `<Posting as Child>::Parent == Card`
+   |
+note: expected this to be `Card`
+  --> tests/model_ui/not_its_child.rs:19:23
+   |
+19 | #[olv(child, parent = Account, unique, model)]
+   |                       ^^^^^^^
+note: required by a bound in `Address::<T>::child`
+  --> src/model/db.rs
+   |
+   | impl<T: Entity> Address<T> {
+   |     /// The address of a child: `db.reference::<Customer>("C1").child::<Order>("o-1")`.
+   |     pub fn child<C: Entity>(&self, key: impl Into<C::Key>) -> Address<C>
+   |     where
+   |         C::Source: Child<Parent = T>,
+   |                          ^^^^^^^^^^ required by this bound in `Address::<T>::child`

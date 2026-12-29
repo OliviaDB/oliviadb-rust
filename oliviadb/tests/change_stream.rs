@@ -3,6 +3,7 @@
 //! credit granted as records are taken, and the named error of a position that expired. In-process
 //! peers that answer as the spec says.
 
+#![allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb
 use oliviadb::dsl::{AnyModel, CanWatch, Conn, Db, Path, Raw};
 use oliviadb::native::Native;
 use oliviadb::{Error, Transport};

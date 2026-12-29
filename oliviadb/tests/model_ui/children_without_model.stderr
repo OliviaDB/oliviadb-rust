@@ -1,0 +1,5 @@
+error: postings: `children` and `version` are alone on a field of a `model` struct
+ --> tests/model_ui/children_without_model.rs:8:5
+  |
+8 |     #[olv(children)]
+  |     ^

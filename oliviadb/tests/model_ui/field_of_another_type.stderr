@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+  --> tests/model_ui/field_of_another_type.rs:43:31
+   |
+43 |     let _ = tx.increment(&at, Account::BALANCE, Decimal::from_i64(1));
+   |                ---------      ^^^^^^^^^^^^^^^^ expected `Field<Card, _>`, found `Field<Account, Decimal>`
+   |                |
+   |                arguments to this method are incorrect
+   |
+   = note: expected struct `Field<Card, _>`
+              found struct `Field<Account, oliviadb::model::Decimal>`
+note: method defined here
+  --> src/model/db.rs
+   |
+   |     pub fn increment<T: Writable, V: Numeric>(&mut self, target: &impl Target<T>, field: Field<T, V>, amount: V::Amount) -> Result...
+   |            ^^^^^^^^^

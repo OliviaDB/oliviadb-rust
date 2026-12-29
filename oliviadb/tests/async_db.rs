@@ -3,6 +3,7 @@
 //! blocking pool, a listing as a `Stream`, one snapshot over the pages, and a loop that is not
 //! blocked while a request waits. The server's answers are written here from the HTTP API's
 //! listing form (`nodes`, `next`, `version`); the transport is a fake.
+#![allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb
 #![cfg(feature = "async")]
 
 use oliviadb::aio::AsyncDb;

@@ -3,6 +3,7 @@
 //! transaction function waits 1 ms to min(20 * 2^(k-1), 200) ms, so writers of one record do not
 //! push each other out.
 
+#![allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb
 use oliviadb::dsl::doc_fixture::NotePath;
 use oliviadb::dsl::{Conn, Db};
 use oliviadb::{Result, Transport};

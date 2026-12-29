@@ -17,7 +17,7 @@ pub fn new_txn_id(paths: &[&str]) -> String {
     let route = txn_route(paths);
     let mut raw = vec![0u8; 17];
     raw[0] = 1;
-    getrandom::getrandom(&mut raw[1..]).expect("the operating system's random source");
+    getrandom::fill(&mut raw[1..]).expect("the operating system's random source");
     raw.extend_from_slice(route.as_bytes());
     base64url(&raw)
 }

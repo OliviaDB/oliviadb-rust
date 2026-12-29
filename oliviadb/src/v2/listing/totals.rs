@@ -213,6 +213,11 @@ fn aggregate<'v>(v: &'v Value, op: &str, name: &str) -> Result<&'v Value> {
     v.get("aggregate").filter(|a| a.is_object()).ok_or_else(|| Error::Decode(format!("{op} of {name}: no aggregate in the answer")))
 }
 
+/// The names the request gives the keys.
+pub(crate) fn names<'a, T>(keys: &[&'a dyn Key<T>]) -> Vec<&'a str> {
+    keys.iter().map(|k| k.name()).collect()
+}
+
 pub(crate) fn count<T, B, C>(conn: &Conn, l: &Listing<T, B, C>) -> Result<u64> {
     let mut n = 0u64;
     answers(conn, &l.q, &[], &mut |v| {
@@ -267,9 +272,8 @@ pub(crate) fn extreme<T, B, C, V: Wire + PartialOrd, K: Orderable>(conn: &Conn, 
     Ok(best)
 }
 
-pub(crate) fn groups<T, B, C, S: Amount>(conn: &Conn, l: &Listing<T, B, C>, keys: &[&dyn Key<T>], sum: Option<&str>) -> Result<Vec<Group<T, S>>> {
-    let names: Vec<&str> = keys.iter().map(|k| k.name()).collect();
-    let mut distinct = names.clone();
+pub(crate) fn groups<T, B, C, S: Amount>(conn: &Conn, l: &Listing<T, B, C>, names: &[&str], sum: Option<&str>) -> Result<Vec<Group<T, S>>> {
+    let mut distinct = names.to_vec();
     distinct.sort_unstable();
     distinct.dedup();
     if !(1..=4).contains(&names.len()) || distinct.len() != names.len() {

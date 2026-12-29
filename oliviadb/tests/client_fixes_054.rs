@@ -3,6 +3,7 @@
 //! form: two conditions on one field (OliviaDB/oliviadb#316), a page's `next` given back to
 //! `after` without a second encoding (#346), and a version that is never defaulted to 0 (#349).
 
+#![allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb
 use oliviadb::dsl::doc_fixture::Notes;
 use oliviadb::dsl::{Cmp, Conn, Db, Where};
 use oliviadb::{Result, Transport};

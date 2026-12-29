@@ -4,6 +4,8 @@
 //! Expected values follow from the writes made here and the API's documented forms (decimals at
 //! their scale, twins in insertion order, listings in key order).
 
+#![allow(deprecated)] // tests API 1 generated client
+
 use sdk_sdk::*;
 
 fn main() {

@@ -5,6 +5,7 @@
 //! does). The answers are written here from the HTTP API's forms (`nodes`, `next`, `version`; the
 //! 403 names the grant as `network-api.md` "Problem documents" shows).
 
+#![allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb
 use oliviadb::dsl::doc_fixture::Notes;
 use oliviadb::dsl::{Conn, Db};
 use oliviadb::{Result, Transport};

@@ -1,0 +1,5 @@
+error: a field and a condition give the constant FUNDS
+ --> tests/model_ui/constant_clash.rs:4:35
+  |
+4 | #[olv(aggregate, model, condition(funds = "after funds >= 0"))]
+  |                                   ^^^^^

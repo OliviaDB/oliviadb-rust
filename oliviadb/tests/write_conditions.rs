@@ -5,6 +5,7 @@
 //! `minus`, `coalesce`, `if_version` with `scope`, `returning` as true or field names. The debit is the
 //! manual's own example.
 
+#![allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb
 use oliviadb::dsl::{CanDelete, CanGet, CanUpdate, Cmp, Conn, Db, Guards, Model, NodePath, Operand, Patch, Path, Raw, Where};
 use oliviadb::{Error, Result, Transport, Version};
 use serde_json::{json, Map, Value};

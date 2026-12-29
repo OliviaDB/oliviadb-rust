@@ -71,7 +71,12 @@ pub enum AttemptError<E> {
     Unsent(E),
     /// The server refused and said so: 429 or 503 with `retryable: true`; `retry_after` is the
     /// delay it requires, from the body (both transports).
-    Refused { error: E, retry_after: Option<Duration> },
+    Refused {
+        /// Underlying transport or server error.
+        error: E,
+        /// Optional server-requested backoff delay before retrying.
+        retry_after: Option<Duration>,
+    },
     /// Bytes may have reached the server and no reply came: reply lost, cancelled after the
     /// write, 504.
     Lost(E),
@@ -85,7 +90,12 @@ pub enum RetryError<E> {
     /// A write may or may not have happened. Never retried; non-transient.
     OutcomeUnknown(E),
     /// The server's required delay is longer than the budget left.
-    RateLimited { error: E, retry_after: Duration },
+    RateLimited {
+        /// Underlying rate-limit error returned by the server.
+        error: E,
+        /// Backoff delay requested by the server that exceeded the remaining budget.
+        retry_after: Duration,
+    },
     /// The send ceiling or the deadline was reached; the last error.
     Exhausted(E),
     /// A definite failure.

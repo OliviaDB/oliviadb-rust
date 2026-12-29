@@ -114,13 +114,13 @@ fn state_documents_and_concurrent_updates() {
         .state_put(&StatePut { namespace: vec![ns.clone(), "t".into()], key: "a".into(), value: json!({"n": 1, "who": "ann"}), ..Default::default() })
         .unwrap();
     assert!(v["version"].is_number() || v["version"].is_string(), "{v}");
-    // expected_version 0: only if absent -> a conflict now.
+    // expected_revision 0: only if absent -> a conflict now.
     let e = c
         .state_put(&StatePut {
             namespace: vec![ns.clone(), "t".into()],
             key: "a".into(),
             value: json!({}),
-            expected_version: Some(Version(0)),
+            expected_revision: Some(Version(0)),
             ..Default::default()
         })
         .unwrap_err();
@@ -226,6 +226,7 @@ fn watch_events_arrive_and_resume() {
     assert_eq!(next.id.as_deref(), Some("1"));
 }
 
+#[allow(deprecated)]
 #[test]
 fn native_aggregates_reads_writes_and_transactions() {
     let Some(c) = client() else { return };
@@ -439,4 +440,17 @@ async fn async_native_find_is_answered_by_the_servers_index() {
     let e = n.find("Shelf/Book", &["price"], &["2"], &[]).await.unwrap_err();
     assert_eq!(e.status(), Some(422), "{e}");
     assert!(matches!(n.find("Shelf/Book", &[], &[], &[]).await, Err(oliviadb::Error::Config(_))));
+}
+
+#[test]
+fn state_delete_of_one_visibility() {
+    let Some(c) = client() else { return };
+    let ns = format!("rs-visibility-{}-{}", std::process::id(), std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos());
+    for (visibility, of) in [("private", "me"), ("tenant", "all")] {
+        let put =
+            StatePut { namespace: vec![ns.clone()], key: "k".into(), value: json!({ "of": of }), visibility: Some(visibility.into()), ..Default::default() };
+        c.state_put(&put).unwrap();
+    }
+    assert_eq!(c.state_delete_visible(&[ns.as_str()], "k", "tenant").unwrap(), 1);
+    assert_eq!(c.state_get(&[ns.as_str()], "k").unwrap().unwrap()["value"], json!({"of": "me"}));
 }

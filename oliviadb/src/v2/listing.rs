@@ -8,7 +8,8 @@ use super::keytext::encode_part;
 use super::{FindHit, Version, Wire, WireError};
 pub use crate::dsl::Snapshot;
 pub(crate) mod totals;
-use crate::error::{Error, Result};
+use crate::cursor::{self, Identity};
+use crate::error::{Error, Result, NOT_A_CURSOR};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -76,6 +77,13 @@ pub fn child_path(parents: &[&dyn NodeKey], leaf: &str) -> Result<String> {
 }
 
 /// Where a listing goes on: opaque text, to be stored and given back to [`Listing::after`].
+///
+/// ```
+/// use oliviadb::v2::Cursor;
+///
+/// let c = Cursor::new("opaque-token");
+/// assert_eq!(c.to_string(), "opaque-token");
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cursor(String);
 
@@ -85,19 +93,22 @@ impl Cursor {
         Cursor(text.into())
     }
 
-    fn of(listing: &str, order: &str, version: &str, after: &str) -> Cursor {
-        let raw = serde_json::json!([listing, order, version, after]).to_string();
-        Cursor(raw.bytes().map(|b| format!("{b:02x}")).collect())
+    pub(crate) fn text(&self) -> &str {
+        &self.0
     }
 
-    fn parts(&self) -> Result<[String; 4]> {
-        let bad = || Error::Config("this text is not a cursor of a listing".into());
+    fn of(listing: &Identity, state: &str, after: &str) -> Cursor {
+        Cursor(cursor::write(listing, state, after))
+    }
+
+    /// `[listing, order, state, next]` of a cursor of a 0.7.0 client: hex of a JSON array, no checksum.
+    fn older(&self) -> Option<[String; 4]> {
         let t = self.0.as_str();
         if t.len() & 1 == 1 {
-            return Err(bad());
+            return None;
         }
-        let bytes = (0..t.len()).step_by(2).map(|i| t.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok()).ok_or_else(bad));
-        serde_json::from_slice(&bytes.collect::<Result<Vec<u8>>>()?).map_err(|_| bad())
+        let bytes = (0..t.len()).step_by(2).map(|i| t.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok()));
+        serde_json::from_slice(&bytes.collect::<Option<Vec<u8>>>()?).ok()
     }
 }
 
@@ -125,7 +136,7 @@ impl<T> Clone for Source<T> {
 }
 
 /// What a listing asks for, without the types of its options.
-struct Query<T> {
+pub(super) struct Query<T> {
     path: String,
     source: Source<T>,
     state_allowed: bool,
@@ -195,6 +206,16 @@ impl<T> Query<T> {
         }
     }
 
+    /// What a cursor is bound to.
+    fn identity(&self) -> Identity<'_> {
+        let (index, key) = match &self.source {
+            Source::Index { name, key, .. } => (Some(*name), Some(key.as_str())),
+            Source::Nodes(_) => (None, None),
+        };
+        let order = if self.desc { "desc" } else { "asc" };
+        [Some(&self.path), index, key, self.from.as_deref(), self.to.as_deref(), Some(order), self.where_.as_deref()]
+    }
+
     /// What a cursor names: the path, or the index and its leading parts.
     fn id(&self) -> String {
         match &self.source {
@@ -226,7 +247,7 @@ impl<T, B: Bound, C: Cond> Listing<T, B, C> {
         }
         let after = cuts.get(&self.q.path)?;
         let version = if self.q.state_allowed { version.to_string() } else { String::new() };
-        let cursor = Cursor::of(&self.q.path, "asc", &version, after);
+        let cursor = Cursor::of(&self.q.identity(), &version, after);
         Some(self.after(cursor))
     }
 
@@ -321,9 +342,29 @@ pub struct Page<T> {
 }
 
 impl<T> Page<T> {
+    /// Returns `true` when another page may follow (`cursor().is_some()`).
     pub fn has_more(&self) -> bool {
         self.cursor.is_some()
     }
+}
+
+/// The query of a listing, and of the page after `page` (`None` after the last).
+#[cfg(feature = "async")]
+pub(super) fn query_of<T, B, C>(listing: &Listing<T, B, C>) -> Query<T> {
+    listing.q.clone()
+}
+
+#[cfg(feature = "async")]
+pub(super) fn after<T>(page: &Page<T>) -> Option<Query<T>> {
+    let cursor = page.cursor.as_ref()?;
+    let mut q = page.query.clone();
+    q.after = Some(cursor.clone());
+    Some(q)
+}
+
+#[cfg(feature = "async")]
+pub(super) fn read<T>(conn: &crate::dsl::Conn, q: &Query<T>) -> Result<Page<T>> {
+    read_page(conn, q)
 }
 
 fn read_page<T>(conn: &crate::dsl::Conn, q: &Query<T>) -> Result<Page<T>> {
@@ -343,10 +384,18 @@ fn read_page<T>(conn: &crate::dsl::Conn, q: &Query<T>) -> Result<Page<T>> {
     add("from", &q.from);
     add("to", &q.to);
     if let Some(c) = &q.after {
-        let [of, o, version, after] = c.parts()?;
-        if of != id || o != order {
-            return Err(Error::Config(format!("the cursor is of another listing or order ({of} {o}), not of {id} {order}")));
-        }
+        let (version, after) = match cursor::read(&q.identity(), c.text()) {
+            Some(found) => found,
+            None => {
+                let Some([of, o, version, after]) = c.older() else {
+                    return Err(Error::Config(NOT_A_CURSOR.into()));
+                };
+                if of != id || o != order {
+                    return Err(Error::Config(format!("the cursor is of another listing or order ({of} {o}), not of {id} {order}")));
+                }
+                (version, after)
+            }
+        };
         pinned = pinned.or_else(|| Some(version).filter(|v| !v.is_empty()));
         if pinned.is_none() && q.snapshot == Some(Snapshot::Required) {
             return Err(Error::Config("the cursor carries no state: it is of a listing read without one".into()));
@@ -378,7 +427,7 @@ fn read_page<T>(conn: &crate::dsl::Conn, q: &Query<T>) -> Result<Page<T>> {
     if pinned.is_none() && (q.state_allowed || q.snapshot == Some(Snapshot::Required)) {
         pinned = Some(version.to_string());
     }
-    let cursor = next.map(|n| Cursor::of(&id, order, pinned.as_deref().unwrap_or(""), &n));
+    let cursor = next.map(|n| Cursor::of(&q.identity(), pinned.as_deref().unwrap_or(""), &n));
     Ok(Page { items, cursor, one_state, version, query: q.clone() })
 }
 
@@ -419,6 +468,7 @@ impl<T, R> Include<T, R> {
 
 /// A page and the nodes a reference field of its items names.
 pub struct Included<'p, T, R> {
+    /// Source page whose references were resolved.
     pub page: &'p Page<T>,
     /// The targets that were read, by the reference's text.
     pub targets: BTreeMap<String, R>,
@@ -435,44 +485,81 @@ impl<T, R> Included<'_, T, R> {
     }
 }
 
-pub(super) fn include<'p, T, R>(conn: &crate::dsl::Conn, page: &'p Page<T>, include: &Include<T, R>) -> Result<Included<'p, T, R>> {
-    let mut texts: Vec<&str> = vec![];
+/// The references of a page to read, and how to read them.
+pub(super) struct Wanted<R> {
+    texts: Vec<String>,
+    paths: Vec<String>,
+    as_of: Option<String>,
+    read: fn(&Value) -> std::result::Result<R, WireError>,
+    state_allowed: bool,
+    required: bool,
+    one_state: bool,
+}
+
+/// The targets read and those that failed.
+pub(super) struct Found<R> {
+    targets: BTreeMap<String, R>,
+    failed: BTreeMap<String, Error>,
+    one_state: bool,
+}
+
+pub(super) fn wanted<T, R>(page: &Page<T>, include: &Include<T, R>) -> Result<Wanted<R>> {
+    let mut texts: Vec<String> = vec![];
     let mut seen = BTreeSet::new();
     for text in page.items.iter().filter_map(include.reference).filter(|t| !t.is_empty()) {
         if seen.insert(text) {
-            texts.push(text);
+            texts.push(text.to_string());
         }
     }
     let q = &page.query;
     let pinned = q.state_allowed || q.snapshot == Some(Snapshot::Required);
+    let paths = texts.iter().map(|t| include.path(t)).collect::<Result<Vec<_>>>()?;
+    Ok(Wanted {
+        one_state: page.one_state && (q.state_allowed || texts.is_empty()),
+        as_of: pinned.then(|| page.version.to_string()),
+        read: include.read,
+        state_allowed: q.state_allowed,
+        required: q.snapshot == Some(Snapshot::Required),
+        texts,
+        paths,
+    })
+}
+
+pub(super) fn fetch<R>(conn: &crate::dsl::Conn, wanted: Wanted<R>) -> Result<Found<R>> {
     let (mut targets, mut failed) = (BTreeMap::new(), BTreeMap::new());
-    for chunk in texts.chunks(100) {
-        let paths = chunk.iter().map(|t| include.path(t)).collect::<Result<Vec<_>>>()?;
-        let mut body = serde_json::Map::from_iter([("paths".to_string(), Value::from(paths))]);
-        if pinned {
-            body.insert("as_of".into(), page.version.to_string().into());
+    for (texts, paths) in wanted.texts.chunks(100).zip(wanted.paths.chunks(100)) {
+        let mut body = serde_json::Map::from_iter([("paths".to_string(), Value::from(paths.to_vec()))]);
+        if let Some(v) = &wanted.as_of {
+            body.insert("as_of".into(), v.clone().into());
         }
         let v = conn.v2_batch_get(&Value::Object(body))?;
-        let results = v["results"].as_array().filter(|r| r.len() == chunk.len());
-        let results = results.ok_or_else(|| Error::Decode(format!("batchGet: {v} for {} paths", chunk.len())))?;
-        for (text, r) in chunk.iter().zip(results) {
+        let results = v["results"].as_array().filter(|r| r.len() == texts.len());
+        let results = results.ok_or_else(|| Error::Decode(format!("batchGet: {v} for {} paths", texts.len())))?;
+        for (text, r) in texts.iter().zip(results) {
             match r["status"].as_u64() {
                 Some(200) => {
-                    let node = (include.read)(&r["node"]).map_err(|e| Error::Decode(e.0))?;
-                    targets.insert(text.to_string(), node);
+                    let node = (wanted.read)(&r["node"]).map_err(|e| Error::Decode(e.0))?;
+                    targets.insert(text.clone(), node);
                 }
                 s => {
                     let error = crate::dsl::api(s.unwrap_or(0) as u16, &r["error"]);
-                    if q.snapshot == Some(Snapshot::Required) && !q.state_allowed {
+                    if wanted.required && !wanted.state_allowed {
                         return Err(error);
                     }
-                    failed.insert(text.to_string(), error);
+                    failed.insert(text.clone(), error);
                 }
             }
         }
     }
-    let one_state = page.one_state && (q.state_allowed || texts.is_empty());
-    Ok(Included { page, targets, failed, one_state })
+    Ok(Found { targets, failed, one_state: wanted.one_state })
+}
+
+pub(super) fn included<T, R>(page: &Page<T>, found: Found<R>) -> Included<'_, T, R> {
+    Included { page, targets: found.targets, failed: found.failed, one_state: found.one_state }
+}
+
+pub(super) fn include<'p, T, R>(conn: &crate::dsl::Conn, page: &'p Page<T>, include: &Include<T, R>) -> Result<Included<'p, T, R>> {
+    Ok(included(page, fetch(conn, wanted(page, include)?)?))
 }
 
 /// Every item of a listing, a page at a time; a page that cannot be read is the last item, an error.

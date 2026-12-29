@@ -16,7 +16,9 @@ use crate::Error;
 /// Which protocol a request went over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
+    /// HTTP/HTTPS network API request.
     Http,
+    /// Binary native-protocol request.
     Native,
 }
 
@@ -29,12 +31,19 @@ pub enum Protocol {
 /// (`GET`, `TXN`, `BATCH_GET`...). `traceparent` is the header the request carried.
 #[derive(Debug)]
 pub struct RequestEvent<'a> {
+    /// Transport protocol used for the request.
     pub protocol: Protocol,
+    /// HTTP verb or native protocol route name (`GET`, `TXN`, `BATCH_GET`, ...).
     pub method: &'a str,
+    /// Request URL path or native target path.
     pub path: &'a str,
+    /// HTTP status code (200 for successful native reads, 0 on pre-response transport failure).
     pub status: u16,
+    /// End-to-end duration of the call, including any internal retries.
     pub duration: Duration,
+    /// W3C `traceparent` value sent with the request, if configured.
     pub traceparent: Option<&'a str>,
+    /// Error returned by the call, or `None` on success.
     pub error: Option<&'a Error>,
 }
 
@@ -45,8 +54,11 @@ pub struct RequestEvent<'a> {
 /// [`Error::outcome_unknown`].
 #[derive(Debug)]
 pub struct RetryEvent<'a> {
+    /// Transport protocol used for the retried request.
     pub protocol: Protocol,
+    /// HTTP verb or native protocol route name.
     pub method: &'a str,
+    /// Request URL path or native target path.
     pub path: &'a str,
     /// The attempt that failed, from 1.
     pub attempt: usize,

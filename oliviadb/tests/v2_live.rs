@@ -4,7 +4,9 @@
 //! are those of spec `native-protocol.md` 4.10 and 4.11.
 
 use oliviadb::dsl::Cmp;
-use oliviadb::dsl::{month, AnyModel, CanFilter, CanList, CanWatch, ChangeStream, CollPath, Conn, Db as Typed, Field, Model, NewNode, Path, Raw, Where};
+#[allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb interop alongside v2
+use oliviadb::dsl::Db as Typed;
+use oliviadb::dsl::{month, AnyModel, CanFilter, CanList, CanWatch, ChangeStream, CollPath, Conn, Field, Model, NewNode, Path, Raw, Where};
 use oliviadb::v2::db::{Condition, Db, Fields, Guards, IdempotencyKey, NodeKey};
 use oliviadb::v2::{Version, WireError};
 use oliviadb::{Client, Refusal};
@@ -329,6 +331,7 @@ impl CanFilter for Shelves {
 
 /// Scenario "group_by" (OliviaDB/oliviadb#324; spec native-protocol.md 4.6 and 4.7).
 #[test]
+#[allow(deprecated)] // tests API 1 dsl::Db group_by alongside v2
 fn a_listing_is_grouped_by_fields_and_dates_in_one_walk() {
     let Some(s) = server("group") else { return };
     let v2 = db(&s);
@@ -498,6 +501,7 @@ fn a_change_stream_loses_nothing_whatever_the_pace_of_its_reader() {
 /// tokio, and `Watch::stream_async`. Dropping it ends it.
 #[cfg(feature = "async")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb change stream alongside v2
 async fn an_async_change_stream_is_the_same_stream() {
     let Some(s) = server("watch-async") else { return };
     let writer = std::sync::Arc::new(db(&s));
@@ -553,6 +557,7 @@ impl oliviadb::dsl::CanDelete for ShelfAt {}
 /// by someone else before the commit refuses it, the function runs again and commits; the key of a
 /// committed transaction answers its stored result, another one nothing.
 #[test]
+#[allow(deprecated)] // tests API 1 dsl::Db transactions alongside v2
 fn a_transaction_checks_what_it_read_and_its_key_is_asked_for_later() {
     let Some(s) = server("txn-read") else { return };
     let writer = db(&s);

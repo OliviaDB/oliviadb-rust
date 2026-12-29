@@ -1,0 +1,433 @@
+{
+ "$comment": "Multiplication and rounding of exact decimals in the clients' own arithmetic: the product keeps the sum of the scales; rounding names are exact, down, up, floor, ceiling, half-up, half-even (schema.md 3). The expected values were computed with Python's decimal module at 80 digits. `error`: the value cannot be given at that scale without dropping a digit that is not zero.",
+ "version": 1,
+ "multiply": [
+  {
+   "a": "19.99",
+   "b": "3",
+   "product": "59.97"
+  },
+  {
+   "a": "0.10",
+   "b": "0.20",
+   "product": "0.0200"
+  },
+  {
+   "a": "-12.50",
+   "b": "2.5",
+   "product": "-31.250"
+  },
+  {
+   "a": "-0.5",
+   "b": "-0.5",
+   "product": "0.25"
+  },
+  {
+   "a": "0",
+   "b": "-7.25",
+   "product": "0.00"
+  },
+  {
+   "a": "99999999.99",
+   "b": "99999999.99",
+   "product": "9999999998000000.0001"
+  },
+  {
+   "a": "1.000",
+   "b": "1.00",
+   "product": "1.00000"
+  }
+ ],
+ "round": [
+  {
+   "value": "2.5",
+   "scale": 0,
+   "mode": "down",
+   "result": "2"
+  },
+  {
+   "value": "2.5",
+   "scale": 0,
+   "mode": "up",
+   "result": "3"
+  },
+  {
+   "value": "2.5",
+   "scale": 0,
+   "mode": "floor",
+   "result": "2"
+  },
+  {
+   "value": "2.5",
+   "scale": 0,
+   "mode": "ceiling",
+   "result": "3"
+  },
+  {
+   "value": "2.5",
+   "scale": 0,
+   "mode": "half-up",
+   "result": "3"
+  },
+  {
+   "value": "2.5",
+   "scale": 0,
+   "mode": "half-even",
+   "result": "2"
+  },
+  {
+   "value": "3.5",
+   "scale": 0,
+   "mode": "down",
+   "result": "3"
+  },
+  {
+   "value": "3.5",
+   "scale": 0,
+   "mode": "up",
+   "result": "4"
+  },
+  {
+   "value": "3.5",
+   "scale": 0,
+   "mode": "floor",
+   "result": "3"
+  },
+  {
+   "value": "3.5",
+   "scale": 0,
+   "mode": "ceiling",
+   "result": "4"
+  },
+  {
+   "value": "3.5",
+   "scale": 0,
+   "mode": "half-up",
+   "result": "4"
+  },
+  {
+   "value": "3.5",
+   "scale": 0,
+   "mode": "half-even",
+   "result": "4"
+  },
+  {
+   "value": "-2.5",
+   "scale": 0,
+   "mode": "down",
+   "result": "-2"
+  },
+  {
+   "value": "-2.5",
+   "scale": 0,
+   "mode": "up",
+   "result": "-3"
+  },
+  {
+   "value": "-2.5",
+   "scale": 0,
+   "mode": "floor",
+   "result": "-3"
+  },
+  {
+   "value": "-2.5",
+   "scale": 0,
+   "mode": "ceiling",
+   "result": "-2"
+  },
+  {
+   "value": "-2.5",
+   "scale": 0,
+   "mode": "half-up",
+   "result": "-3"
+  },
+  {
+   "value": "-2.5",
+   "scale": 0,
+   "mode": "half-even",
+   "result": "-2"
+  },
+  {
+   "value": "2.1",
+   "scale": 0,
+   "mode": "down",
+   "result": "2"
+  },
+  {
+   "value": "2.1",
+   "scale": 0,
+   "mode": "up",
+   "result": "3"
+  },
+  {
+   "value": "2.1",
+   "scale": 0,
+   "mode": "floor",
+   "result": "2"
+  },
+  {
+   "value": "2.1",
+   "scale": 0,
+   "mode": "ceiling",
+   "result": "3"
+  },
+  {
+   "value": "2.1",
+   "scale": 0,
+   "mode": "half-up",
+   "result": "2"
+  },
+  {
+   "value": "2.1",
+   "scale": 0,
+   "mode": "half-even",
+   "result": "2"
+  },
+  {
+   "value": "-2.1",
+   "scale": 0,
+   "mode": "down",
+   "result": "-2"
+  },
+  {
+   "value": "-2.1",
+   "scale": 0,
+   "mode": "up",
+   "result": "-3"
+  },
+  {
+   "value": "-2.1",
+   "scale": 0,
+   "mode": "floor",
+   "result": "-3"
+  },
+  {
+   "value": "-2.1",
+   "scale": 0,
+   "mode": "ceiling",
+   "result": "-2"
+  },
+  {
+   "value": "-2.1",
+   "scale": 0,
+   "mode": "half-up",
+   "result": "-2"
+  },
+  {
+   "value": "-2.1",
+   "scale": 0,
+   "mode": "half-even",
+   "result": "-2"
+  },
+  {
+   "value": "-2.9",
+   "scale": 0,
+   "mode": "down",
+   "result": "-2"
+  },
+  {
+   "value": "-2.9",
+   "scale": 0,
+   "mode": "up",
+   "result": "-3"
+  },
+  {
+   "value": "-2.9",
+   "scale": 0,
+   "mode": "floor",
+   "result": "-3"
+  },
+  {
+   "value": "-2.9",
+   "scale": 0,
+   "mode": "ceiling",
+   "result": "-2"
+  },
+  {
+   "value": "-2.9",
+   "scale": 0,
+   "mode": "half-up",
+   "result": "-3"
+  },
+  {
+   "value": "-2.9",
+   "scale": 0,
+   "mode": "half-even",
+   "result": "-3"
+  },
+  {
+   "value": "0.4",
+   "scale": 0,
+   "mode": "down",
+   "result": "0"
+  },
+  {
+   "value": "0.4",
+   "scale": 0,
+   "mode": "up",
+   "result": "1"
+  },
+  {
+   "value": "0.4",
+   "scale": 0,
+   "mode": "floor",
+   "result": "0"
+  },
+  {
+   "value": "0.4",
+   "scale": 0,
+   "mode": "ceiling",
+   "result": "1"
+  },
+  {
+   "value": "0.4",
+   "scale": 0,
+   "mode": "half-up",
+   "result": "0"
+  },
+  {
+   "value": "0.4",
+   "scale": 0,
+   "mode": "half-even",
+   "result": "0"
+  },
+  {
+   "value": "-0.4",
+   "scale": 0,
+   "mode": "down",
+   "result": "0"
+  },
+  {
+   "value": "-0.4",
+   "scale": 0,
+   "mode": "up",
+   "result": "-1"
+  },
+  {
+   "value": "-0.4",
+   "scale": 0,
+   "mode": "floor",
+   "result": "-1"
+  },
+  {
+   "value": "-0.4",
+   "scale": 0,
+   "mode": "ceiling",
+   "result": "0"
+  },
+  {
+   "value": "-0.4",
+   "scale": 0,
+   "mode": "half-up",
+   "result": "0"
+  },
+  {
+   "value": "-0.4",
+   "scale": 0,
+   "mode": "half-even",
+   "result": "0"
+  },
+  {
+   "value": "58.023",
+   "scale": 2,
+   "mode": "half-up",
+   "result": "58.02"
+  },
+  {
+   "value": "58.023",
+   "scale": 2,
+   "mode": "half-even",
+   "result": "58.02"
+  },
+  {
+   "value": "58.023",
+   "scale": 2,
+   "mode": "down",
+   "result": "58.02"
+  },
+  {
+   "value": "1.005",
+   "scale": 2,
+   "mode": "half-up",
+   "result": "1.01"
+  },
+  {
+   "value": "1.005",
+   "scale": 2,
+   "mode": "half-even",
+   "result": "1.00"
+  },
+  {
+   "value": "1.005",
+   "scale": 2,
+   "mode": "down",
+   "result": "1.00"
+  },
+  {
+   "value": "-1.005",
+   "scale": 2,
+   "mode": "half-up",
+   "result": "-1.01"
+  },
+  {
+   "value": "-1.005",
+   "scale": 2,
+   "mode": "half-even",
+   "result": "-1.00"
+  },
+  {
+   "value": "-1.005",
+   "scale": 2,
+   "mode": "down",
+   "result": "-1.00"
+  },
+  {
+   "value": "9.995",
+   "scale": 2,
+   "mode": "half-up",
+   "result": "10.00"
+  },
+  {
+   "value": "9.995",
+   "scale": 2,
+   "mode": "half-even",
+   "result": "10.00"
+  },
+  {
+   "value": "9.995",
+   "scale": 2,
+   "mode": "down",
+   "result": "9.99"
+  },
+  {
+   "value": "1.5",
+   "scale": 3,
+   "mode": "exact",
+   "result": "1.500"
+  },
+  {
+   "value": "1.00",
+   "scale": 0,
+   "mode": "exact",
+   "result": "1"
+  },
+  {
+   "value": "1.5",
+   "scale": 0,
+   "mode": "exact",
+   "error": true
+  },
+  {
+   "value": "0.001",
+   "scale": 2,
+   "mode": "exact",
+   "error": true
+  },
+  {
+   "value": "12.30",
+   "scale": 1,
+   "mode": "exact",
+   "result": "12.3"
+  }
+ ]
+}
