@@ -40,6 +40,15 @@ let mut prog = sys.schedule("PARTPSB", Runtime::AsciiBigEndian)?;
 `Library::open` binds to a server too when `OLIVIADB_DLI_SERVER` is set. See
 <https://docs.olivia-db.com/> ("DL/I programs").
 
+## Errors
+
+A refusal of the library is `Error::Library`. `is_store_damaged()` says that the store's directory is
+damaged or incomplete (restore it, do not try again), with `damaged_path()`; a DL/I server's refusal
+has `http_status()`, and a 403 has `missing_scope()`, `oliviadb.read` or `oliviadb.write`.
+A database mapped with `map_database` whose directory holds a store's files but no `CURRENT` is
+refused by the mapping (a library of 0.7.1 or later; an earlier one refuses the first `schedule` that uses it). A
+mapped directory that does not exist is a new, empty database: check the path before you map it.
+
 ## HDAM databases
 
 IMS places the roots of an HDAM or PHDAM database with the randomizing module its DBD names in

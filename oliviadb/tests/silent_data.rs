@@ -5,6 +5,7 @@
 //! the Gregorian calendar; native-protocol.md 4.5/4.6 for `limit` with `where`), not from what
 //! this client printed. The models are written here, as generated code writes them.
 
+#![allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb
 use oliviadb::dsl::{CanGet, CanList, CanUpdate, CollPath, Conn, Date, Db, Model, NodePath, Patch, Path, Raw, Timestamp};
 use oliviadb::{Error, Result, Transport};
 use serde_json::{json, Map, Value};

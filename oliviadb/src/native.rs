@@ -31,7 +31,7 @@
 #![allow(deprecated)]
 
 use crate::trace::{self, Protocol, ReconnectEvent, ReconnectHook, RequestEvent, RequestHook, Traceparent};
-use crate::{Cause, Error, Problem, Result};
+use crate::{Cause, Error, Problem, Result, TokenSource};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
@@ -45,21 +45,37 @@ const HEADER: usize = 10;
 const MORE: u8 = 0x02;
 
 mod op {
+    /// Client-to-server handshake frame (`0x01`).
     pub const HELLO: u8 = 0x01;
+    /// Server-to-client handshake reply frame (`0x02`).
     pub const READY: u8 = 0x02;
+    /// Client authentication frame (`0x03`).
     pub const AUTH: u8 = 0x03;
+    /// Server authentication accepted frame (`0x04`).
     pub const AUTH_OK: u8 = 0x04;
+    /// Client request frame (`0x10`).
     pub const REQUEST: u8 = 0x10;
+    /// Server type descriptor frame (`0x11`).
     pub const DESCRIBE: u8 = 0x11;
+    /// Server binary row batch frame (`0x12`).
     pub const ROWS: u8 = 0x12;
+    /// Server JSON response frame (`0x13`).
     pub const JSON: u8 = 0x13;
+    /// Server RFC 9457 error frame (`0x14`).
     pub const ERROR: u8 = 0x14;
+    /// Server change-stream event frame (`0x15`).
     pub const CHANGE: u8 = 0x15;
+    /// Server stream-end frame (`0x16`).
     pub const END: u8 = 0x16;
+    /// Server layout eviction frame (`0x17`).
     pub const UNDESCRIBE: u8 = 0x17;
+    /// Server change-stream started marker frame (`0x18`).
     pub const STARTED: u8 = 0x18;
+    /// Client stream cancellation frame (`0x20`).
     pub const CANCEL: u8 = 0x20;
+    /// Client flow-control credit replenishment frame (`0x23`).
     pub const CREDIT: u8 = 0x23;
+    /// Keepalive ping frame (`0x21`).
     pub const PING: u8 = 0x21;
 }
 
@@ -149,21 +165,33 @@ fn frame(op: u8, stream: u32, body: &[u8]) -> Vec<u8> {
 /// A logical type of a field or key part (`schema.md` 4.1).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Type {
+    /// Fixed-width UTF-8 string (`string(n)`).
     String,
+    /// Fixed-length raw byte array (`bytes(n)`).
     Bytes(usize),
+    /// Signed or unsigned integer (`int8..64`, `uint8..64`).
     Int {
+        /// `true` for signed integers, `false` for unsigned integers.
         signed: bool,
     },
+    /// Exact fixed-scale decimal (`decimal(p, s)`).
     Decimal {
+        /// Number of fractional decimal digits.
         scale: u32,
     },
+    /// Calendar date (`YYYY-MM-DD`).
     Date,
+    /// UTC timestamp (`timestamp`).
     Timestamp,
+    /// Boolean value (`bool`).
     Bool,
+    /// IEEE 754 64-bit floating-point number (`float64`).
     Float64,
     /// Members: (name, stored value).
     Enum(Vec<(String, String)>),
+    /// Variable-length UTF-8 text (`text`).
     Text,
+    /// Reference to another node (`ref`).
     Ref,
 }
 
@@ -205,16 +233,22 @@ fn parse_type(t: &str) -> Result<Type> {
 /// A field of a descriptor: where it lies in a node's data and whether the caller sees it.
 #[derive(Debug, Clone)]
 pub struct Field {
+    /// Stable schema field number.
     pub number: u32,
+    /// Schema field name.
     pub name: String,
+    /// Parsed logical field type.
     pub ty: Type,
     /// The type as the descriptor writes it (`string(80)`, `decimal(18,2)`, the canonical JSON
     /// of an enum or a reference).
     pub type_text: String,
     /// In the tail (`offset` is then the index among the tail fields).
     pub tail: bool,
+    /// Byte offset in the fixed area, or zero-based tail index when `tail` is `true`.
     pub offset: usize,
+    /// Byte length in the fixed area (or `0` for variable-length tail fields).
     pub length: usize,
+    /// Decimal fractional scale for `Type::Decimal` fields (0 otherwise).
     pub scale: u32,
     /// 0 hidden, 1 shown, 2 masked (spec section 5).
     pub shown: u8,
@@ -228,13 +262,16 @@ pub struct Field {
 /// A type descriptor (spec section 5).
 #[derive(Debug)]
 pub struct Desc {
+    /// Layout fingerprint (`sha256:...`) identifying this binary wire layout.
     pub layout: String,
+    /// Slash-separated schema type path (for example `Customer/Account`).
     pub type_path: String,
     bucket: usize,
     ordinal: bool,
     /// Key parts: name, type, descending.
     pub key: Vec<(String, Type, bool)>,
     fixed: usize,
+    /// Field descriptors in wire layout order.
     pub fields: Vec<Field>,
     defaults: Vec<(Field, Vec<u8>)>,
     children: HashMap<u16, String>,
@@ -442,6 +479,7 @@ fn int_json(v: i128) -> Value {
 /// One node of a result: borrowed from the frame it came in.
 pub struct Node<'a> {
     desc: Arc<Desc>,
+    /// Tree depth of this node (`0` for the requested root or top-level listing item).
     pub depth: usize,
     /// The node's own key component, as stored (`path-keys.md`).
     pub key: &'a [u8],
@@ -453,23 +491,31 @@ pub struct Node<'a> {
     masks: Vec<(u32, &'a str)>,
     /// The granted child listings (a tree read), by type name.
     pub lists: Option<Vec<String>>,
-    /// LOOKUP: the indexed node's path; SEARCH: the parent path and the score.
+    /// LOOKUP: the indexed node's path.
     pub hit: Option<&'a str>,
+    /// SEARCH: canonical path of the matched node's parent.
     pub parent: Option<&'a str>,
+    /// SEARCH: relevance score of the matched node.
     pub score: Option<f32>,
 }
 
 /// A key part's value.
 #[derive(Debug, Clone, PartialEq)]
 pub enum KeyValue {
+    /// Signed or unsigned integer key value.
     Int(i128),
+    /// 64-bit floating-point key value.
     Float(f64),
+    /// Boolean key value.
     Bool(bool),
+    /// Raw fixed-length byte key value.
     Bytes(Vec<u8>),
+    /// UTF-8 string, date, timestamp, decimal, or enum key value.
     Str(String),
 }
 
 impl<'a> Node<'a> {
+    /// Returns the type descriptor ([`Desc`]) used to decode this node's fields.
     pub fn desc(&self) -> &Desc {
         &self.desc
     }
@@ -904,12 +950,15 @@ type Head = (usize, u8, Option<u64>, Option<String>, Option<String>, Option<(u64
 /// A read's answer: its frames as received, nodes read from them on demand.
 pub struct Rows {
     frames: Vec<(Vec<u8>, Descs)>,
+    /// Store version at which this result was read, if reported by the server.
     pub version: Option<u64>,
     /// A listing page's `after` for the next page.
     pub next: Option<String>,
     /// The path of the depth-0 nodes' parent.
     pub base: String,
+    /// Asynchronous index progress `(applied_through, caught_up)`, if reported.
     pub applied_through: Option<(u64, bool)>,
+    /// Estimated token count for search results when requested.
     pub tokens: Option<u64>,
     /// The listings a tree read's `each` cut, by canonical path, with the `next` that continues
     /// each (spec native-protocol.md section 6, "cuts"); empty: nothing was cut.
@@ -918,6 +967,7 @@ pub struct Rows {
 
 /// An item of a LOOKUP answer.
 pub enum Entry<'a> {
+    /// Decoded root node visible under the caller's profile.
     Node(Node<'a>),
     /// A record whose root the caller's profile does not show: its path and the indexed
     /// node's.
@@ -1272,11 +1322,13 @@ struct Inner {
     /// Whether the server sends STARTED first on a change stream (READY repeated `change_started=1`).
     change_started: bool,
     /// Whether the server has transaction handles (`txn.id` among READY's features).
-    txn_ids: bool,
+    ready: Ready,
     /// Whether the server does credit for change streams ([`CREDIT_FEATURE`]).
     credit: bool,
     /// Signalled when a stream ends or the connection does.
     slots: Condvar,
+    /// The source of the token this connection was opened with, and that token.
+    token: std::sync::OnceLock<(TokenSource, String)>,
 }
 
 impl Inner {
@@ -1335,7 +1387,7 @@ pub const BUSY_RETRY: Duration = Duration::from_secs(10);
 fn jittered(pause: Duration) -> Duration {
     let mut r = [0u8; 2];
     // Without a random source the whole pause is taken.
-    if getrandom::getrandom(&mut r).is_err() {
+    if getrandom::fill(&mut r).is_err() {
         return pause;
     }
     pause / 2 + (pause / 2).mul_f64(f64::from(u16::from_le_bytes(r)) / f64::from(u16::MAX))
@@ -1434,6 +1486,21 @@ mod anative;
 #[cfg(feature = "async")]
 pub use anative::{AsyncChanges, AsyncNative};
 
+/// What a connection authenticates with.
+enum Credential {
+    Fixed(String, String),
+    Source(TokenSource),
+}
+
+impl Credential {
+    fn connect(&self, connect: impl Fn(&str, &str) -> Result<Native>) -> Result<Native> {
+        match self {
+            Credential::Fixed(scheme, credential) => connect(scheme, credential),
+            Credential::Source(source) => Native::with_token(source, connect),
+        }
+    }
+}
+
 /// A native-protocol connection.
 ///
 /// **Concurrency.** `Native` is `Send + Sync` and cheap to clone; clones are handles of the
@@ -1487,7 +1554,9 @@ struct Cell {
 /// and `retries` (default 3) rounds of the nodes, pausing up to 1 s.
 #[derive(Debug, Clone, Copy)]
 pub struct Retry {
+    /// Minimum wall-clock window to keep retrying across failovers (default 15 s).
     pub retry_for: Duration,
+    /// Minimum number of full rounds across configured nodes before giving up (default 3).
     pub retries: u32,
 }
 
@@ -1514,26 +1583,32 @@ pub(crate) fn tried_again(e: &Error, mutating: bool, keyed: bool) -> bool {
     match e {
         Error::Connect(c) => !c.final_failure(),
         Error::Io(_) => !mutating || keyed,
-        Error::Api(p) => p.status == 503 && p.retryable && !is_busy(e),
+        Error::Api(p) => (p.status == 503 && p.retryable && !is_busy(e)) || (keyed && (p.status == 504 || p.short_kind() == "outcome-unknown")),
         _ => false,
     }
 }
 
 /// The error when the retries of a request run out: a read that got no answer changed nothing, so
 /// it is unavailable and may be asked again (OliviaDB/oliviadb#969); a write whose first copy got
-/// no answer stays unknown (OliviaDB/oliviadb#659).
+/// 504 `outcome-unknown` or no answer stays unknown with the last refusal in its text
+/// (OliviaDB/oliviadb#659, #1230).
 pub(crate) fn given_up(last: Error, mutating: bool, unknown: Option<String>) -> Error {
     let cause = |x: &Error| match x {
         Error::Io(c) | Error::Connect(c) => c.to_string(),
+        Error::Closed => "the client was closed".to_string(),
+        Error::Token(e) => format!("the token function failed: {e}"),
         o => o.to_string(),
     };
     match unknown {
         Some(first) => {
+            if last.outcome_unknown() {
+                return last;
+            }
             let second = cause(&last);
             if first == second {
                 last
             } else {
-                Error::io(format!("{first}; the first copy got no answer and sending it again failed: {second}"))
+                Error::io(format!("{first}, then {second}"))
             }
         }
         None => match &last {
@@ -1688,6 +1763,7 @@ fn route_name(route: u8) -> String {
         0x09 => "VECTOR_SEARCH",
         0x12 => "BATCH_GET",
         0x15 => "FIND",
+        0x16 => "CATALOG",
         r => return format!("{r:#04x}"),
     }
     .to_string()
@@ -1729,6 +1805,66 @@ impl Native {
 
     fn inner_closed(h: &Handle) -> bool {
         h.inner.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner).closed.is_some()
+    }
+
+    /// [`Native::connect_tcp`] with the access token a [`TokenSource`] gives. The function is
+    /// asked for this connection; a refused handshake asks once more. When the token ends the
+    /// server answers 401 and closes the connection: [`Native::reconnecting_tcp_token`] moves to a
+    /// new one instead.
+    pub fn connect_tcp_token(addr: &str, source: &TokenSource) -> Result<Native> {
+        Native::with_token(source, |scheme, token| Native::connect_tcp(addr, scheme, token))
+    }
+
+    /// [`Native::connect_tcp_token`] over TLS.
+    #[cfg(feature = "tls")]
+    pub fn connect_tls_token(addr: &str, tls: &TlsOptions, source: &TokenSource) -> Result<Native> {
+        Native::with_token(source, |scheme, token| Native::connect_tls(addr, tls, scheme, token))
+    }
+
+    /// [`Native::connect_tcp_token`] over a Unix socket.
+    #[cfg(unix)]
+    pub fn connect_unix_token(path: &str, source: &TokenSource) -> Result<Native> {
+        Native::with_token(source, |scheme, token| Native::connect_unix(path, scheme, token))
+    }
+
+    /// [`Native::reconnecting_tcp`] with the access token a [`TokenSource`] gives: a new
+    /// connection is made shortly before the token ends, and the old one is left to what runs on
+    /// it (requests in flight, change streams). A request answered 401 is sent once more on a new
+    /// connection with another token, when the function gives one.
+    ///
+    /// A connector of your own does the same: `Native::reconnecting(move || Native::connect_tcp_token(&addr, &source))`.
+    pub fn reconnecting_tcp_token(addrs: &[&str], source: &TokenSource) -> Result<Native> {
+        Native::reconnecting_tcp_by(addrs, Credential::Source(source.clone()), CONNECT_TIMEOUT, Retry::default())
+    }
+
+    /// [`Native::reconnecting_tcp_token`] over TLS.
+    #[cfg(feature = "tls")]
+    pub fn reconnecting_tls_token(addrs: &[&str], tls: &TlsOptions, source: &TokenSource) -> Result<Native> {
+        Native::reconnecting_tls_by(addrs, tls, Credential::Source(source.clone()), CONNECT_TIMEOUT, Retry::default())
+    }
+
+    fn with_token(source: &TokenSource, connect: impl Fn(&str, &str) -> Result<Native>) -> Result<Native> {
+        let mut token = source.get()?;
+        let n = match connect("bearer", &token) {
+            Err(e) if e.status() == Some(401) => {
+                source.rejected(&token);
+                match source.get() {
+                    Ok(newer) if newer != token => {
+                        token = newer;
+                        connect("bearer", &token)?
+                    }
+                    _ => return Err(e),
+                }
+            }
+            r => r?,
+        };
+        let _ = n.handle().inner.token.set((source.clone(), token));
+        Ok(n)
+    }
+
+    /// Whether this connection is made again when it ends.
+    pub(crate) fn reconnects(&self) -> bool {
+        self.c.connector.is_some()
     }
 
     /// A connection that connects again: `connector` makes a connection (for instance
@@ -1798,8 +1934,11 @@ impl Native {
 
     /// [`Native::reconnecting_tcp_timeout`] that tries a request again for `retry`.
     pub fn reconnecting_tcp_with(addrs: &[&str], scheme: &str, credential: &str, timeout: Duration, retry: Retry) -> Result<Native> {
+        Native::reconnecting_tcp_by(addrs, Credential::Fixed(scheme.to_string(), credential.to_string()), timeout, retry)
+    }
+
+    fn reconnecting_tcp_by(addrs: &[&str], credential: Credential, timeout: Duration, retry: Retry) -> Result<Native> {
         let addrs: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
-        let (scheme, credential) = (scheme.to_string(), credential.to_string());
         let good = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let nodes = (good.clone(), addrs.len().max(1));
         Native::over(
@@ -1810,7 +1949,7 @@ impl Native {
                 let mut settled = None; // spec 2.1: stays the answer after one pass
                 for k in 0..addrs.len() {
                     let i = (good.load(Ordering::Relaxed) + k) % addrs.len();
-                    match Native::connect_tcp_timeout(&addrs[i], &scheme, &credential, timeout) {
+                    match credential.connect(|scheme, c| Native::connect_tcp_timeout(&addrs[i], scheme, c, timeout)) {
                         Ok(n) => {
                             good.store(i, Ordering::Relaxed);
                             return Ok(n);
@@ -1841,8 +1980,13 @@ impl Native {
     /// [`Native::reconnecting_tls_timeout`] that tries a request again for `retry`.
     #[cfg(feature = "tls")]
     pub fn reconnecting_tls_with(addrs: &[&str], tls: &TlsOptions, scheme: &str, credential: &str, timeout: Duration, retry: Retry) -> Result<Native> {
+        Native::reconnecting_tls_by(addrs, tls, Credential::Fixed(scheme.to_string(), credential.to_string()), timeout, retry)
+    }
+
+    #[cfg(feature = "tls")]
+    fn reconnecting_tls_by(addrs: &[&str], tls: &TlsOptions, credential: Credential, timeout: Duration, retry: Retry) -> Result<Native> {
         let addrs: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
-        let (tls, scheme, credential) = (tls.clone(), scheme.to_string(), credential.to_string());
+        let tls = tls.clone();
         let good = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let nodes = (good.clone(), addrs.len().max(1));
         Native::over(
@@ -1853,7 +1997,7 @@ impl Native {
                 let mut settled = None; // spec 2.1: stays the answer after one pass
                 for k in 0..addrs.len() {
                     let i = (good.load(Ordering::Relaxed) + k) % addrs.len();
-                    match Native::connect_tls_timeout(&addrs[i], &tls, &scheme, &credential, timeout) {
+                    match credential.connect(|scheme, c| Native::connect_tls_timeout(&addrs[i], &tls, scheme, c, timeout)) {
                         Ok(n) => {
                             good.store(i, Ordering::Relaxed);
                             return Ok(n);
@@ -1883,8 +2027,18 @@ impl Native {
             return Err(Error::Closed);
         }
         let h = self.handle();
-        if self.c.connector.is_some() && Native::inner_closed(&h) {
+        if self.c.connector.is_none() {
+            return Ok(h);
+        }
+        if Native::inner_closed(&h) {
             return self.replace(&h);
+        }
+        // The token is due and the function gives another one: a new connection, and the old one
+        // is left to what runs on it. It still serves when the new one cannot be made.
+        if let Some((source, used)) = h.inner.token.get() {
+            if source.get().is_ok_and(|now| now != *used) {
+                return Ok(self.replace(&h).unwrap_or(h));
+            }
         }
         Ok(h)
     }
@@ -1967,6 +2121,7 @@ impl Native {
         let mut attempt = 0;
         // A keyed write whose answer was lost: what the first copy said.
         let mut unknown: Option<String> = None;
+        let mut reauthenticated = false;
         loop {
             let (h, e) = match self.live() {
                 Ok(h) => match f(&h) {
@@ -1978,15 +2133,32 @@ impl Native {
             if self.c.closed_by_client.load(Ordering::Relaxed) {
                 return Err(e);
             }
+            // A 401 is answered before any work: once more with another token, on a new connection.
+            if let Some(h) = h.as_ref().filter(|_| e.status() == Some(401) && !reauthenticated) {
+                if let Some((source, used)) = h.inner.token.get() {
+                    source.rejected(used);
+                    if source.get().is_ok_and(|now| now != *used) {
+                        reauthenticated = true;
+                        let _ = self.replace(h);
+                        continue;
+                    }
+                }
+            }
             if !tried_again(&e, mutating, keyed) {
                 return Err(match unknown {
-                    Some(first) if matches!(e, Error::Connect(_)) => given_up(e, mutating, Some(first)),
+                    Some(first) if e.retryable() || matches!(e, Error::Connect(_) | Error::Token(_)) || matches!(e.status(), Some(401 | 429 | 503)) => {
+                        given_up(e, mutating, Some(first))
+                    }
                     _ => e,
                 });
             }
             if keyed && unknown.is_none() {
-                if let Error::Io(c) = &e {
-                    unknown = Some(c.to_string());
+                match &e {
+                    Error::Io(c) => unknown = Some(format!("{c}; the first copy got no answer")),
+                    Error::Api(p) if p.status == 504 || p.short_kind() == "outcome-unknown" => {
+                        unknown = Some(format!("the first copy answered {} {}: {}", p.status, p.short_kind(), p.detail));
+                    }
+                    _ => {}
                 }
             }
             attempt += 1;
@@ -2146,7 +2318,7 @@ impl Native {
         wr.write_all(&both).map_err(|e| fail(handshake_failed(at, t0, timeout, e)))?;
         let mut buf = vec![];
         let (mut max_frame, mut max_streams, mut change_started, mut credit) = (1u32 << 20, 1024usize, false, false);
-        let mut txn_ids = false;
+        let mut ready = Ready::default();
         for want in [op::READY, op::AUTH_OK] {
             let (o, _, body) = read_frame(&mut rd, &mut buf, max_frame).map_err(|e| fail(handshake_failed(at, t0, timeout, e)))?.ok_or_else(|| {
                 fail(handshake_failed(at, t0, timeout, std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "closed during the handshake")))
@@ -2160,8 +2332,8 @@ impl Native {
             }
             if o == op::READY {
                 // A READY this client cannot read leaves the documented defaults.
-                if let Ok((f, st, cs, cr, ids)) = parse_ready(&body) {
-                    txn_ids = ids;
+                if let Ok((f, st, cs, cr, r)) = parse_ready(&body) {
+                    ready = r;
                     credit = cr;
                     max_frame = f;
                     change_started = cs;
@@ -2183,9 +2355,10 @@ impl Native {
             max_frame,
             max_streams,
             change_started,
-            txn_ids,
+            ready,
             credit,
             slots: Condvar::new(),
+            token: Default::default(),
         });
         let i2 = inner.clone();
         // The reader: frames to their streams, descriptors kept in arrival order.
@@ -2294,7 +2467,7 @@ impl Native {
     /// answer came).
     fn mutating(route: u8, params: &[(&str, &str)]) -> bool {
         match route {
-            0x01 | 0x02 | 0x03 | 0x06 | 0x09 | 0x0A | 0x0B | 0x0D | 0x0E | 0x12 | 0x15 => false,
+            0x01 | 0x02 | 0x03 | 0x06 | 0x09 | 0x0A | 0x0B | 0x0D | 0x0E | 0x12 | 0x15 | 0x16 => false,
             0x08 => params.iter().any(|(k, v)| *k == "method" && *v != "GET"),
             // A transaction under an idempotency key may be sent again: the server answers a repeat
             // with the stored result (OliviaDB/oliviadb#322).
@@ -2539,7 +2712,7 @@ impl Native {
     }
 
     fn has_txn_ids(&self) -> Result<bool> {
-        Ok(self.live()?.inner.txn_ids)
+        Ok(self.live()?.inner.ready.txn_ids)
     }
 
     /// What became of the write with this handle, as [`crate::Client::outcome`].
@@ -2551,6 +2724,19 @@ impl Native {
             (st, v) if (200..300).contains(&st) => Ok(v),
             (st, v) => Err(Error::Api(Problem::from_response(st, &v.to_string()))),
         }
+    }
+
+    /// The data catalog (route `0x16 CATALOG`, capability `catalog.native`): the status and the
+    /// document of `GET /v1/data/catalog`. A server without the capability is not asked.
+    pub fn catalog(&self) -> Result<(u16, Value)> {
+        if !self.ready()?.catalog_native {
+            return Err(Error::NotSupported("the server lacks catalog.native: read the data catalog over HTTP".into()));
+        }
+        self.json(0x16, "", &[], b"")
+    }
+
+    pub(crate) fn ready(&self) -> Result<Ready> {
+        Ok(self.live()?.inner.ready)
     }
 
     /// `POST /v1/aggregates:batchGet` (route `BATCH_GET`): several nodes in one snapshot. A read:
@@ -2704,7 +2890,7 @@ impl Native {
                 match r {
                     Received::Frame(op::STARTED, _, b, _) => c.start = Some(Rd::new(&b).str()?.to_string()),
                     Received::Frame(op::ERROR, _, b, _) => return Err(problem(&b)),
-                    Received::Closed(why) => return Err(Error::io(why)),
+                    Received::Closed(why) => return Err(lost_stream(&why)),
                     Received::Overflow(cap) => return Err(overflow_error(cap)),
                     Received::Frame(o, ..) => return Err(Error::Decode(format!("opcode {o:#04x} before STARTED"))),
                 }
@@ -2758,7 +2944,7 @@ impl Changes {
             Ok(Received::Frame(op::END, ..)) => None,
             Ok(Received::Frame(op::ERROR, _, b, _)) => Some(Err(problem(&b))),
             Ok(Received::Frame(o, ..)) => Some(Err(Error::Decode(format!("opcode {o:#04x} in a change stream")))),
-            Ok(Received::Closed(why)) => Some(Err(Error::io(why))),
+            Ok(Received::Closed(why)) => Some(Err(lost_stream(&why))),
             Err(_) => None,
         }
     }
@@ -2856,9 +3042,27 @@ impl Drop for Changes {
     }
 }
 
+/// The error of a change stream whose connection ended: nothing is written by a stream, so it is
+/// the retryable 503 `unavailable` (spec `transport-errors.md` 4; OliviaDB/oliviadb#1167). Open the
+/// stream again after the last position.
+pub(crate) fn lost_stream(why: &str) -> Error {
+    let problem = serde_json::json!({"type": "https://olivia-db.com/problems/unavailable", "status": 503, "retryable": true,
+        "detail": format!("the change stream was dropped, open it again from the last position: {why}")});
+    Error::Api(crate::error::Problem::from_response(503, &problem.to_string()))
+}
+
+/// The capabilities of READY the client acts on.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Ready {
+    pub(crate) txn_ids: bool,
+    pub(crate) catalog_native: bool,
+    pub(crate) catalog_fields: bool,
+    pub(crate) txn_lookup: bool,
+}
+
 /// The body of READY (spec section 3): `version u16; server str; max_frame u32; options`; the
 /// largest frame and the `max_streams` option when it has one.
-fn parse_ready(body: &[u8]) -> Result<(u32, Option<usize>, bool, bool, bool)> {
+fn parse_ready(body: &[u8]) -> Result<(u32, Option<usize>, bool, bool, Ready)> {
     let mut r = Rd::new(&body[4.min(body.len())..]);
     r.u16()?;
     r.lp()?;
@@ -2866,7 +3070,7 @@ fn parse_ready(body: &[u8]) -> Result<(u32, Option<usize>, bool, bool, bool)> {
     let mut streams = None;
     let mut started = false;
     let mut credit = false;
-    let mut txn_ids = false;
+    let mut ready = Ready::default();
     for _ in 0..r.varint()? {
         let (k, v) = (r.str()?, r.str()?);
         if k == "max_streams" {
@@ -2879,10 +3083,16 @@ fn parse_ready(body: &[u8]) -> Result<(u32, Option<usize>, bool, bool, bool)> {
         }
         if k == "features" {
             credit = v.split(',').any(|x| x == CREDIT_FEATURE);
-            txn_ids = v.split(',').any(|x| x == crate::txnid::CAPABILITY);
+            let has = |c: &str| v.split(',').any(|x| x == c);
+            ready = Ready {
+                txn_ids: has(crate::txnid::CAPABILITY),
+                catalog_native: has("catalog.native"),
+                catalog_fields: has("catalog.fields"),
+                txn_lookup: has(crate::dsl::LOOKUP_CAPABILITY),
+            };
         }
     }
-    Ok((f, streams, started, credit, txn_ids))
+    Ok((f, streams, started, credit, ready))
 }
 
 /// The handle of a `/v1/txn` body without an idempotency key, and the body to send.
@@ -3235,9 +3445,10 @@ mod tests {
             max_frame: 1 << 20,
             max_streams: 8,
             change_started: false,
-            txn_ids: false,
+            ready: Ready::default(),
             credit: false,
             slots: Condvar::new(),
+            token: Default::default(),
         };
         inner.streams.lock().unwrap().open.insert(1, Tx { tx: channel().0, bound: None });
         inner.streams.lock().unwrap().open.insert(3, Tx { tx, bound: None });

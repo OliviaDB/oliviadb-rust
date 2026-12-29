@@ -27,6 +27,16 @@ impl Event {
 }
 
 /// The parser's state between lines.
+///
+/// ```
+/// use oliviadb::sse::Parser;
+/// let mut p = Parser::new(None);
+/// assert!(p.line("id: 7").is_none());
+/// assert!(p.line("data: hello").is_none());
+/// let ev = p.line("").expect("event");
+/// assert_eq!(ev.id.as_deref(), Some("7"));
+/// assert_eq!(ev.data, "hello");
+/// ```
 #[derive(Debug, Default)]
 pub struct Parser {
     last_id: Option<String>,
@@ -36,10 +46,12 @@ pub struct Parser {
 }
 
 impl Parser {
+    /// Creates a parser initialized with an optional `last_id` for stream resumption.
     pub fn new(last_id: Option<String>) -> Parser {
         Parser { last_id, ..Parser::default() }
     }
 
+    /// Returns the most recently seen event id, if any.
     pub fn last_id(&self) -> Option<&str> {
         self.last_id.as_deref()
     }

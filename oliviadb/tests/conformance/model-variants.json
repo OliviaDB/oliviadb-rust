@@ -1,0 +1,63 @@
+{
+  "version": 1,
+  "note": "Variants in the class model (sdk-model.md 1.5). `schema` is what the classes of every SDK emit, byte for byte: Party with `kind` as discriminator, cases Person (member person) and Organisation (members company and trust), in that order. `requests` are what the SDK sends; `$v` is the version the node was read at; an idempotency key the SDK adds is not shown.",
+  "schema": "schema parties version 1\n\naggregate Party {\n  key id: string(32)\n  name: string(80)\n  kind: enum { person = \"P\", company = \"C\", trust = \"T\" }\n  variant on kind {\n    person {\n      born: date\n      nick: string(20)\n    }\n    company, trust {\n      reg_no: string(20)\n    }\n  }\n}\n\nindex party_by_name on Party(name)\nindex party_by_reg on Party(reg_no) unique\n\nprofile app for service \"app\" {\n  consistency strong, as_of allowed\n  idempotency keep 1d\n  txn scope cross max 8 records\n  get Party/{id}/**\n  list Party limit 100\n  insert Party\n  update Party/{id}\n  delete Party/{id}\n  lookup party_by_name -> Party\n  lookup party_by_reg -> Party\n}\n",
+  "cases": [
+    {
+      "name": "insert a case",
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/aggregates/Party/p1",
+          "body": {
+            "fields": {
+              "name": "Ada",
+              "kind": "person",
+              "born": "1990-01-02",
+              "nick": "ann"
+            },
+            "returning": true
+          }
+        }
+      ]
+    },
+    {
+      "name": "change the case",
+      "seed": {
+        "name": "Ada",
+        "kind": "person",
+        "born": "1990-01-02",
+        "nick": "ann"
+      },
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/txn",
+          "body": {
+            "ops": [
+              {
+                "op": "unchanged",
+                "path": "Party/p1",
+                "since": "$v"
+              },
+              {
+                "op": "update",
+                "path": "Party/p1",
+                "fields": {
+                  "kind": "company",
+                  "reg_no": "R1"
+                },
+                "returning": true
+              }
+            ]
+          }
+        }
+      ],
+      "stored": {
+        "name": "Ada",
+        "kind": "company",
+        "reg_no": "R1"
+      }
+    }
+  ]
+}

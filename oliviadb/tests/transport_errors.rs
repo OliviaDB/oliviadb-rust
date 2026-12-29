@@ -307,6 +307,85 @@ fn stream_end(retryable: bool) -> Result<(), String> {
     }
 }
 
+/// OliviaDB/oliviadb#659: a refusal of the second copy says nothing about the first.
+#[test]
+fn a_keyed_write_whose_resend_is_refused_stays_unknown() {
+    let transports = if cfg!(feature = "async") { &["http", "native", "native-async"][..] } else { &["http", "native"][..] };
+    for transport in transports {
+        let s = setup("lost-then-503-final", transport, false);
+        let e = call(&s, transport, "keyed-write").expect("an error");
+        assert!(e.outcome_unknown(), "{transport}: {e:?}");
+        assert_eq!(s.bad.as_ref().expect("server").requests(), 2, "{transport}");
+    }
+}
+
+/// OliviaDB/oliviadb#1230: once a copy of a write got 504 `outcome-unknown` (case a) or no answer
+/// (case b), retries that give up on 503 end as outcome unknown with the last refusal in its text
+/// (including `remember`, keyed transactions, and async clients).
+#[test]
+fn outcome_unknown_then_503_stays_unknown_with_last_refusal() {
+    let refused = "standby behind: durable writes blocked";
+    let keyed_txn = serde_json::json!({"ops": [], "idempotency_key": "k1"});
+    for fault in ["504-then-503", "lost-then-503"] {
+        // HTTP remember with step_id
+        {
+            let srv = FaultServer::start(fault, false, None, 0);
+            let c = Client::builder([format!("http://127.0.0.1:{}", srv.port)])
+                .api_key("k")
+                .retries(1)
+                .retry_for(Duration::from_millis(100))
+                .timeout(TIMEOUT)
+                .build()
+                .unwrap();
+            let e = c.remember(&oliviadb::memory::Remember { thread: "t".into(), text: "x".into(), step_id: "s1".into(), ..Default::default() }).unwrap_err();
+            assert!(e.outcome_unknown(), "remember {fault}: {e:?}");
+            assert!(e.to_string().contains(refused), "remember {fault} missing last refusal: {e}");
+            assert!(srv.requests() >= 2, "remember {fault} not retried: {}", srv.requests());
+        }
+        // HTTP keyed write (send_keyed)
+        {
+            let srv = FaultServer::start(fault, false, None, 0);
+            let c = Client::builder([format!("http://127.0.0.1:{}", srv.port)])
+                .api_key("k")
+                .retries(1)
+                .retry_for(Duration::from_millis(100))
+                .timeout(TIMEOUT)
+                .build()
+                .unwrap();
+            let e = c.send_keyed("POST", "/v1/aggregates/Note/n1", Some(r#"{"fields":{"a":1}}"#), "k1").unwrap_err();
+            assert!(e.outcome_unknown(), "http keyed {fault}: {e:?}");
+            assert!(e.to_string().contains(refused), "http keyed {fault} missing last refusal: {e}");
+            assert!(srv.requests() >= 2, "http keyed {fault} not retried: {}", srv.requests());
+        }
+        // Native sync keyed txn
+        {
+            let srv = FaultServer::start(fault, true, None, 0);
+            let retry = Retry { retries: 1, retry_for: Duration::from_millis(100) };
+            let addr = format!("127.0.0.1:{}", srv.port);
+            let n = Native::reconnecting_tcp_with(&[addr.as_str()], "token", "k", TIMEOUT, retry).unwrap();
+            let e = n.txn(&keyed_txn).unwrap_err();
+            assert!(e.outcome_unknown(), "native {fault}: {e:?}");
+            assert!(e.to_string().contains(refused), "native {fault} missing last refusal: {e}");
+            assert!(srv.requests() >= 2, "native {fault} not retried: {}", srv.requests());
+        }
+        // Native async keyed txn
+        #[cfg(feature = "async")]
+        {
+            let srv = FaultServer::start(fault, true, None, 0);
+            let retry = Retry { retries: 1, retry_for: Duration::from_millis(100) };
+            let addr = format!("127.0.0.1:{}", srv.port);
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let e = rt.block_on(async {
+                let n = AsyncNative::reconnecting_tcp_with(&[addr.as_str()], "token", "k", TIMEOUT, retry).await.unwrap();
+                n.txn(&keyed_txn).await.unwrap_err()
+            });
+            assert!(e.outcome_unknown(), "native-async {fault}: {e:?}");
+            assert!(e.to_string().contains(refused), "native-async {fault} missing last refusal: {e}");
+            assert!(srv.requests() >= 2, "native-async {fault} not retried: {}", srv.requests());
+        }
+    }
+}
+
 #[test]
 fn the_table() {
     let table: Value = serde_json::from_str(include_str!("conformance/transport-errors.json")).unwrap();

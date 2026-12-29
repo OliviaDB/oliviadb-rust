@@ -18,6 +18,7 @@
 #![allow(deprecated)]
 
 use crate::error::{Error, Problem, Result};
+use crate::token::TokenSource;
 use crate::trace::path_template;
 use crate::trace::{self, Protocol, RequestEvent, RequestHook, RetryEvent, RetryHook, Traceparent};
 use crate::txnid::{self, TxnHead};
@@ -28,15 +29,20 @@ use std::sync::Arc;
 use std::sync::RwLock;
 use std::time::Duration;
 
+/// The idle connections kept per node. ureq's default of 3 (10 in all) makes more than 3
+/// concurrent callers close and open connections in normal operation.
+const MAX_IDLE_PER_NODE: usize = 128;
+
 /// A client of one OliviaDB installation (one server, or every node of an HA pair).
 /// Cheap to clone; clones share the node they currently use.
 ///
 /// **Concurrency.** `Client` is `Send + Sync`: build one per process (per installation) and
 /// share it, by reference or by clone, across threads; requests of different threads run at
 /// the same time and each gets its own answer. Its HTTP connections are kept and reused
-/// (ureq's agent pools them), so do not put clients in a pool of your own and do not build one
-/// per request. The calls block the calling thread; from async code run them on a blocking
-/// thread (`tokio::task::spawn_blocking`).
+/// (ureq's agent pools them: up to 128 idle ones per node, so up to 128 calls at a time reuse
+/// their connections; one idle for 15 s is not used again), so do not put clients in a pool of
+/// your own and do not build one per request. The calls block the calling thread; from async
+/// code run them on a blocking thread (`tokio::task::spawn_blocking`).
 ///
 /// **Lifecycle.** Nothing to open or close: connections are made when needed. After a server
 /// restart the next request connects again; with several nodes a refused connection or a 503
@@ -55,7 +61,7 @@ pub struct Client {
 struct Inner {
     nodes: Vec<String>,
     cur: AtomicUsize,
-    auth: String,
+    auth: Auth,
     retries: u32,
     retry_for: Duration,
     max_wait: Duration,
@@ -70,10 +76,31 @@ struct Inner {
     caps: std::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::Mutex<Option<Caps>>>>>,
 }
 
+/// The `Authorization` of the requests: fixed, or a bearer token the program's function gives.
+#[derive(Clone)]
+enum Auth {
+    Header(String),
+    Source(TokenSource),
+}
+
 /// How a [`Client`] is set up: [`Client::builder`].
+///
+/// ```
+/// use oliviadb::Client;
+/// use std::time::Duration;
+///
+/// let _client = Client::builder(["https://localhost:8443"])
+///     .api_key("dev-key")
+///     .timeout(Duration::from_secs(10))
+///     .connect_timeout(Duration::from_secs(3))
+///     .retries(2)
+///     .retry_for(Duration::from_secs(5))
+///     .build()
+///     .unwrap();
+/// ```
 pub struct Builder {
     nodes: Vec<String>,
-    auth: Option<String>,
+    auth: Option<Auth>,
     ca_pem: Option<Vec<u8>>,
     timeout: Duration,
     connect_timeout: Duration,
@@ -89,13 +116,35 @@ pub struct Builder {
 impl Builder {
     /// An OAuth access token, sent as `Authorization: Bearer`.
     pub fn token(mut self, token: &str) -> Self {
-        self.auth = Some(format!("Bearer {token}"));
+        self.auth = Some(Auth::Header(format!("Bearer {token}")));
+        self
+    }
+
+    /// An access token given by a function, asked again shortly before the token ends and after
+    /// a 401 ([`TokenSource`] has the rules).
+    ///
+    /// ```no_run
+    /// # fn from_my_provider() -> std::io::Result<String> { Ok(String::new()) }
+    /// let client = oliviadb::Client::builder(["https://db.example:8443"]).token_fn(from_my_provider).build()?;
+    /// # Ok::<(), oliviadb::Error>(())
+    /// ```
+    pub fn token_fn<F, E>(self, function: F) -> Self
+    where
+        F: Fn() -> std::result::Result<String, E> + Send + Sync + 'static,
+        E: std::fmt::Display,
+    {
+        self.token_source(TokenSource::new(function))
+    }
+
+    /// [`Builder::token_fn`] with a source that other clients and connections use too.
+    pub fn token_source(mut self, source: TokenSource) -> Self {
+        self.auth = Some(Auth::Source(source));
         self
     }
 
     /// An API key (development), sent as `Authorization: Token`.
     pub fn api_key(mut self, key: &str) -> Self {
-        self.auth = Some(format!("Token {key}"));
+        self.auth = Some(Auth::Header(format!("Token {key}")));
         self
     }
 
@@ -184,6 +233,7 @@ impl Builder {
         self
     }
 
+    /// Validates the builder settings and constructs the [`Client`]; returns [`Error::Config`] if URLs, credentials, or CA PEM are invalid.
     pub fn build(self) -> Result<Client> {
         if self.nodes.is_empty() {
             return Err(Error::Config("no node URL".into()));
@@ -214,8 +264,12 @@ impl Builder {
             }
             None => tls_config().build(),
         };
+        // One host per node (no redirect is followed).
+        let max_idle = MAX_IDLE_PER_NODE.saturating_mul(self.nodes.len());
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .max_idle_connections_per_host(MAX_IDLE_PER_NODE)
+            .max_idle_connections(max_idle)
             // Not followed: a followed POST can arrive as a GET without its body.
             .max_redirects(0)
             .tls_config(tls.clone())
@@ -225,6 +279,8 @@ impl Builder {
             .into();
         let stream_agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .max_idle_connections_per_host(MAX_IDLE_PER_NODE)
+            .max_idle_connections(max_idle)
             // Not followed: a followed POST can arrive as a GET without its body.
             .max_redirects(0)
             .tls_config(tls)
@@ -332,6 +388,13 @@ const CAPS_RETRY_AFTER: Duration = Duration::from_secs(30);
 struct Caps {
     has: Option<bool>,
     until: Option<std::time::Instant>,
+}
+
+/// What `GET /v1/capabilities` of a node gave.
+enum Probe {
+    /// Whether it has `txn.id`; `None`: that was not learnt.
+    Answer(Option<bool>),
+    Unauthenticated,
 }
 
 /// The transaction handle of one call: the caller's, or one made when a node first takes it.
@@ -504,11 +567,30 @@ impl Client {
         &self.inner.nodes[self.inner.cur.load(Ordering::Relaxed) % self.inner.nodes.len()]
     }
 
+    /// One exchange with a node. With a token function, a 401 to a token that the function then
+    /// replaces is sent once more: nothing was done for it.
     fn request(&self, agent: &ureq::Agent, node: &str, r: &Req, tp: Option<&str>) -> Result<ureq::http::Response<ureq::Body>> {
+        let source = match &self.inner.auth {
+            Auth::Header(header) => return self.exchange(agent, node, r, tp, header),
+            Auth::Source(source) => source,
+        };
+        let token = source.get()?;
+        let first = self.exchange(agent, node, r, tp, &format!("Bearer {token}"))?;
+        if first.status().as_u16() != 401 {
+            return Ok(first);
+        }
+        source.rejected(&token);
+        match source.get() {
+            Ok(newer) if newer != token => self.exchange(agent, node, r, tp, &format!("Bearer {newer}")),
+            _ => Ok(first),
+        }
+    }
+
+    fn exchange(&self, agent: &ureq::Agent, node: &str, r: &Req, tp: Option<&str>, auth: &str) -> Result<ureq::http::Response<ureq::Body>> {
         let mut b = ureq::http::Request::builder()
             .method(r.method)
             .uri(format!("{node}{}", r.path))
-            .header("authorization", &self.inner.auth)
+            .header("authorization", auth)
             .header("user-agent", concat!("oliviadb-rust/", env!("CARGO_PKG_VERSION")));
         if let Some(t) = tp {
             b = b.header("traceparent", t);
@@ -548,7 +630,25 @@ impl Client {
 
     /// The retry loop around `once`, which sends to a node and gives the status and the
     /// result of a non-retryable answer.
-    fn with_retries<R>(&self, r: &Req, mut once: impl FnMut(&str) -> Result<Try<R>>) -> Result<(u16, R)> {
+    fn with_retries<R>(&self, r: &Req, detail: impl Fn(u16, &R) -> Option<String>, once: impl FnMut(&str) -> Result<Try<R>>) -> Result<(u16, R)> {
+        // What the first copy of a write sent again under its key said, when it got 504
+        // `outcome-unknown` or no answer (#659, #1230).
+        let mut first = None;
+        let out = self.retry_loop(r, once, &mut first);
+        let Some(first) = first else { return out };
+        // A refusal of a later copy says nothing about the first one (OliviaDB/oliviadb#659, #1230).
+        let then = match &out {
+            Ok((status @ (401 | 429 | 503), body)) => detail(*status, body).unwrap_or_else(|| format!("HTTP {status}")),
+            Err(Error::Connect(c)) => c.to_string(),
+            Err(Error::Closed) => "the client was closed".to_string(),
+            Err(Error::Token(e)) => format!("the token function failed: {e}"),
+            Err(e) if !e.outcome_unknown() => e.to_string(),
+            _ => return out,
+        };
+        Err(Error::io(format!("{first}, then {then}")))
+    }
+
+    fn retry_loop<R>(&self, r: &Req, mut once: impl FnMut(&str) -> Result<Try<R>>, first: &mut Option<String>) -> Result<(u16, R)> {
         let n = self.inner.nodes.len();
         let budget = self.inner.retries as usize * n;
         let deadline = std::time::Instant::now() + self.inner.retry_for;
@@ -565,15 +665,19 @@ impl Client {
             let failed = match once(node) {
                 Ok(Try::Done(status, v)) => return Ok((status, v)),
                 Ok(Try::Again(status, body, after, primary)) => {
+                    let p = Problem::from_response(status, &body);
+                    if !is_read(r.method, &r.path) && (status == 504 || p.short_kind() == "outcome-unknown") {
+                        first.get_or_insert_with(|| format!("the first copy answered {} {}: {}", p.status, p.short_kind(), p.detail));
+                    }
                     if spent(attempt) {
-                        return Err(Error::Api(Problem::from_response(status, &body)));
+                        return Err(Error::Api(p));
                     }
                     if status == 429 {
                         warn_rate_limited(&self.inner, r.method, &r.path);
                     }
                     let next = primary.as_deref().map(|p| p.trim_end_matches('/')).and_then(|p| self.inner.nodes.iter().position(|x| x == p));
                     let next = next.unwrap_or((cur + 1) % n);
-                    (next, after.unwrap_or((1.0, false)), Error::Api(Problem::from_response(status, &body)))
+                    (next, after.unwrap_or((1.0, false)), Error::Api(p))
                 }
                 Err(Error::Connect(c)) => {
                     failed_at.insert(cur);
@@ -598,6 +702,11 @@ impl Client {
                     }
                 }
                 Err(e @ Error::Io(_)) if r.read => {
+                    if let Error::Io(c) = &e {
+                        if !is_read(r.method, &r.path) {
+                            first.get_or_insert_with(|| format!("{c}; the first copy got no answer"));
+                        }
+                    }
                     failed_at.insert(cur);
                     if failed_at.len() >= n && settled.is_some() {
                         return Err(settled.map_or(e, Error::Connect));
@@ -685,32 +794,61 @@ impl Client {
         if let Some(c) = known.as_ref().filter(|c| c.until.is_none_or(|u| std::time::Instant::now() < u)) {
             return c.has;
         }
-        let has = self.ask_txn_ids(node);
+        let has = match self.ask_txn_ids(node) {
+            Probe::Answer(has) => has,
+            // Not an answer about the node: nothing is remembered.
+            Probe::Unauthenticated => {
+                *known = None;
+                return None;
+            }
+        };
         let until = has.is_none().then(|| std::time::Instant::now() + CAPS_RETRY_AFTER);
         *known = Some(Caps { has, until });
         has
     }
 
-    fn ask_txn_ids(&self, node: &str) -> Option<bool> {
+    fn ask_txn_ids(&self, node: &str) -> Probe {
+        let (token, header) = match &self.inner.auth {
+            Auth::Header(header) => (None, header.clone()),
+            Auth::Source(source) => match source.get() {
+                Ok(t) => (Some((source, t.clone())), format!("Bearer {t}")),
+                Err(_) => return Probe::Unauthenticated,
+            },
+        };
+        match (self.probe_txn_ids(node, &header), token) {
+            (Probe::Unauthenticated, Some((source, t))) => {
+                source.rejected(&t);
+                Probe::Unauthenticated
+            }
+            // A fixed credential stays refused: asking again would not say more.
+            (Probe::Unauthenticated, None) => Probe::Answer(Some(false)),
+            (answer, _) => answer,
+        }
+    }
+
+    fn probe_txn_ids(&self, node: &str, auth: &str) -> Probe {
         let request = ureq::http::Request::builder()
             .method("GET")
             .uri(format!("{node}/v1/capabilities"))
-            .header("authorization", &self.inner.auth)
+            .header("authorization", auth)
             .header("user-agent", concat!("oliviadb-rust/", env!("CARGO_PKG_VERSION")))
-            .body(())
-            .ok()?;
+            .body(());
+        let Ok(request) = request else { return Probe::Answer(None) };
         let agent = agent_of(&self.inner.agent);
         let request = agent.configure_request(request).timeout_global(Some(CAPS_TIMEOUT)).build();
-        let resp = agent.run(request).ok()?;
-        match resp.status().as_u16() {
-            200 => {
-                let v: serde_json::Value = serde_json::from_str(&resp.into_body().read_to_string().ok()?).ok()?;
-                Some(v["features"].as_array().is_some_and(|f| f.iter().any(|f| f == txnid::CAPABILITY)))
-            }
+        let Ok(resp) = agent.run(request) else { return Probe::Answer(None) };
+        Probe::Answer(match resp.status().as_u16() {
+            200 => resp
+                .into_body()
+                .read_to_string()
+                .ok()
+                .and_then(|b| serde_json::from_str::<serde_json::Value>(&b).ok())
+                .map(|v| v["features"].as_array().is_some_and(|f| f.iter().any(|f| f == txnid::CAPABILITY))),
+            401 => return Probe::Unauthenticated,
             429 => None,
             400..500 => Some(false),
             _ => None,
-        }
+        })
     }
 
     /// What became of the write with this handle (spec `native-protocol.md` 4.15): `state`
@@ -741,33 +879,39 @@ impl Client {
     }
 
     fn execute_with(&self, r: &Req, tp: Option<&str>, mut txn: Option<&mut CallHandle>) -> Result<(u16, String)> {
-        self.with_retries(r, |node| {
-            let changed = match txn.as_deref_mut() {
-                Some(t) => self.attach(node, r, t)?,
-                None => None,
-            };
-            let r = changed.as_ref().unwrap_or(r);
-            let resp = self.request(&agent_of(&self.inner.agent), node, r, tp).inspect_err(|_| {
-                // Asked again on the next connection.
-                self.inner.caps.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(node);
-            })?;
-            let status = resp.status().as_u16();
-            let after = retry_after(resp.headers());
-            let primary = resp.headers().get("oliviadb-primary").and_then(|v| v.to_str().ok()).map(String::from);
-            if (300..400).contains(&status) {
-                return Ok(Try::Done(status, redirected(status, resp.headers())));
-            }
-            let body =
-                resp.into_body().read_to_string().map_err(|e| if r.read { Error::io(e.to_string()) } else { Error::io(format!("reading the answer: {e}")) })?;
-            if status == 503 {
-                self.leave(&Problem::from_response(status, &body));
-            }
-            if status >= 400 && Problem::from_response(status, &body).retryable {
-                let primary = primary.or_else(|| Problem::from_response(status, &body).primary().map(String::from));
-                return Ok(Try::Again(status, body, after, primary));
-            }
-            Ok(Try::Done(status, body))
-        })
+        self.with_retries(
+            r,
+            |status, body: &String| Some(Error::Api(Problem::from_response(status, body)).to_string()),
+            |node| {
+                let changed = match txn.as_deref_mut() {
+                    Some(t) => self.attach(node, r, t)?,
+                    None => None,
+                };
+                let r = changed.as_ref().unwrap_or(r);
+                let resp = self.request(&agent_of(&self.inner.agent), node, r, tp).inspect_err(|_| {
+                    // Asked again on the next connection.
+                    self.inner.caps.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(node);
+                })?;
+                let status = resp.status().as_u16();
+                let after = retry_after(resp.headers());
+                let primary = resp.headers().get("oliviadb-primary").and_then(|v| v.to_str().ok()).map(String::from);
+                if (300..400).contains(&status) {
+                    return Ok(Try::Done(status, redirected(status, resp.headers())));
+                }
+                let body =
+                    resp.into_body()
+                        .read_to_string()
+                        .map_err(|e| if r.read { Error::io(e.to_string()) } else { Error::io(format!("reading the answer: {e}")) })?;
+                if status == 503 {
+                    self.leave(&Problem::from_response(status, &body));
+                }
+                if status >= 400 && Problem::from_response(status, &body).retryable {
+                    let primary = primary.or_else(|| Problem::from_response(status, &body).primary().map(String::from));
+                    return Ok(Try::Again(status, body, after, primary));
+                }
+                Ok(Try::Done(status, body))
+            },
+        )
     }
 
     /// Send and decode: 2xx as `R`, an error status as [`Error::Api`].
@@ -785,23 +929,28 @@ impl Client {
             r.headers.push(("last-event-id", id.to_string()));
         }
         let tp = self.inner.traceparent.as_ref().and_then(Traceparent::get);
-        let (_, reader) = self.with_retries(&r, |node| {
-            let resp = self.request(&agent_of(&self.inner.stream_agent), node, &r, tp.as_deref())?;
-            let status = resp.status().as_u16();
-            if (200..300).contains(&status) {
-                let reader: Box<dyn Read + Send> = Box::new(resp.into_body().into_reader());
-                return Ok(Try::Done(status, Ok(reader)));
-            }
-            let after = retry_after(resp.headers());
-            let primary = resp.headers().get("oliviadb-primary").and_then(|v| v.to_str().ok()).map(String::from);
-            let body = if (300..400).contains(&status) { redirected(status, resp.headers()) } else { resp.into_body().read_to_string().unwrap_or_default() };
-            let p = Problem::from_response(status, &body);
-            self.leave(&p);
-            if p.retryable {
-                return Ok(Try::Again(status, body, after, primary.or(p.primary().map(String::from))));
-            }
-            Ok(Try::Done(status, Err(Error::Api(p))))
-        })?;
+        let (_, reader) = self.with_retries(
+            &r,
+            |_, _| None,
+            |node| {
+                let resp = self.request(&agent_of(&self.inner.stream_agent), node, &r, tp.as_deref())?;
+                let status = resp.status().as_u16();
+                if (200..300).contains(&status) {
+                    let reader: Box<dyn Read + Send> = Box::new(resp.into_body().into_reader());
+                    return Ok(Try::Done(status, Ok(reader)));
+                }
+                let after = retry_after(resp.headers());
+                let primary = resp.headers().get("oliviadb-primary").and_then(|v| v.to_str().ok()).map(String::from);
+                let body =
+                    if (300..400).contains(&status) { redirected(status, resp.headers()) } else { resp.into_body().read_to_string().unwrap_or_default() };
+                let p = Problem::from_response(status, &body);
+                self.leave(&p);
+                if p.retryable {
+                    return Ok(Try::Again(status, body, after, primary.or(p.primary().map(String::from))));
+                }
+                Ok(Try::Done(status, Err(Error::Api(p))))
+            },
+        )?;
         reader
     }
 }

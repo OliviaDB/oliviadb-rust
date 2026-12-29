@@ -238,3 +238,20 @@ fn one_system_serves_programs_on_many_threads() {
     drop(sys);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A store that holds files and lost `CURRENT` is refused as damaged (OliviaDB/oliviadb#1053).
+#[test]
+fn a_store_without_current_is_store_damaged() {
+    let Some(lib) = library() else { return };
+    let dir = tmp("damaged");
+    let sys = lib.open(&dir, true).unwrap();
+    sys.define(DBD).unwrap();
+    sys.define(PSBL).unwrap();
+    sys.schedule("LOADPSB", Runtime::AsciiBigEndian).unwrap().terminate().unwrap();
+    drop(sys);
+    std::fs::remove_file(dir.join("CURRENT")).unwrap();
+    let e = lib.open(&dir, true).unwrap_err();
+    assert!(e.is_store_damaged() && e.to_string().contains("CURRENT"), "{e}");
+    assert!(e.damaged_path().is_some(), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

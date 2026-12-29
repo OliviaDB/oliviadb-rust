@@ -1,0 +1,11 @@
+error[E0271]: type mismatch resolving `<Posting as Child>::Parent == Card`
+  --> tests/model_ui/wrong_parent.rs:43:13
+   |
+43 |     let _ = db.insert_under(&at, p);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^ type mismatch resolving `<Posting as Child>::Parent == Card`
+   |
+note: expected this to be `Card`
+  --> tests/model_ui/wrong_parent.rs:19:23
+   |
+19 | #[olv(child, parent = Account, unique, model)]
+   |                       ^^^^^^^

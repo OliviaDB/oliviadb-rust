@@ -7,7 +7,7 @@
 //! use oliviadb::testing::OliviaDbContainer;
 //!
 //! # fn main() -> oliviadb::Result<()> {
-//! let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.7.0").schema("ledger.olv");
+//! let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.7.1").schema("ledger.olv");
 //! db.add_key("teller")?;
 //! db.add_key_with("support", &[("branch", "B1")], &["read", "write"])?;
 //! db.start()?;
@@ -62,9 +62,13 @@ struct Key {
 /// The result of [`OliviaDbContainer::cli`].
 #[derive(Debug, Clone)]
 pub struct CliOutput {
+    /// `true` when the CLI process exited with status 0.
     pub success: bool,
+    /// Process exit status code, or `None` if terminated by a signal.
     pub code: Option<i32>,
+    /// Captured standard output decoded as UTF-8.
     pub stdout: String,
+    /// Captured standard error decoded as UTF-8.
     pub stderr: String,
 }
 
@@ -598,10 +602,12 @@ pub struct TenantSession<'a> {
 }
 
 impl TenantSession<'_> {
+    /// Returns the isolated tenant name for this test session.
     pub fn tenant(&self) -> &str {
         &self.tenant
     }
 
+    /// Returns the principal name authenticated by this session's JWT.
     pub fn principal(&self) -> &str {
         &self.principal
     }
@@ -882,15 +888,26 @@ impl OliviaDbServer {
     /// Starts the server and waits until both ports answer; a failed start leaves no directory.
     pub fn start(mut self) -> Result<Self> {
         self.check()?;
-        let dir = std::env::temp_dir().join(format!("{}-{}", self.name, random_hex(6)));
-        std::fs::create_dir_all(&dir).map_err(|e| sio("directory", e))?;
-        self.dir = Some(dir.clone());
-        match self.launch(&dir) {
-            Ok(()) => Ok(self),
-            Err(e) => {
-                self.stop();
-                Err(e)
+        // A port can be taken between its choice here and the server's bind: then other ports, three
+        // times in all. A range of two ports leaves no other choice.
+        let (from, to) = self.port_range;
+        let mut attempt = 1;
+        loop {
+            let dir = std::env::temp_dir().join(format!("{}-{}", self.name, random_hex(6)));
+            std::fs::create_dir_all(&dir).map_err(|e| sio("directory", e))?;
+            self.dir = Some(dir.clone());
+            let Err(e) = self.launch(&dir) else { return Ok(self) };
+            self.stop();
+            if !e.to_string().contains("Address already in use") {
+                return Err(e);
             }
+            if to - from == 1 {
+                return Err(sio("port_range", format!("a port of the range {from}-{to} you gave is in use: {e}")));
+            }
+            if attempt == 3 {
+                return Err(e);
+            }
+            attempt += 1;
         }
     }
 
@@ -951,7 +968,9 @@ impl OliviaDbServer {
             if let Some(st) = self.child.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
                 return Err(sio("start", format!("the server ended with {st}:\n{}", log_text())));
             }
-            if port_open(self.http_port) && port_open(self.native_port) {
+            // The server's own line too: an open port may be another process's, ours not yet ended.
+            let listening = log_text().contains(&format!("listening on 127.0.0.1:{} ", self.http_port));
+            if listening && port_open(self.http_port) && port_open(self.native_port) {
                 if !log_text().contains("EPHEMERAL mode") {
                     return Err(sio("start", format!("the server did not start in its ephemeral mode (it needs OliviaDB 0.6.0 or newer):\n{}", log_text())));
                 }

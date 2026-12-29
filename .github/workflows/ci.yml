@@ -37,12 +37,13 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: DL/I library from the core's native image
+      - name: DL/I and embedded libraries from the core's native image
         run: |
           id=$(docker create "$OLIVIADB_NATIVE_IMAGE" /none)
           docker cp "$id:/oliviadb" "$RUNNER_TEMP/native"
           docker rm "$id" >/dev/null
           echo "OLIVIADB_DLI_LIB=$RUNNER_TEMP/native/lib/liboliviadb_dli.so" >> "$GITHUB_ENV"
+          echo "OLIVIADB_EMBEDDED_LIB=$RUNNER_TEMP/native/lib/liboliviadb_embedded_ffi.so" >> "$GITHUB_ENV"
       - run: ./check.sh
 
   test:

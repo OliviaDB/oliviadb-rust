@@ -18,7 +18,8 @@ pub const MAX_DIGITS: usize = 63;
 pub enum DecimalError {
     /// Not `[-]digits[.digits]`.
     Syntax(String),
-    /// More than `MAX_DIGITS` digits, or a scale above it.
+    /// More than `MAX_DIGITS` digits or a scale above it, or a scale that would drop a digit that is
+    /// not zero ([`Decimal::try_scale_to`], [`Decimal::round_to`] with [`Rounding::Exact`]).
     TooWide(String),
 }
 
@@ -26,6 +27,8 @@ impl fmt::Display for DecimalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DecimalError::Syntax(t) => write!(f, "{t:?} is not a decimal number"),
+            // A digit that a scale would drop is not a width problem: the text says so by itself.
+            DecimalError::TooWide(t) if t.ends_with(" exactly") => f.write_str(t),
             DecimalError::TooWide(t) => write!(f, "{t} has more than {MAX_DIGITS} digits"),
         }
     }
@@ -55,12 +58,19 @@ fn pow10(n: u32) -> BigInt {
 /// How `avg` rounds a quotient that does not end at the scale asked for; `Exact` refuses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rounding {
+    /// Require an exact result and fail if rounding would discard non-zero digits.
     Exact,
+    /// Round toward zero (truncate).
     Down,
+    /// Round away from zero.
     Up,
+    /// Round toward negative infinity.
     Floor,
+    /// Round toward positive infinity.
     Ceiling,
+    /// Round to nearest, with halfway values rounded away from zero.
     HalfUp,
+    /// Round to nearest, with halfway values rounded to an even last digit (banker's rounding).
     HalfEven,
 }
 
@@ -96,6 +106,14 @@ impl Decimal {
         Decimal::checked(n, frac.len() as u32)
     }
 
+    /// Creates an exact decimal from a 64-bit signed integer with scale 0.
+    ///
+    /// ```
+    /// use oliviadb::v2::Decimal;
+    /// let a = Decimal::parse("12.50").unwrap();
+    /// let b = Decimal::from_i64(2);
+    /// assert_eq!(a.try_add(&b).unwrap().to_string(), "14.50");
+    /// ```
     pub fn from_i64(v: i64) -> Decimal {
         Decimal { unscaled: BigInt::from(v), scale: 0 }
     }
@@ -115,10 +133,12 @@ impl Decimal {
         Decimal::checked(n, scale)
     }
 
+    /// Returns the number of fractional decimal places.
     pub fn scale(&self) -> u32 {
         self.scale
     }
 
+    /// Returns `true` when this decimal equals zero (regardless of scale).
     pub fn is_zero(&self) -> bool {
         self.unscaled.is_zero()
     }
@@ -128,18 +148,48 @@ impl Decimal {
         (&self.unscaled * pow10(s - self.scale), &other.unscaled * pow10(s - other.scale), s)
     }
 
+    /// Adds `o` with exact arithmetic, returning [`DecimalError::TooWide`] if the result exceeds the maximum supported digit width (63 digits).
     pub fn try_add(&self, o: &Decimal) -> Result<Decimal, DecimalError> {
         let (a, b, s) = self.aligned(o);
         Decimal::checked(a + b, s)
     }
 
+    /// Subtracts `o` with exact arithmetic, returning [`DecimalError::TooWide`] if the result exceeds the maximum supported digit width (63 digits).
     pub fn try_sub(&self, o: &Decimal) -> Result<Decimal, DecimalError> {
         let (a, b, s) = self.aligned(o);
         Decimal::checked(a - b, s)
     }
 
+    /// Negates this decimal, returning [`DecimalError::TooWide`] on digit overflow.
     pub fn try_neg(&self) -> Result<Decimal, DecimalError> {
         Decimal::checked(-self.unscaled.clone(), self.scale)
+    }
+
+    /// The product, exact: the scales add. Returns [`DecimalError::TooWide`] if the result exceeds the
+    /// maximum supported digit width (63 digits).
+    ///
+    /// ```
+    /// use oliviadb::v2::Decimal;
+    /// let price = Decimal::parse("19.99").unwrap();
+    /// assert_eq!(price.try_mul(&Decimal::from_i64(3)).unwrap().to_string(), "59.97");
+    /// ```
+    pub fn try_mul(&self, o: &Decimal) -> Result<Decimal, DecimalError> {
+        Decimal::checked(&self.unscaled * &o.unscaled, self.scale + o.scale)
+    }
+
+    /// The value at `scale`, rounded by `mode` where digits are dropped. [`Rounding::Exact`] refuses
+    /// to drop a digit that is not zero, as [`try_scale_to`](Self::try_scale_to) does.
+    ///
+    /// ```
+    /// use oliviadb::v2::{Decimal, Rounding};
+    /// let net = Decimal::parse("58.023").unwrap().round_to(2, Rounding::HalfUp).unwrap();
+    /// assert_eq!(net.to_string(), "58.02");
+    /// ```
+    pub fn round_to(&self, scale: u32, mode: Rounding) -> Result<Decimal, DecimalError> {
+        if scale >= self.scale {
+            return self.try_scale_to(scale);
+        }
+        self.quotient(1, scale, mode).unwrap_or_else(|| Err(DecimalError::TooWide(format!("{self} does not fit scale {scale} exactly"))))
     }
 
     /// The same value at `scale`. Raising the scale is exact; lowering it is refused when it

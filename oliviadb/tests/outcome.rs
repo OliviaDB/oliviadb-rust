@@ -2,6 +2,7 @@
 //! OliviaDB/oliviadb#356: `Written::outcome` is the typed form of the `results[].op` words of
 //! `POST /v1/txn` (`insert`, `update`, `delete`, `unchanged`, `check`; `docs/network-api.md`).
 
+#![allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb
 use oliviadb::dsl::doc_fixture::NotePath;
 use oliviadb::dsl::{Conn, Db, Outcome};
 use oliviadb::{Result, Transport};

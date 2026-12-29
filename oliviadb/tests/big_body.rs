@@ -47,7 +47,7 @@ fn big() -> StatePut {
         key: "k".into(),
         value: serde_json::json!({"c": "x".repeat(8_000_000)}),
         ttl_ms: None,
-        expected_version: None,
+        expected_revision: None,
         index: None,
         ..Default::default()
     }

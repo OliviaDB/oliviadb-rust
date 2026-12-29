@@ -5,6 +5,7 @@
 //! 951782400 is 2000-02-29T00:00:00Z (a leap day of a year divisible by 400), 4107542400 is
 //! 2100-03-01T00:00:00Z (2100 is no leap year), and a time before 1970 counts back from zero.
 
+#![allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb
 use oliviadb::dsl::doc_fixture::Notes;
 use oliviadb::dsl::{rfc3339_utc, Conn, Db};
 use oliviadb::{Result, Transport};

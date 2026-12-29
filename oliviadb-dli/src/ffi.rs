@@ -50,12 +50,25 @@ pub(crate) struct Api {
     pub call_layout: Option<unsafe extern "C" fn(Prog, c_int, *const c_char, usize, i32) -> i64>,
 }
 
+/// An error and its sources: libloading says only "dlopen failed" and keeps what dlerror(3) or
+/// GetLastError() said as the source.
+fn reason(e: &dyn std::error::Error) -> String {
+    let mut text = e.to_string();
+    let mut at = e.source();
+    while let Some(cause) = at {
+        text = format!("{text}: {cause}");
+        at = cause.source();
+    }
+    text
+}
+
 impl Api {
     pub fn load(path: &OsStr) -> Result<Api> {
         let what = path.to_string_lossy().into_owned();
         // Loading runs the library's initialisers: liboliviadb_dli has none beyond Rust's
         // own runtime setup.
-        let lib = unsafe { libloading::Library::new(path) }.map_err(|e| Error::Load(format!("{what}: {e}")))?;
+        let lib = unsafe { libloading::Library::new(path) }
+            .map_err(|e| Error::Load(format!("{what}: {}; set OLIVIADB_DLI_LIB to the library's file", reason(&e))))?;
         macro_rules! sym {
             ($name:literal) => {
                 *unsafe { lib.get(concat!($name, "\0").as_bytes()) }.map_err(|e| Error::Load(format!("{what}: no {}: {e}", $name)))?

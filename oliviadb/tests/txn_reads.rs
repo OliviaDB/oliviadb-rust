@@ -3,6 +3,7 @@
 //! `schema.md` 6.4 (`lookup: true`). OliviaDB/oliviadb#351, #322. The server's answers are written
 //! from the spec.
 
+#![allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb
 use oliviadb::dsl::doc_fixture::NotePath;
 use oliviadb::dsl::{Conn, Db};
 use oliviadb::{Result, Transport};
@@ -13,6 +14,8 @@ use std::sync::{Arc, Mutex};
 struct Server {
     seen: Mutex<Vec<(&'static str, String, String)>>,
     txn: Mutex<VecDeque<(u16, &'static str)>>,
+    /// What `GET /v1/capabilities` lists, as far as these tests care.
+    features: &'static str,
 }
 
 const DONE: &str = r#"{"version":9,"results":[{"op":"delete"}]}"#;
@@ -21,6 +24,9 @@ const CHANGED: &str = r#"{"type":"https://olivia-db.com/problems/precondition-fa
 impl Server {
     fn answer(&self, call: &'static str, path: &str, body: Option<&str>) -> Result<(u16, String)> {
         self.seen.lock().unwrap().push((call, path.to_string(), body.unwrap_or("").to_string()));
+        if path.ends_with("/v1/capabilities") {
+            return Ok((200, format!(r#"{{"features":[{}]}}"#, self.features)));
+        }
         if !path.ends_with("/v1/txn") {
             // Each read finds the node one version newer: somebody else keeps writing it.
             let v = 6 + self.seen.lock().unwrap().iter().filter(|c| !c.1.ends_with("/v1/txn")).count();
@@ -41,7 +47,11 @@ impl Transport for Server {
 }
 
 fn db(txn: &[(u16, &'static str)]) -> (Db, Arc<Server>) {
-    let s = Arc::new(Server { seen: Mutex::new(vec![]), txn: Mutex::new(txn.iter().copied().collect()) });
+    db_of(r#""txn.idempotency","txn.idempotency-lookup""#, txn)
+}
+
+fn db_of(features: &'static str, txn: &[(u16, &'static str)]) -> (Db, Arc<Server>) {
+    let s = Arc::new(Server { seen: Mutex::new(vec![]), txn: Mutex::new(txn.iter().copied().collect()), features });
     (Db::new(Conn::Http(Box::new(s.clone()))), s)
 }
 
@@ -103,12 +113,22 @@ fn a_version_the_run_did_not_read_is_refused_without_a_second_run() {
 }
 
 #[test]
-fn a_server_that_does_not_know_the_lookup_is_not_supported() {
-    // What a 0.6.5 server answers to a request without `ops`.
-    const OLD: &str = r#"{"type":"https://olivia-db.com/problems/invalid-request","status":422,"detail":"ops: an array"}"#;
+fn a_server_without_the_lookup_is_not_supported_whatever_it_answers() {
+    // OliviaDB/oliviadb#1193. What a 0.6.13 server (recorded from the release binary) and a 0.6.5
+    // server answer, and what each lists: no `txn.idempotency-lookup`.
+    const AT_0613: &str = r#"{"type":"https://olivia-db.com/problems/invalid-request","status":422,"detail":"unknown member \"lookup\" of a transaction (it takes: ops, idempotency_key)"}"#;
+    const AT_065: &str = r#"{"type":"https://olivia-db.com/problems/invalid-request","status":422,"detail":"ops: an array"}"#;
+    let (db, _) = db_of(r#""txn.idempotency","txn.returning""#, &[(422, AT_0613), (422, AT_065)]);
+    for _ in 0..2 {
+        let e = db.txn_result("k").unwrap_err();
+        assert!(matches!(&e, oliviadb::Error::NotSupported(m) if m.contains("txn.idempotency-lookup")), "{e}");
+    }
+}
+
+#[test]
+fn a_refusal_of_a_server_with_the_lookup_stands() {
     const OTHER: &str = r#"{"type":"https://olivia-db.com/problems/invalid-request","status":422,"detail":"idempotency_key: no keep"}"#;
-    let (db, _) = db(&[(422, OLD), (422, OTHER)]);
-    assert!(matches!(db.txn_result("k"), Err(oliviadb::Error::NotSupported(_))));
+    let (db, _) = db(&[(422, OTHER)]);
     assert!(matches!(db.txn_result("k"), Err(oliviadb::Error::Api(_))));
 }
 

@@ -5,6 +5,7 @@
 //! `scope`), 404 `node-missing`, 409 `exists` / `unique-index` / `referenced`; `network-api.md` for
 //! `not-yet-visible` (412), `gone` (410), `idempotency-conflict` (409).
 
+#![allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb
 use oliviadb::{Error, Problem, Refusal};
 
 fn err(status: u16, body: &str) -> Error {

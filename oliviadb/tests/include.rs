@@ -4,6 +4,7 @@
 //! (spec `native-protocol.md` 4.4, `as_of`), not one read per node; a target that fails fails
 //! alone and the page is returned.
 
+#![allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb
 use oliviadb::dsl::{CanGet, CanList, CollPath, Conn, Db, Model, NodePath, Path, Raw, Ref};
 use oliviadb::{Error, Result, Transport};
 use serde_json::{json, Map, Value};

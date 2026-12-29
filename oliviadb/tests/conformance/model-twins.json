@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "schema": "schema twins version 1\n\naggregate Shop {\n  key id: string(36)\n  pick_item: ref Shop/Item optional\n  pick_order: ref Shop/Order optional\n  pick_note: ref Shop/Note optional\n\n  child Item [number: string(8)] unique {\n    label: string(8)\n  }\n  child Order [number: string(8)] duplicate {\n    label: string(8)\n  }\n  child Note ordered {\n    label: string(8)\n  }\n}\n\nprofile app for service \"app\" {\n  consistency strong\n  txn scope cross\n  get Shop/{id}/**\n  insert Shop\n  update Shop/{id}\n  insert Shop/{id}/Item\n  update Shop/{id}/Item/{number}\n  delete Shop/{id}/Item/{number}\n  insert Shop/{id}/Order\n  update Shop/{id}/Order/{number}\n  delete Shop/{id}/Order/{number}\n  insert Shop/{id}/Note\n  update Shop/{id}/Note/*\n  delete Shop/{id}/Note/*\n}\n",
+  "note": "What every SDK does with its own classes of `schema` (sdk-model.md 1.3), on a real server, over every transport it has. Each case starts with a new Shop. `insert` adds a child of `type` under it and remembers the answer as `as`; a `number` is the key where the type has one. `list` gives the labels of the Shop's children of `type`, in order. `get`, `save` (which sets the label) and `delete` work at the address of the remembered insert. `ref` stores a reference to it in the Shop's field of the type, and `follow` reads the node that field names.",
+  "cases": [
+    {
+      "name": "a child with a unique key",
+      "steps": [
+        {"do": "insert", "type": "Item", "number": "i-1", "label": "a", "as": "a"},
+        {"do": "insert", "type": "Item", "number": "i-2", "label": "b", "as": "b"},
+        {"do": "list", "type": "Item", "labels": ["a", "b"]},
+        {"do": "get", "at": "b", "label": "b"},
+        {"do": "save", "at": "b", "label": "b2"},
+        {"do": "ref", "at": "b"},
+        {"do": "follow", "type": "Item", "label": "b2"},
+        {"do": "delete", "at": "a"},
+        {"do": "list", "type": "Item", "labels": ["b2"]}
+      ]
+    },
+    {
+      "name": "two children with one key",
+      "steps": [
+        {"do": "insert", "type": "Order", "number": "o-1", "label": "a", "as": "a"},
+        {"do": "insert", "type": "Order", "number": "o-1", "label": "b", "as": "b"},
+        {"do": "insert", "type": "Order", "number": "o-1", "label": "c", "as": "c"},
+        {"do": "list", "type": "Order", "labels": ["a", "b", "c"]},
+        {"do": "get", "at": "b", "label": "b"},
+        {"do": "save", "at": "b", "label": "b2"},
+        {"do": "ref", "at": "c"},
+        {"do": "follow", "type": "Order", "label": "c"},
+        {"do": "delete", "at": "a"},
+        {"do": "list", "type": "Order", "labels": ["b2", "c"]},
+        {"do": "get", "at": "c", "label": "c"}
+      ]
+    },
+    {
+      "name": "a child without a key",
+      "steps": [
+        {"do": "insert", "type": "Note", "label": "a", "as": "a"},
+        {"do": "insert", "type": "Note", "label": "b", "as": "b"},
+        {"do": "list", "type": "Note", "labels": ["a", "b"]},
+        {"do": "get", "at": "b", "label": "b"},
+        {"do": "save", "at": "b", "label": "b2"},
+        {"do": "ref", "at": "b"},
+        {"do": "follow", "type": "Note", "label": "b2"},
+        {"do": "delete", "at": "a"},
+        {"do": "list", "type": "Note", "labels": ["b2"]}
+      ]
+    }
+  ]
+}

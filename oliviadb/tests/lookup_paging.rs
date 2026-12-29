@@ -4,6 +4,7 @@
 //! it (OliviaDB/oliviadb#306: 150 hits came back as 100). The answers are written here as the
 //! spec shows them; the transport is a fake.
 
+#![allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb
 use oliviadb::dsl::doc_fixture::Note;
 use oliviadb::dsl::{Conn, Db, Many};
 use oliviadb::{Error, Result, Transport};

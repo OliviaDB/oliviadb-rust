@@ -39,6 +39,8 @@
 //! was done): make it again. In client mode a lost connection is [`Error::Lost`]; the system
 //! connects again and [`System::outcome`] tells whether the last commit point committed.
 
+#![deny(missing_docs)]
+
 mod ffi;
 mod pcb;
 mod ssa;
@@ -94,6 +96,47 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// What the refusals of [`Error::Library`] say, told from the text the engine and a DL/I server
+/// write (OliviaDB/oliviadb#1053). No variants: the enum stays as it is.
+impl Error {
+    fn library_text(&self) -> Option<&str> {
+        match self {
+            Error::Library(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// The store's directory is damaged or incomplete, and nothing was changed: do not try again,
+    /// restore the store.
+    pub fn is_store_damaged(&self) -> bool {
+        self.library_text().is_some_and(|m| m.contains("corruption: "))
+    }
+
+    /// The directory or file of a damaged store that the text names.
+    pub fn damaged_path(&self) -> Option<&str> {
+        let (_, rest) = self.library_text()?.split_once("corruption: ")?;
+        let (path, _) = rest.split_once(": ")?;
+        path.contains(['/', '\\']).then_some(path)
+    }
+
+    /// The HTTP status a DL/I server refused with (client mode).
+    pub fn http_status(&self) -> Option<u16> {
+        let (_, status) = self.library_text()?.strip_suffix(')')?.rsplit_once(" (")?;
+        status.parse().ok().filter(|s| (400..600).contains(s))
+    }
+
+    /// The scope a DL/I server says the key or token lacks (403): `oliviadb.read` or
+    /// `oliviadb.write`.
+    pub fn missing_scope(&self) -> Option<&str> {
+        if self.http_status() != Some(403) {
+            return None;
+        }
+        let m = self.library_text()?;
+        let scope = &m[m.find("(oliviadb.")? + 1..];
+        scope.split_once(')').map(|(s, _)| s)
+    }
+}
 
 /// Result of this crate.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -243,11 +286,13 @@ impl Library {
 /// Settings of a DL/I server for [`Library::connect`] (spec/dli-programs.md, section 2).
 #[derive(Debug, Clone, Default)]
 pub struct ConnectOptions {
-    /// The API key (or `key_file`, a file holding it).
+    /// API key sent to the DL/I server.
     pub key: Option<String>,
+    /// Path to a file holding the API key sent to the DL/I server.
     pub key_file: Option<String>,
-    /// TLS: a CA file instead of the platform's roots; the name the certificate must carry.
+    /// Path to a PEM CA file trusted instead of the platform's roots.
     pub ca_file: Option<String>,
+    /// Expected TLS server hostname for certificate verification.
     pub server_name: Option<String>,
     /// The store, when the server serves several.
     pub store: Option<String>,
@@ -646,4 +691,25 @@ fn func_code(func: &str) -> Result<[u8; 4]> {
     let mut f = [b' '; 4];
     f[..b.len()].copy_from_slice(b);
     Ok(f)
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::Error;
+
+    /// The texts of OliviaDB/oliviadb#1053 and of a DL/I server's 403.
+    #[test]
+    fn a_damaged_store_and_a_missing_scope_are_told_apart() {
+        let damaged = Error::Library("schedule ABPSB: corruption: /srv/stores/b: CURRENT is missing".into());
+        assert!(damaged.is_store_damaged());
+        assert_eq!((damaged.damaged_path(), damaged.http_status(), damaged.missing_scope()), (Some("/srv/stores/b"), None, None));
+
+        let scope = Error::Library("schedule READPSB: PSB READPSB needs the write scope (oliviadb.write) (403)".into());
+        assert_eq!((scope.http_status(), scope.missing_scope()), (Some(403), Some("oliviadb.write")));
+        assert!(!scope.is_store_damaged());
+
+        let other = Error::Library("define: no statement (line 1)".into());
+        assert_eq!((other.is_store_damaged(), other.damaged_path(), other.http_status(), other.missing_scope()), (false, None, None, None));
+        assert_eq!(Error::Lost("corruption: x".into()).damaged_path(), None);
+    }
 }

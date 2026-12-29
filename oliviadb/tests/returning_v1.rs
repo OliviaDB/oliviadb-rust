@@ -2,6 +2,7 @@
 //! OliviaDB/oliviadb#320: `Txn::update_returning` and `Written::get` read the node an update answered as the
 //! model. The answer's shape is spec `native-protocol.md` 4.11 (`results[].values`, `results[].path`).
 
+#![allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb
 use oliviadb::dsl::{CanUpdate, Conn, Db, Guards, Model, NodePath, Patch, Path, Raw};
 use oliviadb::{Result, Transport};
 use serde_json::{json, Map, Value};

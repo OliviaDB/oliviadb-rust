@@ -7,6 +7,7 @@
 //! own, and every answer is the one for that thread's request (the label it wrote, the book
 //! of its transaction): no errors, no crossed answers.
 
+#![allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb
 use oliviadb::dsl::{Db, Path};
 use oliviadb::native::{Native, TlsOptions};
 use oliviadb::{AggPath, Client, TxnOp};

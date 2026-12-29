@@ -7,6 +7,9 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+# chrono is reported as unmaintained (no flaw in it is reported, and there is no fixed version).
+# It is optional here: the feature `chrono`, for applications that already use its types.
+ignore = [{ id = "RUSTSEC-2026-0543", reason = "unmaintained notice; chrono is optional, for applications that use its types" }]
 
 [licenses]
 version = 2

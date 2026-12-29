@@ -4,6 +4,7 @@
 //! `"replayed": true`). A request that got no answer may be sent again under the key, and only then:
 //! the transport is asked through `send_idempotent`, never `send`.
 
+#![allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb
 use oliviadb::dsl::doc_fixture::NotePath;
 use oliviadb::dsl::{Conn, Db};
 use oliviadb::{Result, Transport};
@@ -115,4 +116,41 @@ fn a_504_is_sent_again_under_the_key_only_and_not_for_ever() {
     let (db, bodies) = unknown(99);
     assert!(db.txn_keyed("pay-2", |tx| tx.delete(NotePath)).unwrap_err().outcome_unknown());
     assert_eq!(bodies.lock().unwrap().len(), 4, "one send and three more");
+}
+
+/// OliviaDB/oliviadb#1230: once a copy of a keyed transaction gets 504 `outcome-unknown` or no
+/// answer and later resends get 503, giving up stays outcome unknown with the last refusal text.
+#[test]
+fn a_keyed_txn_unknown_then_503_keeps_outcome_unknown_and_names_the_refusal() {
+    struct FirstThen503 {
+        drop_first: bool,
+        calls: Mutex<usize>,
+    }
+    impl Transport for FirstThen503 {
+        fn send(&self, _: &str, _: &str, _: Option<&str>) -> Result<(u16, String)> {
+            let mut n = self.calls.lock().unwrap();
+            *n += 1;
+            if *n == 1 {
+                if self.drop_first {
+                    return Err(oliviadb::Error::io("connection reset"));
+                }
+                return Ok((
+                    504,
+                    r#"{"type":"https://olivia-db.com/problems/outcome-unknown","status":504,"detail":"committed on this node, not confirmed by the standby","retryable":false}"#
+                        .into(),
+                ));
+            }
+            Ok((
+                503,
+                r#"{"type":"https://olivia-db.com/problems/unavailable","status":503,"detail":"standby behind: durable writes blocked","retryable":true}"#
+                    .into(),
+            ))
+        }
+    }
+    for drop_first in [false, true] {
+        let db = Db::new(Conn::Http(Box::new(FirstThen503 { drop_first, calls: Mutex::new(0) })));
+        let e = db.txn_keyed("pay-1230", |tx| tx.delete(NotePath)).unwrap_err();
+        assert!(e.outcome_unknown(), "drop_first={drop_first}: {e:?}");
+        assert!(e.to_string().contains("standby behind: durable writes blocked"), "drop_first={drop_first} missing last refusal: {e}");
+    }
 }

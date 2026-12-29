@@ -1,0 +1,305 @@
+{
+  "version": 1,
+  "schema": "schema bank version 1\n\naggregate Customer {\n  key id: string(4)\n  1 name: string(20)\n  2 ssn: string(11) optional\n  3 phone: string(16) optional\n  4 region: string(4) optional\n\n  child Account [no: string(4)] unique {\n    1 balance: decimal(12,2)\n  }\n  child Audit ordered {\n    1 what: text\n  }\n}\n\nprofile loader for service \"loader\" {\n  insert Customer\n  insert Customer/{id}/Account\n}\nprofile teller for service \"teller\" {\n  get Customer/{id} except Customer.ssn\n  list Customer limit 100 fields(name, region)\n  mask Customer.phone partial(4)\n}\nprofile regional for service \"regional\" {\n  rows Customer where region = \"eu\"\n  get Customer/{id}\n}\n",
+  "note": "What `open` does with a class (sdk-model.md 1.4). `server` is false for a case of a server without `catalog.fields`. `catalog` is the type `class.type` of the server's answer to `GET /v1/data/catalog` for the key of `principal`: the members given are there with these values, as sets, and those named in `absent` are not there; `not_listed` names types that are not in the answer. `class` is what the client declares. `open` is `ok`, `refused` (the error names every field of `fields`, in the words of 1.4) or `unchecked` (the client says once that it cannot check). `read` is an answer the client is then given and what the field `field` shows: `not_loaded`, `none` or a value.",
+  "cases": [
+    {
+      "name": "a hidden field and a field the schema does not have are refused in the same words",
+      "principal": "teller",
+      "catalog": {
+        "fields": [
+          "id",
+          "name",
+          "phone",
+          "region"
+        ],
+        "masked": [
+          "phone"
+        ],
+        "partial": [
+          "phone"
+        ],
+        "absent": [
+          "writable",
+          "rows"
+        ]
+      },
+      "class": {
+        "type": "Customer",
+        "fields": [
+          {
+            "name": "id",
+            "optional": false
+          },
+          {
+            "name": "name",
+            "optional": false
+          },
+          {
+            "name": "ssn",
+            "optional": true
+          },
+          {
+            "name": "nickname",
+            "optional": true
+          }
+        ]
+      },
+      "open": {
+        "result": "refused",
+        "fields": [
+          "ssn",
+          "nickname"
+        ]
+      }
+    },
+    {
+      "name": "a projection that leaves the hidden field out opens",
+      "principal": "teller",
+      "catalog": {
+        "fields": [
+          "id",
+          "name",
+          "phone",
+          "region"
+        ]
+      },
+      "class": {
+        "type": "Customer",
+        "projection": true,
+        "fields": [
+          {
+            "name": "id",
+            "optional": false
+          },
+          {
+            "name": "name",
+            "optional": false
+          },
+          {
+            "name": "region",
+            "optional": true
+          }
+        ]
+      },
+      "open": {
+        "result": "ok"
+      }
+    },
+    {
+      "name": "an optional field that is absent is none, one a listing does not show is not loaded",
+      "principal": "teller",
+      "catalog": {
+        "fields": [
+          "id",
+          "name",
+          "phone",
+          "region"
+        ],
+        "partial": [
+          "phone"
+        ]
+      },
+      "class": {
+        "type": "Customer",
+        "projection": true,
+        "fields": [
+          {
+            "name": "id",
+            "optional": false
+          },
+          {
+            "name": "name",
+            "optional": false
+          },
+          {
+            "name": "phone",
+            "optional": true
+          },
+          {
+            "name": "region",
+            "optional": true
+          }
+        ]
+      },
+      "open": {
+        "result": "ok"
+      },
+      "reads": [
+        {
+          "answer": {
+            "path": "Customer/C1",
+            "fields": {
+              "id": "C1",
+              "name": "Ann",
+              "phone": "*******4567",
+              "region": null
+            }
+          },
+          "field": "region",
+          "shows": "none"
+        },
+        {
+          "answer": {
+            "path": "Customer/C1",
+            "fields": {
+              "id": "C1",
+              "name": "Ann",
+              "region": null
+            }
+          },
+          "field": "phone",
+          "shows": "not_loaded"
+        }
+      ]
+    },
+    {
+      "name": "a profile that only inserts opens the whole class",
+      "principal": "loader",
+      "catalog": {
+        "writable": [
+          "id",
+          "name",
+          "ssn",
+          "phone",
+          "region"
+        ],
+        "absent": [
+          "fields",
+          "masked",
+          "partial",
+          "rows"
+        ]
+      },
+      "not_listed": [
+        "Audit"
+      ],
+      "class": {
+        "type": "Customer",
+        "fields": [
+          {
+            "name": "id",
+            "optional": false
+          },
+          {
+            "name": "name",
+            "optional": false
+          },
+          {
+            "name": "ssn",
+            "optional": true
+          },
+          {
+            "name": "phone",
+            "optional": true
+          },
+          {
+            "name": "region",
+            "optional": true
+          }
+        ]
+      },
+      "open": {
+        "result": "ok"
+      }
+    },
+    {
+      "name": "row rules leave the fields certain and the nodes not",
+      "principal": "regional",
+      "catalog": {
+        "fields": [
+          "id",
+          "name",
+          "ssn",
+          "phone",
+          "region"
+        ],
+        "rows": true,
+        "absent": [
+          "partial",
+          "masked",
+          "writable"
+        ]
+      },
+      "not_listed": [
+        "Account",
+        "Audit"
+      ],
+      "class": {
+        "type": "Customer",
+        "fields": [
+          {
+            "name": "id",
+            "optional": false
+          },
+          {
+            "name": "name",
+            "optional": false
+          },
+          {
+            "name": "ssn",
+            "optional": true
+          },
+          {
+            "name": "phone",
+            "optional": true
+          },
+          {
+            "name": "region",
+            "optional": true
+          }
+        ]
+      },
+      "open": {
+        "result": "ok"
+      }
+    },
+    {
+      "name": "a server without catalog.fields is not checked and the client says so",
+      "principal": "teller",
+      "server": false,
+      "catalog": {
+        "absent": [
+          "fields",
+          "masked",
+          "partial",
+          "writable",
+          "rows"
+        ]
+      },
+      "class": {
+        "type": "Customer",
+        "fields": [
+          {
+            "name": "id",
+            "optional": false
+          },
+          {
+            "name": "name",
+            "optional": false
+          },
+          {
+            "name": "ssn",
+            "optional": true
+          }
+        ]
+      },
+      "open": {
+        "result": "unchecked"
+      },
+      "reads": [
+        {
+          "answer": {
+            "path": "Customer/C1",
+            "fields": {
+              "id": "C1",
+              "name": "Ann"
+            }
+          },
+          "field": "ssn",
+          "shows": "not_loaded"
+        }
+      ]
+    }
+  ]
+}

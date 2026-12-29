@@ -32,7 +32,9 @@ pub trait NodeKey {
 /// (`AccountKey::TYPE`); [`Db::insert_auto`] takes it for a type whose last key part the server assigns, and the
 /// typed read of the answer takes the key from the answer's path. `K` is the generated key.
 pub struct KeyType<K> {
+    /// Slash-separated schema type path (for example `"Customer/Account"`).
     pub tpath: &'static str,
+    /// Ordered wire names of this node type's own key parts.
     pub names: &'static [&'static str],
     key: std::marker::PhantomData<fn() -> K>,
 }
@@ -41,6 +43,21 @@ impl<K> KeyType<K> {
     /// Used by generated code.
     pub const fn new(tpath: &'static str, names: &'static [&'static str]) -> Self {
         KeyType { tpath, names, key: std::marker::PhantomData }
+    }
+
+    /// The key of the node `path` names (the request form), whose types must be this type's. `read` is the
+    /// generated key's `from_wire`.
+    pub fn read(&self, path: &str, read: fn(&Value) -> std::result::Result<K, super::WireError>) -> Result<K> {
+        if path.is_empty() {
+            return Err(Error::Decode("the record has no path, so no key".into()));
+        }
+        let segments: Vec<&str> = path.split('/').collect();
+        let types: Vec<&str> = segments.iter().step_by(2).copied().collect();
+        if segments.len() % 2 == 1 || types.join("/") != self.tpath {
+            return Err(Error::Decode(format!("the path {path:?} is not of a {} node", self.tpath)));
+        }
+        let names: Vec<String> = self.names.iter().map(|n| n.to_string()).collect();
+        read(&key_of_path(&names, path)?).map_err(|e| Error::Decode(e.to_string()))
     }
 }
 
@@ -84,11 +101,13 @@ pub trait Fields {
 /// The draft of an insert or a `put`: the fields of one new node. `Key` is the generated key of the node's type, so
 /// a draft goes only to a node of its type.
 pub trait Draft: Fields {
+    /// Generated key type identifying the node type this draft creates.
     type Key: NodeKey;
 }
 
 /// A patch of an update, of the node type whose key is `Key`.
 pub trait Patch: Fields {
+    /// Generated key type identifying the node type this patch updates.
     type Key: NodeKey;
 }
 
@@ -115,7 +134,9 @@ pub trait CanPut: NodeKey {}
 /// The keys of a node's levels, root first, as a tuple: `(&customer,)`, `(&customer, &account)`. `Key` is the last
 /// one, the node's own: what a write is allowed to do is a property of it.
 pub trait Target {
+    /// Leaf node key type at the end of this target path.
     type Key: NodeKey;
+    /// Returns the level keys in order from aggregate root to target node.
     fn keys(&self) -> Vec<&dyn NodeKey>;
 }
 
@@ -246,6 +267,9 @@ pub fn node_path(keys: &[&dyn NodeKey]) -> Result<String> {
             return Err(Error::Config("a key's wire form is an object".into()));
         };
         let twin = wire.remove("~");
+        if wire.values().any(|v| v.as_str() == Some("")) {
+            return Err(Error::Config(crate::error::EMPTY_KEY.into()));
+        }
         // In the order the key declares its parts; a JSON object of `serde_json` is sorted by name.
         let mut level = k
             .names()
@@ -275,11 +299,17 @@ pub fn node_path(keys: &[&dyn NodeKey]) -> Result<String> {
 /// A comparison in a condition: any of `eq`, `ne`, `gt`, `ge`, `lt`, `le` (at least one).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cmp<T> {
+    /// Field must equal this value.
     pub eq: Option<T>,
+    /// Field must not equal this value.
     pub ne: Option<T>,
+    /// Field must be strictly greater than this value.
     pub gt: Option<T>,
+    /// Field must be greater than or equal to this value.
     pub ge: Option<T>,
+    /// Field must be strictly less than this value.
     pub lt: Option<T>,
+    /// Field must be less than or equal to this value.
     pub le: Option<T>,
 }
 
@@ -327,6 +357,7 @@ impl<T: super::Wire> Cmp<T> {
 
 /// A generated condition on a node type (`AccountCond`): the fields the profile shows, each a [`Cmp`] or none.
 pub trait Cond {
+    /// Serializes this typed condition into its wire field-predicate map.
     fn to_cond(&self) -> Map<String, Value>;
 }
 
@@ -345,7 +376,9 @@ impl Condition {
 /// `{"ge": "0"}`), with a name a refusal reports as `condition_name`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Condition {
+    /// Optional caller-assigned name reported in `condition_name` on refusal.
     pub name: Option<String>,
+    /// Wire field comparison object evaluated by the server.
     pub cond: Map<String, Value>,
 }
 
@@ -363,8 +396,11 @@ impl Condition {
 /// The conditions a write states in the same transaction.
 #[derive(Debug, Clone, Default)]
 pub struct Guards {
+    /// Pre-write conditions that must hold on the node before the write runs.
     pub where_: Vec<Condition>,
+    /// Post-write conditions that must hold on the node after an update runs.
     pub after: Vec<Condition>,
+    /// Require the node to remain unchanged since this store version (412 otherwise).
     pub if_version: Option<Version>,
     /// With `if_version`: nothing below the node changed either.
     pub aggregate: bool,
@@ -431,16 +467,33 @@ impl Guards {
 /// What one operation of a write did.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpResult {
+    /// Operation name reported by the server (`insert`, `update`, `delete`, ...).
     pub op: String,
+    /// Canonical path of the affected node, if applicable.
     pub path: Option<String>,
     /// The values `returning` asked for.
     pub values: Option<Value>,
 }
 
+impl OpResult {
+    /// What happened to the node (`sdk-dsl.md` 3.10).
+    pub fn outcome(&self) -> crate::model::Outcome {
+        crate::model::db::outcome_of(&self.op)
+    }
+
+    /// The typed key of the node (`sdk-dsl.md` 3.10): its own key parts, also the one the server assigned,
+    /// and a twin's identity. `w.results[step].node_key(NoteKey::TYPE, NoteKey::from_wire)`.
+    pub fn node_key<K>(&self, ty: KeyType<K>, read: fn(&Value) -> std::result::Result<K, super::WireError>) -> Result<K> {
+        ty.read(self.path.as_deref().unwrap_or(""), read)
+    }
+}
+
 /// A write's answer: the version it was committed at, one result per operation, and `replayed`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Written {
+    /// Store version at which the transaction committed.
     pub version: Version,
+    /// Per-operation commit results in transaction order.
     pub results: Vec<OpResult>,
     /// A transaction sent under an idempotency key that answered the stored result; `None` without a key.
     pub replayed: Option<bool>,
@@ -488,7 +541,7 @@ fn key_of_path(names: &[String], path: &str) -> Result<Value> {
         Some((a, b)) => (a, Some(b)),
         None => (last, None),
     };
-    let parts: Vec<&str> = text.split(',').collect();
+    let parts: Vec<&str> = if names.is_empty() && text.is_empty() { Vec::new() } else { text.split(',').collect() };
     if parts.len() != names.len() {
         return Err(Error::Decode(format!("the answer's path {path:?} has {} key parts, {} expected", parts.len(), names.len())));
     }
@@ -514,6 +567,8 @@ pub struct Handle<T> {
 #[derive(Default)]
 pub struct Txn<'a> {
     ops: Vec<Value>,
+    /// Set when the transaction is sent: a later operation would reach nobody.
+    sealed: std::sync::atomic::AtomicBool,
     idempotency_key: Option<String>,
     handle: Option<String>,
     /// The handle reads go through; `None` in a `Txn` made with `Txn::default`.
@@ -547,6 +602,26 @@ impl BoundValue {
 }
 
 impl Txn<'_> {
+    fn add(&mut self, op: Value) -> Result<()> {
+        if *self.sealed.get_mut() {
+            return Err(Error::Config("the transaction was already sent: an operation added now would never reach the server".into()));
+        }
+        self.ops.push(op);
+        Ok(())
+    }
+
+    /// No operation is taken from here on.
+    #[cfg(feature = "async")]
+    pub(super) fn seal(&self) {
+        self.sealed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// What `send` sends of this transaction, without the handle it reads with.
+    #[cfg(feature = "async")]
+    pub(super) fn detached(&self) -> Txn<'static> {
+        Txn { ops: self.ops.clone(), idempotency_key: self.idempotency_key.clone(), handle: self.handle.clone(), ..Txn::default() }
+    }
+
     /// The number of the run of the closure in [`Db::run_txn`] (1, then 2, ... after each 412): a
     /// closure that is run again sees it, and must not repeat side effects.
     pub fn attempt(&self) -> usize {
@@ -572,11 +647,16 @@ impl Txn<'_> {
         Ok(v)
     }
 
+    /// The number of the step just made: the place of its result in [`Written::results`].
+    pub fn last_step(&self) -> Result<usize> {
+        self.ops.len().checked_sub(1).ok_or_else(|| Error::Decode("the transaction has no step yet".into()))
+    }
+
     /// The transaction applies only if the node is as it was at `version` (412 otherwise).
     pub fn unchanged_since(&mut self, keys: &[&dyn NodeKey], version: Version) -> Result<()> {
         let mut o = Self::op("unchanged", keys)?;
         o.insert("since".into(), version.to_string().into());
-        self.ops.push(Value::Object(o));
+        self.add(Value::Object(o))?;
         Ok(())
     }
 
@@ -587,7 +667,7 @@ impl Txn<'_> {
         let mut o = Self::op("unchanged", keys)?;
         o.insert("since".into(), version.to_string().into());
         o.insert("scope".into(), "aggregate".into());
-        self.ops.push(Value::Object(o));
+        self.add(Value::Object(o))?;
         Ok(())
     }
 
@@ -622,7 +702,7 @@ impl Txn<'_> {
         let c = Condition::of(None, cond)?;
         let mut o = Self::op("check", keys)?;
         o.insert("where".into(), Value::Object(c.cond));
-        self.ops.push(Value::Object(o));
+        self.add(Value::Object(o))?;
         Ok(())
     }
 
@@ -654,7 +734,7 @@ impl Txn<'_> {
         let mut op = Self::auto_op(draft, ty, parents)?;
         let path = op["path"].as_str().and_then(|p| p.strip_suffix('+')).expect("an auto path ends in +");
         op["path"] = format!("{path}${}", bound.name).into();
-        self.ops.push(op);
+        self.add(op)?;
         Ok(())
     }
 
@@ -693,6 +773,11 @@ impl Txn<'_> {
         Ok(o)
     }
 
+    /// The operations collected, for a caller that sends them in several transactions.
+    pub(super) fn into_ops(self) -> Vec<Value> {
+        self.ops
+    }
+
     /// An insert of `draft` at the node the keys name (the last key is the new node's).
     pub fn insert<D: Draft, T: Target<Key = D::Key>>(&mut self, draft: &D, at: T) -> Result<()>
     where
@@ -704,7 +789,7 @@ impl Txn<'_> {
     fn insert_at(&mut self, draft: &dyn Fields, keys: &[&dyn NodeKey]) -> Result<()> {
         let mut o = Self::op("insert", keys)?;
         o.insert("fields".into(), Value::Object(draft.to_fields().map_err(|e| Error::Config(e.0))?));
-        self.ops.push(Value::Object(o));
+        self.add(Value::Object(o))?;
         Ok(())
     }
 
@@ -730,7 +815,7 @@ impl Txn<'_> {
             o.insert("add".into(), Value::Object(add));
         }
         g.put_into(&mut o, true)?;
-        self.ops.push(Value::Object(o));
+        self.add(Value::Object(o))?;
         Ok(())
     }
 
@@ -793,7 +878,7 @@ impl Txn<'_> {
     where
         D::Key: CanInsert,
     {
-        self.ops.push(Self::auto_op(draft, ty, parents)?);
+        self.add(Self::auto_op(draft, ty, parents)?)?;
         Ok(())
     }
 
@@ -825,7 +910,7 @@ impl Txn<'_> {
         let mut o = Self::op("put", keys)?;
         o.insert("fields".into(), Value::Object(draft.to_fields().map_err(|e| Error::Config(e.0))?));
         g.put_into(&mut o, true)?;
-        self.ops.push(Value::Object(o));
+        self.add(Value::Object(o))?;
         Ok(())
     }
 
@@ -858,7 +943,7 @@ impl Txn<'_> {
         let keys = &at.keys()[..];
         let mut o = Self::op("delete", keys)?;
         g.put_into(&mut o, false)?;
-        self.ops.push(Value::Object(o));
+        self.add(Value::Object(o))?;
         Ok(())
     }
 }
@@ -887,6 +972,7 @@ fn name_condition(mut e: Error, ops: &[Value]) -> Error {
 pub struct IdempotencyKey(String);
 
 impl IdempotencyKey {
+    /// Builds an idempotency key scoped by `scope` and application identifier `value`.
     pub fn new(scope: impl std::fmt::Debug, value: &str) -> IdempotencyKey {
         let name = format!("{scope:?}").replace('_', "").to_lowercase();
         IdempotencyKey(format!("{name}:{value}"))
@@ -903,8 +989,20 @@ impl std::ops::Deref for IdempotencyKey {
 /// What a read is as of: a version (of a write or a read before) or a moment.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AsOf {
+    /// Read at an exact historical store version.
     Version(Version),
+    /// Read at the state effective at this wall-clock UTC instant.
     Time(std::time::SystemTime),
+}
+
+impl AsOf {
+    /// As the request's `as_of` gives it.
+    pub(super) fn text(self) -> String {
+        match self {
+            AsOf::Version(v) => v.to_string(),
+            AsOf::Time(t) => crate::dsl::rfc3339_utc(t),
+        }
+    }
 }
 
 impl From<Version> for AsOf {
@@ -929,21 +1027,27 @@ pub struct BatchItem<T> {
 
 /// The answer of [`Db::get_many`]: one item per path, in the order asked, read at one version.
 pub struct BatchAnswer<T> {
+    /// Results in the exact order of the requested paths.
     pub items: Vec<BatchItem<T>>,
+    /// Store version at which the batch snapshot was read.
     pub version: Version,
 }
 
 /// One hit of a search, the best first.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scored<T> {
+    /// Relevance or similarity score returned by the server.
     pub score: f64,
+    /// Decoded matched node value.
     pub value: T,
 }
 
 /// What [`Db::vector_search`] looks near: a text the server embeds with the index's model, or a vector.
 #[derive(Debug, Clone, Copy)]
 pub enum Near<'a> {
+    /// Query text embedded on the server with the index's configured model.
     Text(&'a str),
+    /// Precomputed dense query vector.
     Vector(&'a [f32]),
 }
 
@@ -962,6 +1066,7 @@ impl<'a> From<&'a [f32]> for Near<'a> {
 /// A node and what is under it, read from one state ([`Db::get_tree`], spec `sdk-dsl.md` 3.6).
 #[derive(Debug, Clone)]
 pub struct Tree<T> {
+    /// Decoded root node of the fetched subtree (including its loaded children).
     pub value: T,
     /// The version of the state the whole tree was read from.
     pub version: Version,
@@ -970,6 +1075,7 @@ pub struct Tree<T> {
 }
 
 impl<T> Tree<T> {
+    /// Returns `true` when the server returned the entire subtree with no truncated child listings.
     pub fn complete(&self) -> bool {
         self.cuts.is_empty()
     }
@@ -989,17 +1095,22 @@ pub fn under<T>(node: &Value, leaf: &str, read: fn(&Value) -> std::result::Resul
 
 /// Sends version 2 keys, drafts, patches and finds over an HTTP or native connection.
 pub struct Db {
+    #[allow(deprecated)] // v2::Db delegates transport internally to dsl::Db
     db: crate::dsl::Db,
 }
 
 /// A node and the version it was read at; [`Guards::if_version`] takes it.
 #[derive(Debug, Clone)]
 pub struct Versioned<T> {
+    /// Decoded node value.
     pub model: T,
+    /// Store version at which [`model`](Self::model) was read.
     pub version: Version,
 }
 
 impl Db {
+    /// Creates a typed v2 database handle over HTTP or native connection `c`.
+    #[allow(deprecated)] // v2::Db delegates transport internally to dsl::Db
     pub fn new(c: impl Into<Conn>) -> Db {
         Db { db: crate::dsl::Db::new(c.into()) }
     }
@@ -1012,14 +1123,22 @@ impl Db {
 
     /// The node the keys name, as the generated read type (`Account::from_wire`) shows it.
     pub fn get<T>(&self, read: fn(&Value) -> std::result::Result<T, super::WireError>, keys: &[&dyn NodeKey]) -> Result<T> {
-        let v = self.db.conn().v2_read(&node_path(keys)?, None)?;
+        self.get_at(read, &node_path(keys)?, None)
+    }
+
+    pub(super) fn get_at<T>(&self, read: fn(&Value) -> std::result::Result<T, super::WireError>, path: &str, as_of: Option<String>) -> Result<T> {
+        let v = self.db.conn().v2_read(path, as_of)?;
         read(&v).map_err(|e| Error::Decode(e.0))
     }
 
     /// [`Db::get`] and the version the node was read at: `if_version` of a later write refuses it (412)
     /// when the node changed since (spec native-protocol.md 4.11).
     pub fn get_versioned<T>(&self, read: fn(&Value) -> std::result::Result<T, super::WireError>, keys: &[&dyn NodeKey]) -> Result<Versioned<T>> {
-        let v = self.db.conn().v2_read(&node_path(keys)?, None)?;
+        self.versioned_at(read, &node_path(keys)?)
+    }
+
+    pub(super) fn versioned_at<T>(&self, read: fn(&Value) -> std::result::Result<T, super::WireError>, path: &str) -> Result<Versioned<T>> {
+        let v = self.db.conn().v2_read(path, None)?;
         let model = read(&v).map_err(|e| Error::Decode(e.0))?;
         Ok(Versioned { model, version: Version::member(&v, "version").map_err(|e| Error::Decode(e.to_string()))? })
     }
@@ -1028,19 +1147,14 @@ impl Db {
     /// `get_as_of(.., written.version, ..)`): a time reads the newest state at or before it (spec
     /// native-protocol.md 4.10; the profile must say `as_of allowed`; OliviaDB/oliviadb#325).
     pub fn get_as_of<T>(&self, read: fn(&Value) -> std::result::Result<T, super::WireError>, keys: &[&dyn NodeKey], as_of: impl Into<AsOf>) -> Result<T> {
-        let text = match as_of.into() {
-            AsOf::Version(v) => v.to_string(),
-            AsOf::Time(t) => crate::dsl::rfc3339_utc(t),
-        };
-        let v = self.db.conn().v2_read(&node_path(keys)?, Some(text))?;
-        read(&v).map_err(|e| Error::Decode(e.0))
+        self.get_at(read, &node_path(keys)?, Some(as_of.into().text()))
     }
 
     /// The node the keys name with what is under it, as the generated subtree type holds it, from one state
     /// (`?tree=true`; the profile must `get` the node's `**`). `each` keeps the first children of every listing
     /// under the node; what is left out is in [`Tree::cuts`] ([`Tree::rest`]).
     pub fn get_tree<T>(&self, read: fn(&Value) -> std::result::Result<T, super::WireError>, keys: &[&dyn NodeKey], each: Option<u32>) -> Result<Tree<T>> {
-        self.tree(read, keys, each, None)
+        self.tree_at(read, &node_path(keys)?, each, None)
     }
 
     /// [`Db::get_tree`] of the state at a version or a moment.
@@ -1051,24 +1165,20 @@ impl Db {
         each: Option<u32>,
         as_of: impl Into<AsOf>,
     ) -> Result<Tree<T>> {
-        let text = match as_of.into() {
-            AsOf::Version(v) => v.to_string(),
-            AsOf::Time(t) => crate::dsl::rfc3339_utc(t),
-        };
-        self.tree(read, keys, each, Some(text))
+        self.tree_at(read, &node_path(keys)?, each, Some(as_of.into().text()))
     }
 
-    fn tree<T>(
+    pub(super) fn tree_at<T>(
         &self,
         read: fn(&Value) -> std::result::Result<T, super::WireError>,
-        keys: &[&dyn NodeKey],
+        path: &str,
         each: Option<u32>,
         as_of: Option<String>,
     ) -> Result<Tree<T>> {
         let mut q: Vec<(&'static str, String)> = vec![("tree", "true".into())];
         q.extend(each.map(|n| ("each", n.to_string())));
         q.extend(as_of.map(|v| ("as_of", v)));
-        let v = self.db.conn().v2_tree(&node_path(keys)?, &q)?;
+        let v = self.db.conn().v2_tree(path, &q)?;
         let value = read(&v).map_err(|e| Error::Decode(e.0))?;
         let version = Version::member(&v, "version").map_err(|e| Error::Decode(e.to_string()))?;
         let next = v["next"].as_object().into_iter().flatten();
@@ -1141,7 +1251,7 @@ impl Db {
     /// One group per distinct value of one to four keys (fields, or `year`, `month`, `day` of one), with
     /// its count, in the order the server gave the groups first.
     pub fn group_by<T, B, C>(&self, listing: &super::Listing<T, B, C>, keys: &[&dyn totals::Key<T>]) -> Result<Vec<totals::Group<T>>> {
-        totals::groups::<T, B, C, i128>(self.db.conn(), listing, keys, None).map(|g| g.into_iter().map(totals::Group::without_sum).collect())
+        totals::groups::<T, B, C, i128>(self.db.conn(), listing, &totals::names(keys), None).map(|g| g.into_iter().map(totals::Group::without_sum).collect())
     }
 
     /// [`Db::group_by`] with the exact sum of a field in each group.
@@ -1151,11 +1261,22 @@ impl Db {
         keys: &[&dyn totals::Key<T>],
         field: totals::SumField<T, V>,
     ) -> Result<Vec<totals::Group<T, V::Sum>>> {
-        totals::groups(self.db.conn(), listing, keys, Some(totals::Key::name(&field)))
+        totals::groups(self.db.conn(), listing, &totals::names(keys), Some(totals::Key::name(&field)))
+    }
+
+    #[cfg(feature = "async")]
+    pub(super) fn conn(&self) -> &Conn {
+        self.db.conn()
+    }
+
+    /// One `POST /v1/txn` of a body made elsewhere in this module.
+    pub(super) fn send_body(&self, body: &Value) -> Result<Written> {
+        Written::from_wire(&self.db.conn().v2_txn(body)?)
     }
 
     /// Commit the operations of `txn` as one transaction.
     pub fn send(&self, txn: &Txn) -> Result<Written> {
+        txn.sealed.store(true, std::sync::atomic::Ordering::SeqCst);
         if txn.ops.is_empty() {
             return Err(Error::Config("a transaction has no operation to send".into()));
         }
@@ -1187,8 +1308,7 @@ impl Db {
     /// [`Error::NotSupported`].
     pub fn txn_result(&self, key: &str) -> Result<Option<Written>> {
         let body = crate::dsl::lookup_body(key)?;
-        let answer = self.db.conn().v2_txn(&body);
-        crate::dsl::stored_answer(answer)?.map(|v| Written::from_wire(&v)).transpose()
+        self.db.conn().v2_stored(&body)?.map(|v| Written::from_wire(&v)).transpose()
     }
 
     /// `build` collects operations on a new [`Txn`]; they are sent once, as one transaction.
@@ -1350,7 +1470,10 @@ impl Db {
     /// Several nodes in one request and one snapshot (`POST /v1/aggregates:batchGet`), at most 100: each node is
     /// named by its keys, and one that is not there or not granted fails alone.
     pub fn get_many<T>(&self, read: fn(&Value) -> std::result::Result<T, super::WireError>, nodes: &[&[&dyn NodeKey]]) -> Result<BatchAnswer<T>> {
-        let paths = nodes.iter().map(|k| node_path(k)).collect::<Result<Vec<_>>>()?;
+        self.many_at(read, nodes.iter().map(|k| node_path(k)).collect::<Result<Vec<_>>>()?)
+    }
+
+    pub(super) fn many_at<T>(&self, read: fn(&Value) -> std::result::Result<T, super::WireError>, paths: Vec<String>) -> Result<BatchAnswer<T>> {
         let v = self.db.conn().v2_batch_get(&serde_json::json!({ "paths": paths }))?;
         let results = v["results"].as_array().filter(|r| r.len() == paths.len());
         let results = results.ok_or_else(|| Error::Decode(format!("batchGet: {v} for {} paths", paths.len())))?;

@@ -5,6 +5,8 @@
 //! live server of tools/test-server.sh over the native protocol (TLS) with the `sdk` profile's
 //! generated client. Expected values follow from what each task writes.
 
+#![allow(deprecated)] // tests API 1 generated client with AsyncDb
+
 use oliviadb::aio::AsyncDb;
 use oliviadb::native::{AsyncNative, TlsOptions};
 use sdk_sdk::*;

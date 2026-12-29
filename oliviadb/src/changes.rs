@@ -16,6 +16,18 @@ use serde_json::{json, Value};
 use std::io::Read;
 
 /// Where a change stream starts.
+///
+/// ```no_run
+/// use oliviadb::{Client, Since};
+///
+/// # fn run(client: &Client) -> oliviadb::Result<()> {
+/// let mut stream = client.change_stream(&["Customer"], &Since::Now);
+/// if let Some(ev) = stream.next() {
+///     let ev = ev?;
+///     println!("{:?}", ev.id);
+/// }
+/// # Ok(()) }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Since {
     /// The oldest change kept.
@@ -39,7 +51,9 @@ impl Since {
 /// A created watch.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Watch {
+    /// Server-assigned watch identifier.
     pub id: String,
+    /// Optional SSE stream URI returned by the server for this watch.
     #[serde(default)]
     pub uri: Option<String>,
 }

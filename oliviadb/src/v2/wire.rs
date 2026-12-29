@@ -23,7 +23,9 @@ impl std::error::Error for WireError {}
 
 /// A type with a JSON form on the wire.
 pub trait Wire: Sized {
+    /// Decode a value from its JSON wire representation.
     fn from_wire(v: &Value) -> Result<Self, WireError>;
+    /// Encode this value into its JSON wire representation.
     fn to_wire(&self) -> Value;
 }
 
@@ -153,9 +155,12 @@ impl Wire for Masked {
 /// A cell of a patch: leave the field, set it, or clear it (an optional field only).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Change<T> {
+    /// Leave the field unchanged.
     #[default]
     Keep,
+    /// Replace the field with the given value.
     Set(T),
+    /// Clear an optional field (remove its value).
     Clear,
 }
 

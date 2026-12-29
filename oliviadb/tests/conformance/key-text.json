@@ -1,0 +1,42 @@
+{
+ "version": 1,
+ "write": [
+  {"levels": [["a:b"]], "text": "a:b"},
+  {"levels": [[":"]], "text": ":"},
+  {"levels": [["urn:isbn:1"]], "text": "urn:isbn:1"},
+  {"levels": [["ends:"]], "text": "ends:"},
+  {"levels": [[":starts"]], "text": ":starts"},
+  {"levels": [["a:", "b"]], "text": "a:,b"},
+  {"levels": [["a", ":b"]], "text": "a,:b"},
+  {"levels": [[":", ":"]], "text": ":,:"},
+  {"levels": [["", "a:"]], "text": ",a:"},
+  {"levels": [["a:", ""]], "text": "a:,"},
+  {"levels": [["2026-12-27T10:00:00Z", "x"]], "text": "2026-12-27T10:00:00Z,x"},
+  {"levels": [["C1"], ["a:b", "1:"]], "text": "C1/a:b,1:"},
+  {"levels": [["a:b"], ["c,d/e~f"]], "text": "a:b/c%2Cd%2Fe%7Ef"},
+  {"levels": [["a,b"]], "text": "a%2Cb"},
+  {"levels": [["a/b"]], "text": "a%2Fb"},
+  {"levels": [["~x"]], "text": "%7Ex"},
+  {"levels": [["%3A"]], "text": "%253A"},
+  {"levels": [["100%"]], "text": "100%25"},
+  {"levels": [["a b"]], "text": "a%20b"},
+  {"levels": [["é€𝄞"]], "text": "%C3%A9%E2%82%AC%F0%9D%84%9E"},
+  {"levels": [["*+=?#&@$!'();[]\"\\|^`{}<>"]], "text": "%2A%2B%3D%3F%23%26%40%24%21%27%28%29%3B%5B%5D%22%5C%7C%5E%60%7B%7D%3C%3E"},
+  {"levels": [["a-b_c.d"]], "text": "a-b_c.d"}
+ ],
+ "read": [
+  {"text": "a%3Ab", "levels": [["a:b"]]},
+  {"text": "a%3A,%3Ab", "levels": [["a:", ":b"]]}
+ ],
+ "refuse": [
+  "a%2fb",
+  "%41",
+  "100%",
+  "%G0",
+  "*",
+  "~",
+  "a b",
+  "é",
+  "%FF"
+ ]
+}

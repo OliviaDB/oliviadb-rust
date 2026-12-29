@@ -7,6 +7,7 @@
 //! The expected behaviour is the spec's: a write made after the call returns is delivered; against
 //! a server without the acknowledgement the start is reported as unconfirmed.
 
+#![allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb
 use oliviadb::native::Native;
 use oliviadb::{Client, Since};
 use std::io::{BufRead, BufReader, Read, Write};

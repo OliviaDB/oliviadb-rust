@@ -25,6 +25,11 @@ the typed clients `oliviadb schema client --lang rust` generates. Apache-2.0 (`L
 The crate `oliviadb-dli` (`oliviadb-dli/`) makes DL/I calls on OliviaDB's DL/I library, which
 it loads at run time (see its [README](oliviadb-dli/README.md)).
 
+The cargo feature `embedded` (off by default) runs the database inside your process:
+`oliviadb::embedded::Embedded` loads `liboliviadb_embedded_ffi` of the release archives at run
+time, from `OLIVIADB_EMBEDDED_LIB` or the system's library search path, and `EntityDb::open` takes
+its client as it takes a server connection.
+
 ```rust
 use oliviadb::{AggPath, Client, Since};
 use oliviadb::memory::{Fact, Recall, Remember};
@@ -70,8 +75,8 @@ defines (`retryable` in its problem documents):
 |---|---|---|---|
 | `Client` (HTTP) | yes: `Send + Sync`, clones share it | one per process | nothing to close; the next request after a server restart connects again; with several nodes it fails over |
 | `native::Native` | yes: `Send + Sync`, clones are the same connection; requests run at once, each on its own stream | one per process; a few when many threads issue small reads in a tight loop (the server serves one connection's small reads in turn) | `close()` or the last handle dropped; idle connections send PING every 60 s (`set_keepalive`); one that ended is not reconnected by `connect_*` (a request fails as not sent, `is_closed()` says so); `Native::reconnecting(..)` / `reconnecting_tcp(nodes, ..)` connects again by itself, sends a read again and never a write that was sent without an idempotency key (`Error::Io`, outcome unknown); a request waits 30 s (`set_timeout`) |
-| `dsl::Db` (typed) | yes: `Send + Sync` | one per process, over a `Client` or a `Native` | its connection's |
-| `dsl::Txn` | no: the closure of `Db::txn` gets it on its own thread | one per transaction | sent when the closure returns |
+| `v2::db::Db` (typed) | yes: `Send + Sync` | one per process, over a `Client` or a `Native` | its connection's |
+| `v2::db::Txn` | no: the closure of `Db::run_txn` or `Db::transaction` gets it on its own thread | one per transaction | sent when the closure returns |
 | `native::Changes`, `EventStream` | `Send`; one thread reads it | one per watch | dropped: cancelled |
 | `oliviadb_dli::System` | yes: `Send + Sync` | one per store or DL/I server | dropped: closed |
 | `oliviadb_dli::Program` | `Send`, not `Sync`; calls take `&mut self` | one per thread or unit of work | `terminate()` commits, `abort()` or drop backs out |
@@ -81,75 +86,103 @@ these types: the HTTP client pools its connections itself, and one native connec
 many requests at once. `oliviadb/tests/concurrency.rs` runs transactions and reads from many
 threads on one client of each kind and checks that every answer is its own request's.
 
+## Your classes as the model
+
+Read and write objects of your own classes, with no generated code. Guides: [ten minutes to a first object](https://docs.olivia-db.com/latest/sdk2/rust/start/), and axum and Actix Web, on [the model's pages](https://docs.olivia-db.com/latest/sdk2/).
+
+### Cases of a `variant on` as an enum
+
+Rust has no subclasses: the cases are an enum, and the struct holds it in one field.
+
+```rust,ignore
+#[derive(oliviadb::Variant, Debug, Clone, PartialEq)]
+enum PartyKind {
+    #[olv(code = "P")]
+    Person { #[olv(field)] born: Date },
+    #[olv(code = "C")]
+    Company { #[olv(field, ty = "string(20)")] reg_no: String },
+    #[olv(code = "T")]
+    Trust { #[olv(field, ty = "string(20)")] reg_no: String }, // cases with the same fields share a block
+    #[olv(unknown)]
+    Unknown(String),                                           // a member a newer schema added
+}
+
+#[derive(oliviadb::Node)]
+#[olv(aggregate, model)]
+struct Party {
+    #[olv(key, ty = "string(32)")]
+    id: String,
+    #[olv(field, ty = "string(80)")]
+    name: String,
+    #[olv(variant)]
+    kind: PartyKind,
+}
+```
+
+The member is the variant's name in snake case, or `name = "..."`; `code` is its stored value. Each node
+is read as its variant. `Party::KIND` is the discriminator: `list().where_(Party::KIND.eq("person"))` lists
+one case. `PartyKind::REG_NO` names an index on a case's field: `find_by(PartyKind::REG_NO, "R1")`.
+Conditions on fields of a case are not offered, and a case field is not optional.
+
+Changing the case is assigning the field and saving: one update guarded by what the value was read at,
+which sends the discriminator and every field of the new case; the server removes the old case's fields
+and their index entries. Without an `#[olv(unknown)]` variant, a member the enum lacks is a decode error
+naming the node; with it the node can be saved in its common fields and deleted, and is not inserted or
+changed in case. Declare it in a service that is released separately from the schema.
+
 ## Typed models and queries
 
-`oliviadb::dsl` is the runtime of the crate `oliviadb codegen --lang rust` generates from a
-schema (the specification's `sdk-dsl.md`): the schema's types as structs, paths built from
-keys, and requests that take them, over HTTP (`Client`) or the native protocol (`Native`). An
-operation the profile does not grant does not compile.
+`oliviadb codegen --lang rust --api 2` writes a crate from a schema and a profile: a read struct, a
+draft, a patch, a condition and a key for each node type, used with `oliviadb::v2::db::Db` over HTTP
+(`Client`) or the native protocol (`Native`). An operation the profile does not grant does not
+compile.
 
 ```sh
-oliviadb codegen bank.olv --lang rust --out bank --sdk path:/path/to/oliviadb-rust/oliviadb
+oliviadb codegen bank.olv --lang rust --profile app --api 2 --out bank --sdk path:/path/to/oliviadb-rust/oliviadb
 ```
 
 ```rust
-use bank::{Customer, AccountPatch, Db, Decimal, Index};
+use bank_app_v2::*;
+use oliviadb::v2::db::{Db, Guards};
+
 let db = Db::new(oliviadb::Client::builder([url]).api_key(&key).build()?);
-let c: Customer = db.get(Customer::key("42")).tree().send()?;
-db.txn(|t| {
-    t.update(Customer::key("42").account("1001"), AccountPatch::new().add_balance("-10.00".parse()?))?;
-    t.update(Customer::key("42").account("1002"), AccountPatch::new().add_balance("10.00".parse()?))
+let customer = CustomerKey { id: "42".into() };
+let one = AccountKey { number: "1001".into() };
+let two = AccountKey { number: "1002".into() };
+let tree = db.get_tree(CustomerSubtree::from_wire, &[&customer], None)?.value; // and everything under it
+db.run_txn(|t| {
+    let debit = AccountPatch { add_balance: Some("-10.00".parse().unwrap()), ..Default::default() };
+    let credit = AccountPatch { add_balance: Some("10.00".parse().unwrap()), ..Default::default() };
+    t.update(&debit, (&customer, &one), &Guards::default())?;
+    t.update(&credit, (&customer, &two), &Guards::default())
 })?;
-let owner: Option<Customer> = db.lookup(Index::card_by_pan("5500000000000004")).send()?;
+let hits = db.find(&find_account_by_number("1001"), None, None)?.hits; // hits[0].root is the Customer (an `Option`)
 ```
 
-Where a listing continues: `page.cursor()` is the cursor of the next page, as the server gave it
-(`list(..).after(page.cursor().unwrap())`, or `continue_after(&page)`); `after("key")` takes a key
-to encode. Two conditions on one field of a `Where` are both sent (`posted_cmp(Ge, a).posted_cmp(Le, b)`).
+A listing is a value: `db.list(&listing)` reads a page, `db.all(&listing)` every item; a page's
+`cursor` goes to `.after(..)`, `.descending()` reads in reverse key order and `.from(..)` starts at a
+key. `db.count`, `db.sum`, `db.group_by` and `db.group_by_sum` total a listing in one read.
 
-A change stream (`db.watch(..).stream()`, `db.changes(..)` of the version 2 handle) works over HTTP and
-the native protocol and the pace of the reader is its flow control: at most `.buffer(n)` records (default
-256) are held, a slow loop slows the stream and nothing is dropped. `position()` is where to open it again;
-it resumes by itself after a pause, a lost connection or a busy server, and a position older than the
-history kept is `Error::position_expired()`. The raw `Native::changes` and `AsyncNative::changes` use the
-same credit (`changes_buffered(paths, from, capacity)` sets it) and do not resume; against a server without
-credit (older than 0.6) they keep at most `DEFAULT_CHANGE_BUFFER` (65,536) frames and end with `503 change
+A change stream (`db.changes(..).stream()`) works over HTTP and the native protocol and the pace of
+the reader is its flow control: at most `.buffer(n)` records (default 256) are held, a slow loop slows
+the stream and nothing is dropped. `position()` is where to open it again; it resumes by itself after a
+pause, a lost connection or a busy server, and a position older than the history kept is
+`Error::position_expired()`. The raw `Native::changes` and `AsyncNative::changes` use the same credit
+(`changes_buffered(paths, from, capacity)` sets it) and do not resume; against a server without credit
+(older than 0.6) they keep at most `DEFAULT_CHANGE_BUFFER` (65,536) frames and end with `503 change
 buffer full`.
 
-`db.txn(f)` runs `f` again after a 412, so `f` **may run several times** (`t.attempt()` is the
-number of the run, from 1; `db.txn_with(retries, f)` and `txn_async_with` set how often, `0` for one
-run, default `TXN_RETRIES`): keep mail, files and metrics out of it. Before the k-th further run
-the call waits a random time of 1 ms to min(20 * 2^(k-1), 200) ms. `t.get` is a plain read of the
-newest version, not part of the transaction; `t.unchanged_since` or `t.update_checked` make the
-commit depend on it. A typed path must name its type (`Path::require_type`; a call with a path of
-another type or level is `Error::Config`, nothing sent), and a write cannot address an ordered
-child by position (`Twin::At(n)`): read the child and use `Twin::Ord`. `List::stream_async()` is
-a stream for async code (`next().await`), not an `Iterator`.
+`db.run_txn(f)` runs `f` again on a 412 for a version `f` read with `t.read`, so `f` **may run several
+times** (`t.attempt()` is the number of the run, from 1; `db.run_txn_with(retries, f)` sets how often,
+`0` for one run): keep mail, files and metrics out of it. `db.transaction(f)` runs `f` once. `t.read`
+makes the commit depend on the node; `t.peek` is a plain read.
 
-Bulk loads: `db.insert_all(Customer::all(), customers).send()?` writes transactions of at most 16 nodes
-(`TXN_DEFAULT_RECORDS`, the bound of a profile that names no `max`) and says per node what happened
-(`failed()`, `all_inserted()`); `insert_many(..).chunk(n)` sets the size for a profile with a larger bound.
-
-`Written::outcome()` says what a one-operation write did (`Some(Outcome::Inserted)` after a `put` that created the node),
-`outcomes()` one entry per operation; the words stay in `ops`. A plain `insert`, `update` or `delete` (the routes of a single write) answer no operation: `ops` then holds the one the client sent.
-
-A wildcard below the root is a pattern of the generated code (`Customer::any().accounts().any()`),
-which only `watch` takes.
-
-A change stream waits for the server's acknowledgement (HELLO `change_started=1`): `Native::changes`, `AsyncNative::changes` and `Client::change_stream_started` return after it, and the typed `Db::watch(..).stream()` has `start_position()` and `start_confirmed()`, so a write made after the call returns is on the stream. Against a server older than 0.6.0 the start is unconfirmed (no position, `start_confirmed` false) and the stream behaves as before; the [typed clients page](https://docs.olivia-db.com/latest/typed-clients/) has the same for the four clients.
-
-`List::desc()` reads in reverse key order, `List::from_key(..)` starts at a key, `List::group_by(&[fields])` and `group_sum(&[fields], field)` count (and sum exactly) per value of one to four fields in one read.
-
-## Generated clients
-
-```sh
-oliviadb schema client bank.olv --lang rust --profile teller --out bank-teller-client \
-  --sdk path:/path/to/oliviadb-rust/oliviadb     # or version:0.1 (default), git:URL#REV
-```
-
-The crate depends on `oliviadb` (this SDK) with `serde`/`serde_json`; `Client::connect(url,
-token)`, or `Client::new(oliviadb_client)` for several nodes and other settings. Any
-`Transport` of your own works too (`default-features = false` drops `ureq`).
+A change stream waits for the server's acknowledgement (HELLO `change_started=1`): `Native::changes`,
+`AsyncNative::changes` and `Client::change_stream_started` return after it, and the typed stream has
+`start_position()` and `start_confirmed()`, so a write made after the call returns is on the stream.
+Against a server older than 0.6.0 the start is unconfirmed (no position, `start_confirmed` false); the
+[typed clients page](https://docs.olivia-db.com/latest/typed-clients/) has the same for the four
+clients.
 
 ## Testing
 
@@ -162,13 +195,13 @@ restart-free `fresh_tenant` and NDJSON fixtures. Four ways to a server in a test
 use oliviadb::testing::OliviaDbContainer;
 
 // 1. A container: data survives restart_with(...), for tests of a schema's evolution.
-let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.7.0").schema("ledger.olv");
+let mut db = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.7.1").schema("ledger.olv");
 db.add_key("teller")?;
 db.start()?;
 
-// 2. An ephemeral container (server 0.5.0 or newer): the store is a temporary directory, no syncs,
+// 2. An ephemeral container (server 0.6.0 or newer): the store is a temporary directory, no syncs,
 //    thrown away when the server ends. restart_with is refused.
-let mut fast = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.7.0").schema("ledger.olv").ephemeral();
+let mut fast = OliviaDbContainer::new("ghcr.io/oliviadb/oliviadb:0.7.1").schema("ledger.olv").ephemeral();
 fast.add_key("teller")?;
 fast.start()?;
 ```

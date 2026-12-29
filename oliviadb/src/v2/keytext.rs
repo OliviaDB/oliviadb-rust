@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Key text (design `sdk-0.6`, 4.2): each key part is the UTF-8 text of the part
 //! percent-encoded once, parts of one level joined by `,`, levels by `/`. The encoding is the
-//! one of RFC 3986 section 2.1 and 2.3: every byte that is not an unreserved character is
-//! written `%XX` with upper-case hex digits. `~` is reserved for ordered addressing (design
-//! 4.2), so it is encoded too, which is why only ALPHA, DIGIT, `-`, `.` and `_` stay raw.
+//! one the server writes in its paths and references: every byte but ALPHA, DIGIT, `-`, `.`,
+//! `_` and `:` is written `%XX` with upper-case hex digits (RFC 3986 section 2.1). `~` is
+//! reserved for ordered addressing (design 4.2), so it is encoded too.
 //! Parsing is the exact inverse and refuses text that does not round-trip.
 
 use std::fmt;
@@ -42,7 +42,7 @@ impl fmt::Display for KeyTextError {
 impl std::error::Error for KeyTextError {}
 
 fn unreserved(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b':')
 }
 
 /// One part, encoded.
@@ -75,7 +75,8 @@ pub fn decode_part(text: &str) -> Result<String, KeyTextError> {
                     return Err(KeyTextError::BadEscape(esc));
                 };
                 let v = (h * 16 + l) as u8;
-                if b[i + 1].is_ascii_lowercase() || b[i + 2].is_ascii_lowercase() || unreserved(v) {
+                // "%3A": what clients before 0.7.1 wrote for a colon.
+                if b[i + 1].is_ascii_lowercase() || b[i + 2].is_ascii_lowercase() || (unreserved(v) && v != b':') {
                     return Err(KeyTextError::NotCanonical(esc));
                 }
                 out.push(v);
@@ -130,6 +131,7 @@ mod tests {
             ("\u{e9}", "%C3%A9"),
             ("\u{1f600}", "%F0%9F%98%80"),
             ("a-b.c_d", "a-b.c_d"),
+            ("a:b", "a:b"),
             ("", ""),
         ];
         for (raw, enc) in v {

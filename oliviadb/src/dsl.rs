@@ -37,7 +37,9 @@ pub(crate) type IndexPage = (Vec<(String, String, Option<Value>)>, Option<String
 /// An exact decimal: `unscaled × 10^-scale` (`decimal(p,s)` of the schema).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Decimal {
+    /// Signed unscaled integer digits.
     pub unscaled: i128,
+    /// Number of fractional decimal digits (0 to 63).
     pub scale: u32,
 }
 
@@ -51,6 +53,7 @@ impl Decimal {
         Ok(Decimal { unscaled, scale })
     }
 
+    /// Creates a decimal from `unscaled` and `scale` without bounds checking; prefer [`Decimal::checked_new`] or [`str::parse`].
     #[deprecated(since = "0.7.0", note = "use `Decimal::checked_new`, which refuses a scale no `decimal(p,s)` has, or `parse`")]
     pub fn new(unscaled: i128, scale: u32) -> Decimal {
         Decimal { unscaled, scale }
@@ -163,12 +166,14 @@ impl fmt::Display for Decimal {
 /// A calendar date (`date`): days since 1970-01-01.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Date {
+    /// Whole calendar days since 1970-01-01 (negative before 1970).
     pub days: i64,
 }
 
 /// An instant in UTC (`timestamp`): microseconds since 1970-01-01T00:00:00Z.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Timestamp {
+    /// Signed microseconds since 1970-01-01T00:00:00Z.
     pub micros: i64,
 }
 
@@ -332,6 +337,7 @@ impl fmt::Display for Timestamp {
 /// A reference field (`ref T`): the target's levels below where the reference starts, as the
 /// network API shows them (`""`: none).
 pub struct Ref<T> {
+    /// Encoded slash-separated key levels of the referenced target (`""` when empty).
     pub text: String,
     _t: PhantomData<T>,
 }
@@ -359,6 +365,7 @@ impl<T> Eq for Ref<T> {}
 // OliviaDB/oliviadb#344).
 
 impl<T> Ref<T> {
+    /// Wraps raw reference text in a typed [`Ref`].
     pub fn new(text: impl Into<String>) -> Ref<T> {
         Ref { text: text.into(), _t: PhantomData }
     }
@@ -401,6 +408,7 @@ impl<T> Ref<T> {
         since = "0.6.0",
         note = "no reference is `None` of an optional field (the server writes null); a required reference is never empty. An empty text is still read, and still reports true here"
     )]
+    /// Returns `true` when this reference is empty (`""`).
     pub fn is_none(&self) -> bool {
         self.text.is_empty()
     }
@@ -409,6 +417,7 @@ impl<T> Ref<T> {
 /// A model addressed by a key of its own, which generated code gives a `<Type>Key` (a type
 /// with no parent and no twins): the key a [`Ref`] to it holds, and a path `get` takes.
 pub trait Keyed: Model {
+    /// Generated typed node path (`<Type>Key`) addressing this model.
     type Key: NodePath<Model = Self>;
     /// The key from the decoded parts of one level, in the order of the schema's key.
     fn key_from_parts(parts: &[String]) -> Result<Self::Key>;
@@ -457,7 +466,9 @@ fn decoded_part(text: &str) -> Option<String> {
 
 /// A value of a field or key part, to and from the network API's JSON form.
 pub trait Val: Sized {
+    /// Decodes a value from its network API JSON form, returning `None` on mismatch.
     fn from_json(v: &Value) -> Option<Self>;
+    /// Encodes this value into its network API JSON form.
     fn to_json(&self) -> Value;
     /// As a key part's text in a path (before percent-encoding).
     fn key_text(&self) -> String {
@@ -996,6 +1007,7 @@ impl Path {
         Path(REFUSED.to_string(), Some(why.into()))
     }
 
+    /// Creates a root [`Path`] for aggregate type `aggregate`.
     pub fn root(aggregate: &str) -> Path {
         Path(enc(aggregate), None)
     }
@@ -1019,6 +1031,10 @@ impl Path {
         S: AsRef<str>,
     {
         let p: Vec<String> = parts.into_iter().map(|s| enc(s.as_ref())).collect();
+        if p.iter().any(String::is_empty) {
+            // `Product/` is the listing of all products: the request is not sent.
+            self.1 = Some(crate::error::EMPTY_KEY.into());
+        }
         self.0.push('/');
         self.0.push_str(&p.join(","));
         self
@@ -1047,6 +1063,7 @@ impl Path {
     pub fn from_text(text: &str) -> Path {
         Path(text.to_string(), None)
     }
+    /// Returns the encoded slash-separated path string.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -1122,15 +1139,19 @@ pub fn key_part<T: Val>(v: &T) -> String {
 
 /// A generated path to one node.
 pub trait NodePath {
+    /// Model type decoded from reads at this path.
     type Model: Model;
+    /// Returns the canonical [`Path`] for this node.
     fn path(&self) -> Path;
 }
 
 /// A generated path to the nodes of one type under one parent (or the roots).
 pub trait CollPath {
+    /// Model type of nodes stored in this collection.
     type Model: Model;
     /// What an insert takes.
     type New: NewNode;
+    /// Returns the canonical [`Path`] for this collection.
     fn path(&self) -> Path;
 }
 
@@ -1170,6 +1191,7 @@ pub trait Patch {
 pub trait NewNode {
     /// The new node's level, encoded; `None` for an unkeyed type (the server adds a twin).
     fn level(&self) -> Option<String>;
+    /// Returns the non-key field map to send in the insert request body.
     fn fields(&self) -> Map<String, Value>;
     /// The constraints of its fields, as type descriptors (`("name", "string(20)")`).
     fn limits(&self) -> &'static [(&'static str, &'static str)] {
@@ -1281,19 +1303,29 @@ fn limit_violation(limit: &str, v: &Value) -> Option<String> {
 /// generated for grants the operation (all of them without `--profile`), so that an operation
 /// the profile does not grant does not compile.
 pub trait CanGet: NodePath {}
+/// Marker trait for a node path whose access profile grants subtree reads (`tree = true`).
 pub trait CanTree: NodePath {}
+/// Marker trait for a node path whose access profile grants updates.
 pub trait CanUpdate: NodePath {
+    /// Patch type accepted by updates on this node.
     type Patch: Patch;
 }
+/// Marker trait for a node path whose access profile grants deletes.
 pub trait CanDelete: NodePath {}
 /// A comparison of a transaction's `check` (`spec`: network API, "Writes").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cmp {
+    /// Equal (`eq`).
     Eq,
+    /// Not equal (`ne`).
     Ne,
+    /// Strictly greater than (`gt`).
     Gt,
+    /// Greater than or equal (`ge`).
     Ge,
+    /// Strictly less than (`lt`).
     Lt,
+    /// Less than or equal (`le`).
     Le,
 }
 
@@ -1370,13 +1402,19 @@ impl Where {
 /// [`Operand::coalesce`] where a missing value should mean something (`docs/write-conditions.md`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Operand {
+    /// Constant literal JSON value.
     Lit(Value),
+    /// Value of the named field on the node being written.
     Field(String),
     /// The field of another node, read in the same transaction: its path and the field.
     FieldOf(String, String),
+    /// Arithmetic negation of an operand.
     Neg(Box<Operand>),
+    /// Sum of a list of operands.
     Plus(Vec<Operand>),
+    /// Difference between two operands (`left - right`).
     Minus(Box<Operand>, Box<Operand>),
+    /// First operand in the list that evaluates to a non-null value.
     Coalesce(Vec<Operand>),
 }
 
@@ -1485,6 +1523,7 @@ pub struct Guards {
 }
 
 impl Guards {
+    /// Creates an empty [`Guards`] set.
     pub fn new() -> Guards {
         Guards::default()
     }
@@ -1589,6 +1628,7 @@ impl Guards {
 /// A listing a filter may be put on (generated where the profile grants `list` and shows at
 /// least one field): the builder of its conditions, as a `check`'s.
 pub trait CanFilter: CanList {
+    /// Generated filter condition builder for this collection's node type.
     type Where: From<Where> + Into<Where>;
 }
 
@@ -1609,11 +1649,13 @@ pub struct Bound {
     field: String,
 }
 
+/// Marker trait for a collection path whose access profile grants listing.
 pub trait CanList: CollPath {
     /// The profile's limit for a listing (`list <type> limit N`): what a listing without
     /// `.limit(n)` asks for, and the most `.limit(n)` may ask for. `None`: the server's default.
     const LIMIT: Option<u32> = None;
 }
+/// Marker trait for a collection path whose access profile grants inserts.
 pub trait CanInsert: CollPath {}
 /// Generated where the profile grants both `insert` and `update` of every field a new node sets
 /// and the type has a unique key: `put` updates the node when it exists and inserts it when it
@@ -1702,7 +1744,9 @@ pub mod doc_fixture {
 /// What requests go through: an HTTP transport (with its failover and retries) or a native
 /// protocol connection.
 pub enum Conn {
+    /// HTTP/HTTPS transport (for example [`crate::Client`]).
     Http(Box<dyn Transport + Send + Sync>),
+    /// Blocking binary native-protocol connection or reconnecting pool.
     Native(Native),
     /// A native connection on tokio ([`crate::native::AsyncNative`]); see [`AsyncConn`].
     #[cfg(feature = "async")]
@@ -1779,6 +1823,18 @@ std::thread_local! {
 
 #[cfg(feature = "async")]
 impl Cancel {
+    /// The flag installed on this thread.
+    pub(crate) fn current() -> Option<std::sync::Arc<Cancel>> {
+        CANCEL.with(|c| c.borrow().clone())
+    }
+    /// An error when this thread's caller no longer waits: nothing further is sent for it.
+    pub(crate) fn check() -> Result<()> {
+        if Cancel::current().is_some_and(|c| c.flag.load(std::sync::atomic::Ordering::SeqCst)) {
+            return Err(Error::io("the request was cancelled (its future was dropped): not sent"));
+        }
+        Ok(())
+    }
+    /// Cancels the in-flight request or stream associated with this token.
     pub fn cancel(&self) {
         self.flag.store(true, std::sync::atomic::Ordering::SeqCst);
         self.notify.notify_waiters();
@@ -1847,7 +1903,7 @@ fn query(params: &[(&str, String)]) -> String {
 }
 
 impl Conn {
-    fn http(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+    pub(crate) fn http(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
         let Conn::Http(t) = self else { unreachable!() };
         let b = body.map(|v| v.to_string());
         let (st, text) = t.send(method, path, b.as_deref())?;
@@ -1857,7 +1913,7 @@ impl Conn {
     /// Runs a request made of this connection's `async` primitives to its end on the calling
     /// thread: over HTTP and the blocking native client the primitives never wait, so one poll
     /// finishes them; over [`AsyncConn`] the runtime drives the future (and a [`Cancel`] stops it).
-    fn drive<T>(&self, f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    pub(crate) fn drive<T>(&self, f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
         match self {
             #[cfg(feature = "async")]
             Conn::Async(a) => a.block(f),
@@ -1868,7 +1924,7 @@ impl Conn {
     /// Whether `send_async` and the other `*_async` methods can run: only over a native
     /// connection on tokio, where a request is socket work on the runtime and holds no thread.
     #[cfg(feature = "async")]
-    fn require_async(&self) -> Result<()> {
+    pub(crate) fn require_async(&self) -> Result<()> {
         match self {
             Conn::Async(_) => Ok(()),
             _ => Err(Error::Config(
@@ -1878,7 +1934,7 @@ impl Conn {
     }
 
     /// A node, tree or listing as the network API's JSON (rows given in that form).
-    async fn read(&self, path: &Path, params: &[(&str, String)], listing: bool) -> Result<Value> {
+    pub(crate) async fn read(&self, path: &Path, params: &[(&str, String)], listing: bool) -> Result<Value> {
         path.usable()?;
         match self {
             Conn::Http(_) => self.http("GET", &format!("/v1/aggregates/{path}{}", query(params)), None),
@@ -1948,6 +2004,8 @@ impl Conn {
 
     /// `POST /v1/txn` for the version 2 handle.
     pub(crate) fn v2_txn(&self, body: &Value) -> Result<Value> {
+        #[cfg(feature = "async")]
+        Cancel::check()?;
         self.drive(self.txn(body))
     }
 
@@ -1984,7 +2042,7 @@ impl Conn {
     }
 
     /// `POST /v1/aggregates:batchGet`.
-    async fn batch_get(&self, body: &Value) -> Result<Value> {
+    pub(crate) async fn batch_get(&self, body: &Value) -> Result<Value> {
         match self {
             Conn::Http(_) => self.http("POST", "/v1/aggregates:batchGet", Some(body)),
             Conn::Native(n) => match n.batch_get(body)? {
@@ -2020,7 +2078,7 @@ impl Conn {
         }
     }
 
-    async fn write(&self, method: &str, path: &Path, body: &Value, key: Option<&str>, txn_id: Option<&str>) -> Result<Value> {
+    pub(crate) async fn write(&self, method: &str, path: &Path, body: &Value, key: Option<&str>, txn_id: Option<&str>) -> Result<Value> {
         path.usable()?;
         if let Some(h) = txn_id {
             one_of(key)?;
@@ -2067,11 +2125,46 @@ impl Conn {
     /// connection lost after sending) is sent again under the key, at most [`KEYED_RESENDS`] times:
     /// the server answers the stored result or applies it once. A later copy that could not be sent
     /// or was not done leaves the outcome of the first unknown (OliviaDB/oliviadb#322, #659).
-    async fn txn(&self, body: &Value) -> Result<Value> {
+    pub(crate) async fn txn(&self, body: &Value) -> Result<Value> {
         if !body["idempotency_key"].is_string() {
             return self.txn_once(body).await;
         }
         self.resending(|| self.txn_once(body)).await
+    }
+
+    /// A `lookup` request: the key's stored result, `None` when the key has committed nothing. A
+    /// server before 0.7 refuses `lookup` in its own words, so a 422 is not read: such a server also
+    /// lacks the capability (spec `sdk-dsl.md` 3). When the capabilities cannot be read, the refusal
+    /// stands.
+    pub(crate) async fn stored(&self, body: &Value) -> Result<Option<Value>> {
+        match self.txn(body).await {
+            Ok(v) => Ok(Some(v)),
+            Err(Error::Api(p)) if p.status == 404 && p.short_kind() == "not-found" => Ok(None),
+            Err(Error::Api(p)) if p.status == 422 && self.answers_lookup().await == Some(false) => {
+                Err(Error::NotSupported(format!("txn_result needs a server of 0.7 or later (capability {LOOKUP_CAPABILITY})")))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether the server lists [`LOOKUP_CAPABILITY`]; `None` when that could not be asked.
+    async fn answers_lookup(&self) -> Option<bool> {
+        match self {
+            Conn::Http(_) => {
+                let caps = self.http("GET", "/v1/capabilities", None).ok()?;
+                Some(caps["features"].as_array()?.iter().any(|f| f == LOOKUP_CAPABILITY))
+            }
+            Conn::Native(n) => n.ready().ok().map(|r| r.txn_lookup),
+            #[cfg(feature = "async")]
+            Conn::Async(a) => a.native().ready().await.ok().map(|r| r.txn_lookup),
+        }
+    }
+
+    /// [`Conn::stored`] for the handles of API 2, which a cancelled call does not send.
+    pub(crate) fn v2_stored(&self, body: &Value) -> Result<Option<Value>> {
+        #[cfg(feature = "async")]
+        Cancel::check()?;
+        self.drive(self.stored(body))
     }
 
     /// A request under an idempotency key, sent again while its outcome is unknown.
@@ -2079,12 +2172,24 @@ impl Conn {
     where
         F: std::future::Future<Output = Result<Value>>,
     {
-        let mut unknown = None;
+        let mut unknown: Option<Error> = None;
+        let mut last_refusal: Option<Error> = None;
         let mut pause = std::time::Duration::from_millis(100);
         for sent in 0..=KEYED_RESENDS {
             match once().await {
-                Err(e) if e.outcome_unknown() => unknown = Some(e),
-                Err(e) if unknown.is_some() && e.retryable() => {}
+                Err(e) if e.outcome_unknown() => {
+                    unknown = Some(e);
+                    last_refusal = None;
+                }
+                // Refused for its credential now: that says nothing about the first copy.
+                Err(e) if unknown.is_some() && e.status() == Some(401) => {
+                    last_refusal = Some(e);
+                    break;
+                }
+                // Nor does another refusal of this copy, retryable or not.
+                Err(e) if unknown.is_some() && (e.retryable() || matches!(e.status(), Some(429 | 503))) => {
+                    last_refusal = Some(e);
+                }
                 r => return r,
             }
             if sent < KEYED_RESENDS {
@@ -2092,10 +2197,27 @@ impl Conn {
                 pause *= 2;
             }
         }
-        Err(unknown.expect("the loop ends only after an unknown outcome"))
+        let first = unknown.expect("the loop ends only after an unknown outcome");
+        match last_refusal {
+            Some(refused) => {
+                let txn_id = first.txn_id().map(str::to_owned);
+                let head = match &first {
+                    Error::Io(c) => c.to_string(),
+                    o => o.to_string(),
+                };
+                let tail = match &refused {
+                    Error::Connect(c) => c.to_string(),
+                    Error::Closed => "the client was closed".to_string(),
+                    Error::Token(e) => format!("the token function failed: {e}"),
+                    o => o.to_string(),
+                };
+                Err(Error::io(format!("{head}; then {tail}")).carrying(txn_id.as_deref()))
+            }
+            None => Err(first),
+        }
     }
 
-    async fn pause(&self, d: std::time::Duration) {
+    pub(crate) async fn pause(&self, d: std::time::Duration) {
         match self {
             #[cfg(feature = "async")]
             Conn::Async(_) => tokio::time::sleep(d).await,
@@ -2167,7 +2289,7 @@ impl Conn {
 
     /// A page of an index: the hits, the `next` cursor and the version.
     #[allow(clippy::type_complexity)]
-    async fn lookup_page(&self, index: &str, params: &[(&str, String)]) -> Result<(Vec<(String, String, Option<Value>)>, Option<String>, u64)> {
+    pub(crate) async fn lookup_page(&self, index: &str, params: &[(&str, String)]) -> Result<(Vec<(String, String, Option<Value>)>, Option<String>, u64)> {
         match self {
             Conn::Http(_) => {
                 let v = self.http("GET", &format!("/v1/lookup/{}{}", enc(index), query(params)), None)?;
@@ -2249,6 +2371,10 @@ impl Conn {
 /// closure receives belong to the calling thread: a transaction is collected by one closure
 /// and sent as one request. Its lifecycle is its connection's: see [`crate::Client`] and
 /// [`Native`].
+#[deprecated(
+    since = "0.7.1",
+    note = "API 1 is deprecated (keeps working through 0.7): use your structs as the model (`oliviadb::model::EntityDb`) or `oliviadb codegen --api 2` (`oliviadb::v2::Db`)"
+)]
 pub struct Db {
     conn: Conn,
     /// Writer layouts read over HTTP (`GET /v1/layouts/{id}`), by id.
@@ -2280,10 +2406,12 @@ impl LayoutSource for Db {
 }
 
 impl Db {
+    /// Creates a typed database facade over HTTP or native connection `c`.
     pub fn new(c: impl Into<Conn>) -> Db {
         Db { conn: c.into(), layouts: Default::default() }
     }
 
+    /// Returns a reference to the underlying [`Conn`].
     pub fn conn(&self) -> &Conn {
         &self.conn
     }
@@ -2350,10 +2478,10 @@ impl Db {
         Insert { db: self, c, new, position: None, key: None, handle: None }
     }
 
-    /// [`Db::insert_many`] with chunks of [`TXN_DEFAULT_RECORDS`] (16) nodes: the number of records a
-    /// transaction may write when the profile's `txn scope` names no `max` (`txn_limits.default_records`),
-    /// so a load fits the transactions of a default profile without a refusal and a resend in halves
-    /// (OliviaDB/oliviadb#360). A profile with a larger `max` takes `.chunk(n)`.
+    /// [`Db::insert_many`] with chunks of [`TXN_DEFAULT_RECORDS`] (16) nodes, so a load fits the
+    /// transactions of a profile whose `txn scope` names no `max` on every server, without a refusal and
+    /// a resend in halves (OliviaDB/oliviadb#360). A server from 0.7.1 allows 100 records there and a
+    /// profile may name a larger `max`: `.chunk(n)` takes it.
     pub fn insert_all<C: CanInsert, I: IntoIterator<Item = C::New>>(&self, c: C, items: I) -> InsertMany<'_, C> {
         self.insert_many(c, items).chunk(TXN_DEFAULT_RECORDS)
     }
@@ -2535,7 +2663,7 @@ impl Db {
     /// from data you read. Needs a server of 0.7 or later: an older one is [`Error::NotSupported`].
     pub fn txn_result(&self, key: &str) -> Result<Option<Written>> {
         let body = lookup_body(key)?;
-        looked_up(self.conn.drive(self.conn.txn(&body)))
+        looked_up(self.conn.drive(self.conn.stored(&body)))
     }
 
     fn txn_run<F>(&self, retries: usize, key: Option<&str>, mut f: F) -> Result<Written>
@@ -2606,7 +2734,7 @@ impl Db {
     pub async fn txn_result_async(&self, key: &str) -> Result<Option<Written>> {
         self.conn.require_async()?;
         let body = lookup_body(key)?;
-        looked_up(self.conn.txn(&body).await)
+        looked_up(self.conn.stored(&body).await)
     }
 
     /// [`Db::txn_keyed`] for async code.
@@ -2657,7 +2785,7 @@ pub(crate) fn rerun_pause(k: usize) -> Duration {
     let end = (10u64 << k.min(5)).min(200);
     let mut raw = [0u8; 8];
     // Without the operating system's random source the pause is the longest one.
-    let drawn = getrandom::getrandom(&mut raw).map_or(end - 1, |()| u64::from_le_bytes(raw) % end);
+    let drawn = getrandom::fill(&mut raw).map_or(end - 1, |()| u64::from_le_bytes(raw) % end);
     Duration::from_millis(1 + drawn)
 }
 
@@ -2674,22 +2802,12 @@ pub(crate) fn lookup_body(key: &str) -> Result<Value> {
     Ok(json!({"idempotency_key": check_idempotency_key(key)?, "lookup": true}))
 }
 
-fn looked_up(answer: Result<Value>) -> Result<Option<Written>> {
-    stored_answer(answer)?.map(|v| Written::of(&v)).transpose()
+fn looked_up(answer: Result<Option<Value>>) -> Result<Option<Written>> {
+    answer?.map(|v| Written::of(&v)).transpose()
 }
 
-/// The answer of a `lookup` request (both typed handles): `None` when the key has committed nothing.
-pub(crate) fn stored_answer(answer: Result<Value>) -> Result<Option<Value>> {
-    match answer {
-        Ok(v) => Ok(Some(v)),
-        Err(Error::Api(p)) if p.status == 404 && p.short_kind() == "not-found" => Ok(None),
-        // A server before 0.7 does not know `lookup`: it reads a transaction without operations.
-        Err(Error::Api(p)) if p.status == 422 && p.detail.starts_with("ops:") => {
-            Err(Error::NotSupported("txn_result needs a server of 0.7 or later (capability txn.idempotency-lookup)".into()))
-        }
-        Err(e) => Err(e),
-    }
-}
+/// The capability of a server that answers `txn_result` (spec `native-protocol.md` 5).
+pub(crate) const LOOKUP_CAPABILITY: &str = "txn.idempotency-lookup";
 
 /// The body of a transaction of one operation, under an idempotency key when there is one.
 fn one_op(op: Value, key: Option<&str>) -> Result<Value> {
@@ -2784,10 +2902,15 @@ fn version_of(v: &Value) -> Result<Version> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Outcome {
+    /// Node was newly inserted.
     Inserted,
+    /// Existing node was updated.
     Updated,
+    /// Node was deleted.
     Deleted,
+    /// Version guard succeeded (`unchanged`).
     Unchanged,
+    /// Precondition check succeeded (`check`).
     Checked,
 }
 
@@ -2810,6 +2933,7 @@ impl Outcome {
 pub struct Written {
     /// The `values` each operation answered (`add` results), by operation.
     pub values: Vec<Map<String, Value>>,
+    /// Store version at which the write committed.
     pub version: Version,
     /// The written node's path, when the answer names it (an insert: a twin's path carries
     /// the ordinal the server gave it); of a write of one operation (a `put`) the path of its
@@ -2953,6 +3077,7 @@ pub fn rfc3339_utc(t: std::time::SystemTime) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z", rest / 3_600_000, rest / 60_000 % 60, rest / 1000 % 60, rest % 1000)
 }
 
+/// Builder for a typed node or subtree read request; execute with `.send()`.
 #[must_use = "a request does nothing until .send() is called"]
 pub struct Get<'a, P> {
     db: &'a Db,
@@ -2963,6 +3088,7 @@ pub struct Get<'a, P> {
 }
 
 impl<P: CanGet> Get<'_, P> {
+    /// Pins the batch read to snapshot version `v`.
     pub fn as_of(mut self, v: Version) -> Self {
         self.as_of = Some(v.0.to_string());
         self
@@ -3004,7 +3130,7 @@ impl<P: CanGet> Get<'_, P> {
         let raw = Raw { v: &v, layouts: Some(self.db) };
         Ok((P::Model::from_raw(&raw)?, version_of(&v)?, raw.cuts()))
     }
-    /// [`Get::send`] as a future (see [`Db::update_async`]: needs a `Db` over `AsyncNative`).
+    /// [`Get::send`] as a future (needs a `Db` over [`AsyncConn`]).
     #[cfg(feature = "async")]
     pub async fn send_async(self) -> Result<P::Model> {
         Ok(self.send_versioned_async().await?.0)
@@ -3048,6 +3174,7 @@ impl<P: CanTree> Get<'_, P> {
         self
     }
     /// At most `n` children of every listing in the subtree.
+    /// Limits every nested child listing in a subtree read to at most `n` items.
     pub fn each(mut self, n: u32) -> Self {
         self.each = Some(n);
         self
@@ -3067,6 +3194,7 @@ pub struct GetMany<'a, P> {
 /// One path of a [`Batch`]: the node, or why that path alone failed.
 #[derive(Debug)]
 pub struct BatchItem<M> {
+    /// Canonical path that was requested in the batch.
     pub path: String,
     /// The model, or the problem of that path's own read ([`Error::Api`] with its status: 403
     /// not granted, 404 missing or hidden, ...).
@@ -3076,7 +3204,9 @@ pub struct BatchItem<M> {
 /// The answer of [`Db::get_many`]: one item per path asked, in that order, all read at `version`.
 #[derive(Debug)]
 pub struct Batch<M> {
+    /// Per-path results in the order requested.
     pub items: Vec<BatchItem<M>>,
+    /// Store version at which the batch snapshot was read.
     pub version: Version,
 }
 
@@ -3088,6 +3218,7 @@ impl<M> Batch<M> {
 }
 
 impl<P: CanGet> GetMany<'_, P> {
+    /// Pins the batch read to snapshot version `v`.
     pub fn as_of(mut self, v: Version) -> Self {
         self.as_of = Some(v.0.to_string());
         self
@@ -3099,6 +3230,7 @@ impl<P: CanGet> GetMany<'_, P> {
         self.as_of = Some(rfc3339_utc(t));
         self
     }
+    /// Executes the batch read synchronously and returns the decoded results.
     pub fn send(self) -> Result<Batch<P::Model>> {
         self.db.conn.drive(self.run())
     }
@@ -3146,6 +3278,7 @@ impl<P: CanTree> GetMany<'_, P> {
         self.tree = true;
         self
     }
+    /// Limits every nested child listing in a subtree read to at most `n` items.
     pub fn each(mut self, n: u32) -> Self {
         self.each = Some(n);
         self
@@ -3162,6 +3295,7 @@ pub struct Field<M, T> {
 }
 
 impl<M, T> Field<M, T> {
+    /// Creates a typed field handle for schema field `name`.
     pub const fn new(name: &'static str) -> Field<M, T> {
         Field { name, _t: PhantomData }
     }
@@ -3216,6 +3350,7 @@ ordered!(i8, i16, i32, i64, u8, u16, u32, u64, f32, f64, String, Decimal, Date, 
 /// Field types that have a `sum`: integers (the sum is an `i128`) and [`Decimal`] (exact). A
 /// float has none: its sum would depend on the order of the additions.
 pub trait Summable: Val {
+    /// Exact sum accumulator type (`i128` for integers, [`Decimal`] for decimals).
     type Sum: Copy + fmt::Debug;
     #[doc(hidden)]
     fn sum_from_json(v: &Value) -> Option<Self::Sum>;
@@ -3264,11 +3399,13 @@ impl Summable for Decimal {
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct Page<M> {
+    /// Decoded nodes returned on this page.
     pub nodes: Vec<M>,
     /// The server's text for the next page; `None` after the last. Use [`Page::cursor`], which
     /// cannot be mistaken for a key.
     #[deprecated(since = "0.5.5", note = "use `page.cursor()`: a `next` given to `after` as a key was encoded twice (OliviaDB/oliviadb#346)")]
     pub next: Option<String>,
+    /// Store version at which this page was read.
     pub version: Version,
     /// Whether everything the listing read up to and including this page came from one state: false
     /// once a page was read without the version of the first (OliviaDB/oliviadb#324).
@@ -3280,6 +3417,7 @@ pub struct Page<M> {
 /// as they change, and `one_state` says so (OliviaDB/oliviadb#324).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Snapshot {
+    /// Pin every page or total to one snapshot version, failing if the profile forbids `as_of`.
     Required,
     /// Read over the data as they change where the profile cannot read one state (what a listing
     /// read does without the option; a total of API 2 asks for `Required` without it).
@@ -3310,6 +3448,7 @@ impl Cursor {
     }
     /// The cursor's text, as the server gave it: what to store as a checkpoint and give back to
     /// [`List::resume`] or `Cursor::next` (and, as it is a cursor text, to `after(text)`).
+    /// Returns the encoded slash-separated path string.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -3352,7 +3491,9 @@ impl From<&String> for Cursor {
     message = "`after` does not take `{Self}`: say whether it is a page's `next` or a key",
     note = "a page's `next`: `page.cursor()` or `Cursor::next(&next)`; a key: `key.as_str()` or `Cursor::parts(&[key])`"
 )]
+/// Conversion into a listing continuation [`Cursor`] accepted by `after(...)`.
 pub trait IntoAfter {
+    /// Converts `self` into a continuation [`Cursor`].
     fn into_after(self) -> Cursor;
 }
 impl IntoAfter for Cursor {
@@ -3396,6 +3537,7 @@ fn looks_encoded(s: &str) -> bool {
     true
 }
 
+/// Builder for a typed collection listing request; execute with `.page()`, `.all()`, or `.send()`.
 #[must_use = "a request does nothing until .send() is called"]
 pub struct List<'a, C> {
     db: &'a Db,
@@ -3417,6 +3559,7 @@ impl<'a, C: CanList> List<'a, C> {
         self
     }
 
+    /// Starts listing strictly after cursor or key `k`.
     pub fn after(mut self, k: impl IntoAfter) -> Self {
         let k = k.into_after().0;
         // The empty `next` of a listing a cut tree never started: no `after`.
@@ -3425,10 +3568,12 @@ impl<'a, C: CanList> List<'a, C> {
         }
         self
     }
+    /// Stops listing at upper key bound `k` (inclusive).
     pub fn to(mut self, k: impl Into<Cursor>) -> Self {
         self.params.push(("to", k.into().0));
         self
     }
+    /// Restricts listing to nodes whose key starts with prefix `k`.
     pub fn prefix(mut self, k: impl Into<Cursor>) -> Self {
         self.params.push(("prefix", k.into().0));
         self
@@ -3459,6 +3604,7 @@ impl<'a, C: CanList> List<'a, C> {
         self.params.push(("limit", n.to_string()));
         self
     }
+    /// Pins the listing to snapshot version `v`.
     pub fn as_of(mut self, v: Version) -> Self {
         self.params.push(("as_of", v.0.to_string()));
         self
@@ -3895,6 +4041,7 @@ pub struct Include<'a, C: CanList, P: CanGet> {
 /// A page with the targets of a reference field, read at the page's version.
 #[derive(Debug)]
 pub struct Included<M, T> {
+    /// Source listing page whose reference fields were resolved.
     pub page: Page<M>,
     /// The distinct targets that were read, by the reference's text.
     pub targets: std::collections::HashMap<String, T>,
@@ -4017,15 +4164,15 @@ pub fn day<M, T>(f: Field<M, T>) -> String {
     format!("day({})", f.name)
 }
 
-/// One page of a count or an aggregate read at the version pinned by the first answer (`pin`);
-/// a profile that does not allow `as_of` (403) is read again without it, and the pages after it
-/// are not pinned (OliviaDB/oliviadb#252).
 /// One group of [`List::group_by`] and [`List::group_sum`]: the values of the grouped fields (JSON, as the
 /// server writes them), the number of nodes and, for `group_sum`, the exact sum.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Group<S> {
+    /// Grouped field names mapped to their wire JSON values for this group.
     pub key: serde_json::Map<String, Value>,
+    /// Number of nodes belonging to this group.
     pub count: u64,
+    /// Exact sum of the requested field across this group, or `None` if no node had a value.
     pub sum: Option<S>,
 }
 
@@ -4220,10 +4367,13 @@ impl<C: CanList> ListIter<'_, C> {
 
 /// An index and the first parts to look up (generated per index of the schema).
 pub trait LookupKey {
+    /// Decoded lookup result type (`Option<LookupHit<R>>` for unique, `Vec<LookupHit<R>>` for non-unique).
     type Out;
+    /// Name of the secondary index to query.
     fn index(&self) -> &str;
     /// The parts given, as the `key` parameter (each encoded, joined by `,`).
     fn key(&self) -> String;
+    /// Decodes raw `(path, record, root)` hits returned by the server into [`Self::Out`].
     fn collect(hits: Vec<(String, String, Option<Value>)>, db: &Db) -> Result<Self::Out>;
 }
 
@@ -4244,12 +4394,15 @@ fn root_of<R: Model>(r: Option<Value>, db: &Db) -> Result<Option<R>> {
 
 /// A lookup through a `unique` index: the node found with its path, or none.
 pub struct Unique<R> {
+    /// Name of the unique secondary index.
     pub index: &'static str,
+    /// Percent-encoded lookup key string.
     pub key: String,
     _r: PhantomData<R>,
 }
 
 impl<R> Unique<R> {
+    /// Builds a unique secondary-index lookup key for `index` with key `parts`.
     pub fn new(index: &'static str, parts: Vec<String>) -> Unique<R> {
         Unique { index, key: parts.iter().map(|p| enc(p)).collect::<Vec<_>>().join(","), _r: PhantomData }
     }
@@ -4273,12 +4426,15 @@ impl<R: Model> LookupKey for Unique<R> {
 
 /// A lookup through an index that is not unique: every node found.
 pub struct Many<R> {
+    /// Name of the non-unique secondary index.
     pub index: &'static str,
+    /// Percent-encoded lookup key string.
     pub key: String,
     _r: PhantomData<R>,
 }
 
 impl<R> Many<R> {
+    /// Builds a non-unique secondary-index lookup key for `index` with key `parts`.
     pub fn new(index: &'static str, parts: Vec<String>) -> Many<R> {
         Many { index, key: parts.iter().map(|p| enc(p)).collect::<Vec<_>>().join(","), _r: PhantomData }
     }
@@ -4299,6 +4455,7 @@ impl<R: Model> LookupKey for Many<R> {
     }
 }
 
+/// Builder for a secondary-index lookup request; execute with `.send()`.
 #[must_use = "a request does nothing until .send() is called"]
 pub struct Lookup<'a, K> {
     db: &'a Db,
@@ -4307,6 +4464,7 @@ pub struct Lookup<'a, K> {
 }
 
 impl<K: LookupKey> Lookup<'_, K> {
+    /// Executes the secondary-index lookup synchronously and returns the decoded result.
     pub fn send(self) -> Result<K::Out> {
         self.db.conn.drive(self.run())
     }
@@ -4329,9 +4487,11 @@ pub trait RangeKey: LookupKey {}
 /// One page of an index range.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LookupPage<R> {
+    /// Matching index entries returned on this page.
     pub hits: Vec<LookupHit<R>>,
     /// Give it to `after` for the next page; `None` after the last.
     pub next: Option<String>,
+    /// Store version at which this page was read.
     pub version: Version,
 }
 
@@ -4425,18 +4585,24 @@ impl<'a, R: Model> Lookup<'a, Many<R>> {
 
 /// An aggregate that may be searched (generated per `search` grant) and its hits' type.
 pub trait Searchable {
+    /// Decoded hit enum or model type returned by searching this aggregate.
     type Hit: AnyModel;
+    /// Name of the aggregate searched by this handle.
     fn aggregate(&self) -> &str;
 }
 
 /// A ranked search result.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scored<H> {
+    /// Decoded matched hit value.
     pub hit: H,
+    /// Canonical path of the matched node.
     pub path: String,
+    /// Relevance score assigned by the server.
     pub score: f64,
 }
 
+/// Builder for a full-text search request; execute with `.send()`.
 #[must_use = "a request does nothing until .send() is called"]
 pub struct Search<'a, S> {
     db: &'a Db,
@@ -4447,14 +4613,17 @@ pub struct Search<'a, S> {
 }
 
 impl<S: Searchable> Search<'_, S> {
+    /// Sets the maximum token budget for the search results.
     pub fn budget(mut self, tokens: u64) -> Self {
         self.budget = Some(tokens);
         self
     }
+    /// Sets the maximum number of search hits returned.
     pub fn limit(mut self, n: u32) -> Self {
         self.limit = Some(n);
         self
     }
+    /// Executes the search request synchronously and returns the ranked hits.
     pub fn send(self) -> Result<Vec<Scored<S::Hit>>> {
         self.db.conn.drive(self.run())
     }
@@ -4487,6 +4656,7 @@ impl<S: Searchable> Search<'_, S> {
 /// Where an insert puts a new twin.
 pub use crate::typed::Position;
 
+/// Builder for a typed single-node insert request; execute with `.send()`.
 #[must_use = "a request does nothing until .send() is called"]
 pub struct Insert<'a, C: CollPath> {
     db: &'a Db,
@@ -4517,6 +4687,7 @@ impl<C: CanInsert> Insert<'_, C> {
         self.position = Some(p);
         self
     }
+    /// Executes the insert synchronously and returns the server's commit result.
     pub fn send(self) -> Result<Written> {
         self.db.conn.drive(self.run())
     }
@@ -4532,6 +4703,7 @@ impl<C: CanInsert> Insert<'_, C> {
     }
 }
 
+/// Builder for a typed single-node upsert (`put`) request; execute with `.send()`.
 #[must_use = "a request does nothing until .send() is called"]
 pub struct Put<'a, C: CollPath> {
     db: &'a Db,
@@ -4556,6 +4728,7 @@ impl<C: CanPut> Put<'_, C> {
         self.handle = Some(txn_id.into());
         self
     }
+    /// Executes the upsert synchronously and returns the server's commit result.
     pub fn send(self) -> Result<Written> {
         self.db.conn.drive(self.run())
     }
@@ -4634,6 +4807,7 @@ impl<'a, P: CanUpdate> Update<'a, P> {
     }
 }
 
+/// Builder for a typed single-node delete request; execute with `.send()`.
 #[must_use = "a request does nothing until .send() is called"]
 pub struct Delete<'a, P> {
     db: &'a Db,
@@ -4670,6 +4844,7 @@ impl<P: CanDelete> Delete<'_, P> {
         self.guards = guards;
         self
     }
+    /// Executes the delete synchronously and returns the server's commit result.
     pub fn send(self) -> Result<Written> {
         self.db.conn.drive(self.run())
     }
@@ -4712,6 +4887,7 @@ pub enum ItemOutcome {
 /// The outcomes of [`Db::insert_many`], in the order of the nodes given.
 #[derive(Debug, Clone)]
 pub struct InsertedMany {
+    /// Per-row outcome in the exact order of the input items.
     pub items: Vec<ItemOutcome>,
 }
 
@@ -4828,10 +5004,11 @@ impl<'p> RootBatch<'p> {
     }
 }
 
-/// Records one transaction may write when the profile states no maximum (`txn_limits.default_records`
-/// of the server's configuration; `docs/features.md`, "Transactions").
+/// The chunk of [`Db::insert_all`]: the records one transaction may write when the profile states no
+/// maximum, on servers before 0.7.1 (`txn_limits.default_records`, 100 from 0.7.1).
 pub const TXN_DEFAULT_RECORDS: usize = 16;
 
+/// Builder for a chunked multi-node insert request; execute with `.send()`.
 #[must_use = "a request does nothing until .send() is called"]
 pub struct InsertMany<'a, C: CollPath> {
     db: &'a Db,
@@ -4856,6 +5033,7 @@ impl<C: CanInsert> InsertMany<'_, C> {
         self.concurrency = n.max(1);
         self
     }
+    /// Executes the chunked insert synchronously and returns the per-item outcomes.
     pub fn send(self) -> Result<InsertedMany> {
         let ops: Vec<Value> = self
             .items
@@ -5147,6 +5325,7 @@ impl Txn<'_> {
         self.saw(path.as_str().to_string(), v);
         self.checked_ops::<P, F>(path, before, v, f)
     }
+    /// Queues an insert of `new` into collection `c` in this transaction.
     pub fn insert<C: CanInsert>(&mut self, c: C, new: C::New) -> Result<()> {
         self.usable(&c.path())?;
         let (path, mut body) = insert_op(&c, &new, None)?;
@@ -5165,6 +5344,7 @@ impl Txn<'_> {
         self.ops.push(body);
         Ok(())
     }
+    /// Queues an update of node `p` with `patch` in this transaction.
     pub fn update<P: CanUpdate>(&mut self, p: P, patch: P::Patch) -> Result<()> {
         self.usable(&p.path())?;
         let (f, a) = patch_parts(&patch)?;
@@ -5175,6 +5355,7 @@ impl Txn<'_> {
         self.ops.push(op);
         Ok(())
     }
+    /// Queues a delete of node `p` in this transaction (404 if absent).
     pub fn delete<P: CanDelete>(&mut self, p: P) -> Result<()> {
         self.usable(&p.path())?;
         self.ops.push(json!({"op": "delete", "path": stable_path(&p)?.as_str()}));
@@ -5275,7 +5456,9 @@ impl Txn<'_> {
 /// A path whose changes the profile lets watch (generated per `watch` grant; all paths without
 /// `--profile`), and the models its changes decode into (the type and the types under it).
 pub trait CanWatch {
+    /// Decoded change union or model type emitted for mutations under this path.
     type Change: AnyModel;
+    /// Returns the watched path pattern.
     fn watch_path(&self) -> Path;
 }
 
@@ -5283,8 +5466,11 @@ pub trait CanWatch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Op {
+    /// Node was newly inserted.
     Insert,
+    /// Existing node was updated or replaced.
     Replace,
+    /// Node was deleted.
     Delete,
     /// An operation a newer server sends that this client does not know (a variant without the
     /// name keeps `Op` `Copy`, as generated code uses it).
@@ -5299,11 +5485,17 @@ pub struct Change<C> {
     pub key: String,
     /// Where to resume after this record.
     pub position: String,
+    /// Canonical path of the changed node.
     pub path: String,
+    /// Schema type path of the changed node (for example `"Customer/Account"`).
     pub type_: String,
+    /// Mutation kind applied to the node.
     pub op: Op,
+    /// Store version at which the change committed.
     pub version: Version,
+    /// Node state before the change (`None` on insert or erasure).
     pub before: Option<C>,
+    /// Node state after the change (`None` on delete or erasure).
     pub after: Option<C>,
     /// The data subject was erased: no node can be shown, `before` and `after` are `None`, and
     /// the op is `Delete`. A plain delete has `erased == false`. A server older than 0.5.4 does
@@ -5311,7 +5503,24 @@ pub struct Change<C> {
     pub erased: bool,
 }
 
+impl<C> Change<C> {
+    /// The changed node's typed key (`sdk-dsl.md` 3.10), with a generated key's `TYPE` and `from_wire`.
+    pub fn node_key<K>(&self, ty: crate::v2::db::KeyType<K>, read: fn(&Value) -> std::result::Result<K, crate::v2::WireError>) -> Result<K> {
+        ty.read(&self.path, read)
+    }
+}
+
 impl<C: AnyModel> Change<C> {
+    /// What happened to the node, in the words of a write's result: a replace is `Updated`.
+    pub fn outcome(&self) -> crate::model::Outcome {
+        crate::model::db::outcome_of(match self.op {
+            Op::Insert => "insert",
+            Op::Replace => "replace",
+            Op::Delete => "delete",
+            Op::Unknown => "unknown",
+        })
+    }
+
     /// A record in the HTTP JSON form: each side decoded as a node of the record's type, key
     /// and layout (the layout of the version shown last).
     pub fn from_json(v: &Value) -> Result<Change<C>> {
@@ -5354,10 +5563,13 @@ impl<C: AnyModel> Change<C> {
 /// A batch of the change stream and the position after it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Changes<C> {
+    /// Ordered change records returned in this batch.
     pub changes: Vec<Change<C>>,
+    /// Position token to resume from on the next batch or stream.
     pub position: String,
 }
 
+/// Builder for a typed change-stream watch request; execute with `.batch()` or `.stream()`.
 #[must_use = "a request does nothing until .send() is called"]
 pub struct Watch<'a, C> {
     db: &'a Db,
@@ -5401,6 +5613,7 @@ impl<C: AnyModel> Watch<'_, C> {
         self.from = position.to_string();
         self
     }
+    /// Sets the maximum number of changes requested per batch.
     pub fn limit(mut self, n: u32) -> Self {
         self.limit = Some(n);
         self
@@ -5489,10 +5702,11 @@ const RESUME_ATTEMPTS: u32 = 5;
 const DEFAULT_POLL: Duration = Duration::from_millis(500);
 
 /// Whether a stream that ended with `e` can go on from its position: the server's `stream-paused`,
-/// `busy` and `shutting-down` (retryable 503), or a lost connection.
-fn resumable(e: &Error) -> bool {
+/// `busy` and `shutting-down` (retryable 503), or a lost connection; a 401 when the opening can
+/// be made again (it gets a token anew, and a refused opening ends the stream).
+fn resumable(e: &Error, reopens: bool) -> bool {
     match e {
-        Error::Api(p) => p.status == 503 && p.retryable,
+        Error::Api(p) => p.status == 503 && p.retryable || p.status == 401 && reopens,
         Error::Io(_) | Error::Connect(_) => true,
         _ => false,
     }
@@ -5568,6 +5782,16 @@ fn batch_of(mut v: Value) -> Result<(VecDeque<Value>, String)> {
 }
 
 impl StreamConn {
+    /// Whether another opening gets a connection of its own: a single native connection does not.
+    fn reopens(&self) -> bool {
+        match self {
+            StreamConn::Sync(n) => n.reconnects(),
+            #[cfg(feature = "async")]
+            StreamConn::Async(a) => a.n.reconnects(),
+            StreamConn::Http(_) => true,
+        }
+    }
+
     /// Opens a stream from `from`: its source and the position it starts after.
     fn open(&self, paths: &[String], from: &str, buffer: usize) -> Result<(StreamSrc, Option<String>)> {
         let p: Vec<&str> = paths.iter().map(String::as_str).collect();
@@ -5649,8 +5873,9 @@ impl<C> ChangeStream<C> {
 
     /// What follows an error of the stream: how long to wait before it is opened again, or the
     /// error the stream ends with.
-    fn cut_off(&mut self, e: Error) -> std::result::Result<Duration, Error> {
-        if resumable(&e) && self.at.is_some() && self.failures < RESUME_ATTEMPTS {
+    fn cut_off(&mut self, e: Error, opening: bool) -> std::result::Result<Duration, Error> {
+        let refused_opening = opening && e.status() == Some(401);
+        if !refused_opening && resumable(&e, self.conn.reopens()) && self.at.is_some() && self.failures < RESUME_ATTEMPTS {
             // `stream-paused` names the position after the last record it sent, all of which
             // have been taken: records the caller may not see are passed over.
             if let Error::Api(p) = &e {
@@ -5674,6 +5899,7 @@ impl<C> ChangeStream<C> {
             if self.ended || stop() {
                 return None;
             }
+            let opening = matches!(self.src, StreamSrc::Lost);
             let item: Result<Value> = match &mut self.src {
                 StreamSrc::Sync(c) => c.next_until(stop)?.and_then(|c| c.to_json()),
                 #[cfg(feature = "async")]
@@ -5717,7 +5943,7 @@ impl<C> ChangeStream<C> {
                     self.took(&v);
                     return Some(Ok(v));
                 }
-                Err(e) => match self.cut_off(e) {
+                Err(e) => match self.cut_off(e, opening) {
                     Ok(wait) => {
                         if pause(wait, stop) {
                             return None;
@@ -5743,6 +5969,7 @@ impl<C: AnyModel> ChangeStream<C> {
             let StreamConn::Async(a) = &self.conn else {
                 return Some(Err(Error::Config("next_async: the stream is not over a native connection on tokio".into())));
             };
+            let opening = matches!(self.src, StreamSrc::Lost);
             let item = match &mut self.src {
                 StreamSrc::Async(c) => std::future::poll_fn(|cx| c.as_mut().poll_next(cx)).await?.and_then(|c| c.to_json()),
                 StreamSrc::Lost => {
@@ -5763,7 +5990,7 @@ impl<C: AnyModel> ChangeStream<C> {
                     self.took(&v);
                     return Some(Change::from_json_in(&v, Some(&self.conn)));
                 }
-                Err(e) => match self.cut_off(e) {
+                Err(e) => match self.cut_off(e, opening) {
                     Ok(wait) => tokio::time::sleep(wait).await,
                     Err(e) => return Some(Err(e)),
                 },
@@ -5791,16 +6018,22 @@ impl<C: AnyModel> Iterator for ChangeStream<C> {
 /// A node of any type (`get_untyped`, `list_untyped`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node {
+    /// Schema node type name.
     pub type_: String,
+    /// Canonical slash-separated path of the node.
     pub path: String,
+    /// Decoded JSON map of key parts for this node's level.
     pub key: Map<String, Value>,
+    /// Decoded JSON map of visible non-key fields.
     pub fields: Map<String, Value>,
+    /// Layout fingerprint with which the node was written.
     pub layout: String,
     /// Children by type, in a tree read.
     pub children: Option<std::collections::BTreeMap<String, Vec<Node>>>,
 }
 
 impl Node {
+    /// Decodes an untyped [`Node`] from an API JSON object.
     pub fn from_json(v: &Value) -> Node {
         let obj = |k: &str| v.get(k).and_then(|x| x.as_object()).cloned().unwrap_or_default();
         Node {
@@ -5817,6 +6050,7 @@ impl Node {
     }
 }
 
+/// Builder for an untyped node or subtree read request; execute with `.send()`.
 #[must_use = "a request does nothing until .send() is called"]
 pub struct UntypedGet<'a> {
     db: &'a Db,
@@ -5826,10 +6060,12 @@ pub struct UntypedGet<'a> {
 }
 
 impl UntypedGet<'_> {
+    /// Requests the entire granted subtree under this node in one read.
     pub fn tree(mut self) -> Self {
         self.tree = true;
         self
     }
+    /// Pins the read to snapshot version `v`.
     pub fn as_of(mut self, v: Version) -> Self {
         self.as_of = Some(v.0.to_string());
         self
@@ -5841,6 +6077,7 @@ impl UntypedGet<'_> {
         self.as_of = Some(rfc3339_utc(t));
         self
     }
+    /// Executes the untyped read synchronously and returns the decoded [`Node`].
     pub fn send(self) -> Result<Node> {
         self.db.conn.drive(self.run())
     }
@@ -5862,6 +6099,7 @@ impl UntypedGet<'_> {
     }
 }
 
+/// Builder for an untyped collection listing request; execute with `.send()`.
 #[must_use = "a request does nothing until .send() is called"]
 pub struct UntypedList<'a> {
     db: &'a Db,
@@ -5870,14 +6108,17 @@ pub struct UntypedList<'a> {
 }
 
 impl UntypedList<'_> {
+    /// Starts listing strictly after cursor or key `k`.
     pub fn after(mut self, k: impl IntoAfter) -> Self {
         self.params.push(("after", k.into_after().0));
         self
     }
+    /// Caps the page to at most `n` nodes.
     pub fn limit(mut self, n: u32) -> Self {
         self.params.push(("limit", n.to_string()));
         self
     }
+    /// Executes the untyped listing synchronously and returns one [`Page`] of nodes.
     pub fn send(self) -> Result<Page<Node>> {
         self.db.conn.drive(self.run())
     }
@@ -5896,6 +6137,25 @@ impl UntypedList<'_> {
 
 #[cfg(test)]
 mod tests {
+    /// The first copy of a keyed write gets no answer, the second is refused for its credential:
+    /// what happened to the write stays unknown (token function, rule 5).
+    #[test]
+    fn a_401_after_a_lost_answer_is_an_unknown_outcome() {
+        struct LostThenRefused(std::sync::atomic::AtomicUsize);
+        impl crate::Transport for LostThenRefused {
+            fn send(&self, _: &str, _: &str, _: Option<&str>) -> super::Result<(u16, String)> {
+                match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 => Err(super::Error::io("fixture: no answer")),
+                    _ => Ok((401, r#"{"type":"about:blank","title":"unauthorized","status":401,"detail":"token expired","retryable":false}"#.into())),
+                }
+            }
+        }
+        let db = super::Db::new(super::Conn::Http(Box::new(LostThenRefused(Default::default()))));
+        let body = serde_json::json!({"idempotency_key": "k", "ops": []});
+        let e = db.conn.drive(db.conn.txn(&body)).unwrap_err();
+        assert!(e.outcome_unknown(), "{e}");
+    }
+
     #[test]
     fn the_pause_before_a_further_run_is_drawn_up_to_an_end_that_doubles_up_to_200_ms() {
         for (k, end) in [(1, 20), (2, 40), (3, 80), (4, 160), (5, 200), (1000, 200)] {

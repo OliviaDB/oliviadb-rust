@@ -137,8 +137,9 @@ fn answer(fault: &str) -> (u16, bool, &'static str, Option<&'static str>) {
     match fault {
         "refused-credential" => (401, false, "unauthorized", None),
         "503-retry-after" => (503, true, "unavailable", Some("1")),
-        "503-bare" => (503, true, "unavailable", None),
-        "503-final" => (503, false, "unavailable", None),
+        "503-bare" | "lost-then-503" | "504-then-503" => (503, true, "unavailable", None),
+        // "lost-then-503-final": the first copy of a request gets no answer, the next one this
+        "503-final" | "lost-then-503-final" => (503, false, "unavailable", None),
         _ => (404, false, "not-found", None),
     }
 }
@@ -165,17 +166,29 @@ fn talk_http<S: Read + Write>(fault: &str, s: S, requests: &AtomicUsize) {
         if s.read_exact(&mut body).is_err() {
             return;
         }
-        let respond = |w: &mut S, status: u16, body: &str, after: Option<&str>| {
-            let after = after.map(|a| format!("Retry-After: {a}\r\n")).unwrap_or_default();
-            let text = format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{after}\r\n{body}", body.len());
+        let respond = |w: &mut S, status: u16, body: &str, extra: &str| {
+            let text = format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}\r\n{body}", body.len());
             let _ = w.write_all(text.as_bytes()).and_then(|()| w.flush());
         };
         let path = head.split(' ').nth(1).unwrap_or_default().to_string();
         if path == "/v1/capabilities" {
-            respond(s.get_mut(), 200, r#"{"features":[]}"#, None);
+            respond(s.get_mut(), 200, r#"{"features":[]}"#, "");
             continue;
         }
-        requests.fetch_add(1, Ordering::SeqCst);
+        let seq = requests.fetch_add(1, Ordering::SeqCst);
+        if seq == 0 && (fault == "lost-then-503-final" || fault == "lost-then-503") {
+            return;
+        }
+        if seq == 0 && fault == "504-then-503" {
+            let p = r#"{"type":"https://olivia-db.com/problems/outcome-unknown","status":504,"detail":"committed on this node, not confirmed by the standby","retryable":true}"#;
+            respond(s.get_mut(), 504, p, "Retry-After-Ms: 10\r\n");
+            continue;
+        }
+        if fault == "504-then-503" || fault == "lost-then-503" {
+            let p = r#"{"type":"https://olivia-db.com/problems/unavailable","status":503,"detail":"standby behind: durable writes blocked","retryable":true}"#;
+            respond(s.get_mut(), 503, p, "Retry-After-Ms: 10\r\n");
+            continue;
+        }
         match fault {
             "reset-after-send" => return,
             "timeout-after-send" => return std::thread::sleep(Duration::from_secs(4)),
@@ -188,7 +201,8 @@ fn talk_http<S: Read + Write>(fault: &str, s: S, requests: &AtomicUsize) {
             }
             _ => {
                 let (status, retryable, kind, after) = answer(fault);
-                respond(s.get_mut(), status, &problem(status, retryable, kind), after);
+                let extra = after.map(|a| format!("Retry-After: {a}\r\n")).unwrap_or_default();
+                respond(s.get_mut(), status, &problem(status, retryable, kind), &extra);
             }
         }
     }
@@ -202,8 +216,7 @@ fn frame(op: u8, stream: u32, body: &[u8]) -> Vec<u8> {
     f
 }
 
-fn error_frame(stream: u32, status: u16, retryable: bool, kind: &str) -> Vec<u8> {
-    let p = problem(status, retryable, kind);
+fn error_frame_raw(stream: u32, status: u16, p: &str) -> Vec<u8> {
     let mut body = status.to_be_bytes().to_vec();
     if p.len() >= 128 {
         body.extend_from_slice(&[(p.len() & 0x7f) as u8 | 0x80, (p.len() >> 7) as u8]);
@@ -212,6 +225,10 @@ fn error_frame(stream: u32, status: u16, retryable: bool, kind: &str) -> Vec<u8>
     }
     body.extend_from_slice(p.as_bytes());
     frame(0x14, stream, &body)
+}
+
+fn error_frame(stream: u32, status: u16, retryable: bool, kind: &str) -> Vec<u8> {
+    error_frame_raw(stream, status, &problem(status, retryable, kind))
 }
 
 fn read_frame(s: &mut impl Read) -> Option<(u8, u32)> {
@@ -246,7 +263,20 @@ fn talk_native<S: Read + Write>(fault: &str, mut s: S, requests: &AtomicUsize) {
         if op != 0x10 {
             continue;
         }
-        requests.fetch_add(1, Ordering::SeqCst);
+        let seq = requests.fetch_add(1, Ordering::SeqCst);
+        if seq == 0 && (fault == "lost-then-503-final" || fault == "lost-then-503") {
+            return;
+        }
+        if seq == 0 && fault == "504-then-503" {
+            let p = r#"{"type":"https://olivia-db.com/problems/outcome-unknown","status":504,"detail":"committed on this node, not confirmed by the standby","retryable":true}"#;
+            send(&mut s, error_frame_raw(stream, 504, p));
+            continue;
+        }
+        if fault == "504-then-503" || fault == "lost-then-503" {
+            let p = r#"{"type":"https://olivia-db.com/problems/unavailable","status":503,"detail":"standby behind: durable writes blocked","retryable":true}"#;
+            send(&mut s, error_frame_raw(stream, 503, p));
+            continue;
+        }
         match fault {
             "reset-after-send" => return,
             "timeout-after-send" => return std::thread::sleep(Duration::from_secs(4)),

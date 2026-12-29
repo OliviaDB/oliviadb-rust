@@ -400,3 +400,38 @@ fn emits_conformance_fixture_refuses_duplicate_numbers_and_supports_help() {
         std::fs::remove_dir_all(d).unwrap();
     }
 }
+
+#[test]
+fn a_keyed_child_that_says_neither_unique_nor_duplicate_is_named() {
+    #[derive(oliviadb::Node)]
+    #[olv(aggregate)]
+    #[allow(dead_code)]
+    struct Shop {
+        #[olv(key, ty = "string(8)")]
+        id: String,
+    }
+    #[derive(oliviadb::Node)]
+    #[olv(child, parent = Shop)]
+    #[allow(dead_code)]
+    struct Neither {
+        #[olv(key, ty = "string(8)")]
+        number: String,
+    }
+    #[derive(oliviadb::Node)]
+    #[olv(child, parent = Shop, unique)]
+    #[allow(dead_code)]
+    struct One {
+        #[olv(key, ty = "string(8)")]
+        number: String,
+    }
+    #[derive(oliviadb::Node)]
+    #[olv(child, parent = Shop, duplicate)]
+    #[allow(dead_code)]
+    struct Many {
+        #[olv(key, ty = "string(8)")]
+        number: String,
+    }
+    let schema = oliviadb::schema::Schema::new("twins", 1).node::<Shop>().node::<Neither>().node::<One>().node::<Many>();
+    assert!(schema.olv().unwrap().contains("child Neither [number: string(8)] duplicate {"));
+    assert_eq!(schema.warnings(), ["Shop/Neither: says neither unique nor duplicate; 0.7 emits duplicate, 0.8 will emit unique; write the one you mean"]);
+}

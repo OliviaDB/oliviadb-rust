@@ -50,6 +50,7 @@
 //! it can. A stream that is dropped stops after the item its thread is producing; a change stream
 //! waiting for a record ends when the next record, or the end of the connection, wakes its thread.
 
+#[allow(deprecated)] // implements deprecated AsyncDb over dsl::Db
 use crate::dsl::{AnyModel, CanList, CanWatch, Cancel, Conn, Db};
 use crate::{Error, Result};
 use std::pin::Pin;
@@ -65,13 +66,33 @@ impl Drop for CancelOnDrop {
     }
 }
 
+/// `f` on tokio's blocking pool; dropping the future stops its requests ([`Cancel`]).
+pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    let cancel = Arc::new(Cancel::default());
+    // Dropped with this future: tells the thread's requests to stop.
+    let _on_drop = CancelOnDrop(cancel.clone());
+    tokio::task::spawn_blocking(move || {
+        let _installed = Cancel::install(&cancel);
+        f()
+    })
+    .await
+    .unwrap_or_else(|e| Err(Error::Config(format!("the request's thread failed: {e}"))))
+}
+
 /// A [`Db`] for async code; cheap to clone (it shares the `Db`).
 #[derive(Clone)]
+#[deprecated(
+    since = "0.7.1",
+    note = "API 1 is deprecated (keeps working through 0.7): use your structs as the model (`oliviadb::model::EntityDb` with `AsyncNative`) or `oliviadb codegen --api 2` (`oliviadb::v2::AsyncDb`)"
+)]
+#[allow(deprecated)] // wraps deprecated dsl::Db
 pub struct AsyncDb {
     db: Arc<Db>,
 }
 
+#[allow(deprecated)] // implements deprecated AsyncDb
 impl AsyncDb {
+    /// Wraps a synchronous [`Db`] so its operations run on Tokio's blocking pool (or directly over [`AsyncDb::native`]).
     pub fn new(db: Db) -> AsyncDb {
         AsyncDb { db: Arc::new(db) }
     }
@@ -104,15 +125,7 @@ impl AsyncDb {
         F: FnOnce(&Db) -> Result<T> + Send + 'static,
     {
         let db = self.db.clone();
-        let cancel = Arc::new(Cancel::default());
-        // Dropped with this future: tells the thread's requests (over `AsyncDb::native`) to stop.
-        let _on_drop = CancelOnDrop(cancel.clone());
-        tokio::task::spawn_blocking(move || {
-            let _installed = Cancel::install(&cancel);
-            f(&db)
-        })
-        .await
-        .unwrap_or_else(|e| Err(Error::Config(format!("the request's thread failed: {e}"))))
+        blocking(move || f(&db)).await
     }
 
     /// Every node of a listing, page after page, as one snapshot ([`crate::dsl::List::iter`]

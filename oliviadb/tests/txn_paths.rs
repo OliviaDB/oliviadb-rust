@@ -3,6 +3,7 @@
 //! `Type/key/Type/key` (spec path-keys.md); `POST /v1/txn` is sent once per run of the closure
 //! (docs/network-api.md "Writes"); a twin's `@n` is its position when the request arrives.
 
+#![allow(deprecated)] // tests API 1 dsl::Db / aio::AsyncDb
 use oliviadb::dsl::{CanDelete, CanGet, CanUpdate, Conn, Db, Model, NodePath, Patch, Path, Raw};
 use oliviadb::{Error, Result, Transport};
 use serde_json::{json, Map, Value};

@@ -272,6 +272,7 @@ async fn a_server_that_never_answers_the_handshake_is_given_up() {
 /// future of `run` sends CANCEL for it (the blocking client would only abandon the wait, and its
 /// own timeout is 30 s: the bound here is `LIMIT`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(deprecated)] // tests deprecated aio::AsyncDb::native
 async fn a_typed_request_over_async_native_is_cancelled_when_its_future_is_dropped() {
     use oliviadb::aio::AsyncDb;
     use oliviadb::dsl::doc_fixture::NotePath;
@@ -286,6 +287,7 @@ async fn a_typed_request_over_async_native_is_cancelled_when_its_future_is_dropp
 
 /// A typed read is decoded from the answer of the async connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(deprecated)] // tests deprecated aio::AsyncDb::native
 async fn a_typed_error_answer_over_async_native_is_an_api_error() {
     use oliviadb::aio::AsyncDb;
     use oliviadb::dsl::doc_fixture::NotePath;

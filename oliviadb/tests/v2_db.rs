@@ -4,7 +4,7 @@
 //! `returning`, `idempotency_key`). The types have the shape of what `oliviadb codegen --api 2 --lang rust` writes.
 
 use oliviadb::dsl::Conn;
-use oliviadb::v2::db::{node_path, CanDelete, CanInsert, CanPut, CanUpdate, Cmp, Cond, Condition, Db, Draft, Fields, Guards, KeyType, NodeKey, Patch};
+use oliviadb::v2::db::{node_path, CanDelete, CanInsert, CanPut, CanUpdate, Cmp, Cond, Condition, Db, Draft, Fields, Guards, KeyType, NodeKey, Patch, Txn};
 use oliviadb::v2::{Decimal, Find, Version, Wire, WireError};
 use oliviadb::{Result, Transport};
 use serde_json::{json, Map, Value};
@@ -104,6 +104,20 @@ fn an_insert_is_one_operation_with_the_draft_fields_and_the_key() {
     let body: Value = serde_json::from_str(&c[0].2).unwrap();
     assert_eq!(body, json!({"ops":[{"op":"insert","path":"Customer/C1/Account/A1","fields":{"balance":"5.00"}}],"idempotency_key":"open:A1"}));
     assert_eq!(w.results[0].path.as_deref(), Some("Customer/C1/Account/A1"));
+}
+
+/// OliviaDB/oliviadb#107: an operation added to a `Txn` that was sent would reach nobody.
+#[test]
+fn a_txn_that_was_sent_takes_no_more() {
+    let (db, t) = db(r#"{"version":"7","results":[{"op":"delete"}]}"#);
+    let id = CustomerKey { id: "C1".into() };
+    let mut own = Txn::default();
+    own.delete((&id,), &Guards::default()).unwrap();
+    db.send(&own).unwrap();
+    for refused in [own.delete((&id,), &Guards::default()), own.unchanged_since(&[&id], Version::parse("1").unwrap())] {
+        assert_eq!(refused.unwrap_err().to_string(), "configuration: the transaction was already sent: an operation added now would never reach the server");
+    }
+    assert_eq!(t.calls.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -246,4 +260,25 @@ fn a_put_is_one_put_operation_with_guards_and_a_typed_read() {
     );
     assert_eq!(w.results[0].op, "update");
     assert_eq!(a.number, "A1");
+}
+
+/// `sdk-dsl.md` 3.10: one set of names in a write's result.
+#[test]
+fn the_words_of_the_server_become_the_outcomes_of_the_table() {
+    use oliviadb::model::Outcome;
+    let table = [
+        ("insert", Outcome::Inserted),
+        ("update", Outcome::Updated),
+        ("delete", Outcome::Deleted),
+        ("unchanged", Outcome::Checked),
+        ("check", Outcome::Checked),
+        ("read", Outcome::Read),
+        ("move", Outcome::Moved),
+        ("copy", Outcome::Copied),
+        ("frobnicate", Outcome::Other("frobnicate".into())),
+    ];
+    for (op, outcome) in table {
+        let result = oliviadb::v2::db::OpResult { op: op.into(), path: None, values: None };
+        assert_eq!(result.outcome(), outcome, "{op}");
+    }
 }

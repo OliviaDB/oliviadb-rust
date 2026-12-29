@@ -1,0 +1,5 @@
+error: a projection has only `projection = Type`: it shows some fields of that node
+ --> tests/model_ui/projection_marked.rs:5:8
+  |
+5 | struct Balance {
+  |        ^^^^^^^

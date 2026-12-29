@@ -1,0 +1,1330 @@
+{
+  "version": 1,
+  "schema": "schema shop version 1\n\naggregate Customer {\n  key id: string(32)\n  name: string(80)\n  email: string(120)\n  balance: decimal(12,2)\n\n  child Order [number: string(36)] unique {\n    item: string(80)\n    total: decimal(12,2)\n  }\n}\n\nindex customer_by_email on Customer(email) unique\n\nprofile app for service \"app\" {\n  consistency strong\n  idempotency keep 1d\n  txn scope cross max 4 records\n  get    Customer/{id}/**\n  list   Customer limit 100\n  insert Customer\n  insert Customer/{id}/Order\n  update Customer/{id}\n  delete Customer/{id}\n}\n",
+  "seed": [
+    {
+      "method": "POST",
+      "path": "/v1/aggregates/Customer/C1",
+      "body": {
+        "fields": {
+          "name": "Ann",
+          "email": "ann@example.com",
+          "balance": "10.00"
+        }
+      },
+      "answer": {
+        "status": 201,
+        "body": {}
+      }
+    }
+  ],
+  "note": "`steps` are operations on the model (sdk-model.md). `requests` are what the SDK sends, in order; `answer` is what the server says: the members given must be there with these values. A request with `other` is another client's write, not the SDK's. `V1`, `V2` stand for the versions the server answers. `key` marks requests sent under one idempotency key; its text is the SDK's own. `header_key` is the same key sent as the HTTP header `Idempotency-Key`, as it is, without quotes. Before each case the records are deleted and `seed` is sent.",
+  "cases": [
+    {
+      "name": "save sends the changed fields and guards the node's version",
+      "steps": [
+        {
+          "do": "get",
+          "type": "Customer",
+          "key": [
+            "C1"
+          ],
+          "as": "c"
+        },
+        {
+          "do": "set",
+          "on": "c",
+          "field": "name",
+          "value": "Ann B."
+        },
+        {
+          "do": "save",
+          "on": "c"
+        }
+      ],
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v1/aggregates/Customer/C1",
+          "answer": {
+            "status": 200,
+            "body": {
+              "path": "Customer/C1",
+              "type": "Customer",
+              "key": {
+                "id": "C1"
+              },
+              "fields": {
+                "name": "Ann",
+                "email": "ann@example.com",
+                "balance": "10.00"
+              },
+              "version": "V1"
+            }
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/txn",
+          "body": {
+            "ops": [
+              {
+                "op": "unchanged",
+                "path": "Customer/C1",
+                "since": "V1"
+              },
+              {
+                "op": "update",
+                "path": "Customer/C1",
+                "fields": {
+                  "name": "Ann B."
+                },
+                "returning": true
+              }
+            ]
+          },
+          "answer": {
+            "status": 200,
+            "body": {
+              "version": "V2",
+              "results": [
+                {
+                  "op": "unchanged"
+                },
+                {
+                  "op": "update",
+                  "path": "Customer/C1",
+                  "values": {
+                    "name": "Ann B.",
+                    "email": "ann@example.com",
+                    "balance": "10.00"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "save without a change sends nothing",
+      "steps": [
+        {
+          "do": "get",
+          "type": "Customer",
+          "key": [
+            "C1"
+          ],
+          "as": "c"
+        },
+        {
+          "do": "save",
+          "on": "c"
+        }
+      ],
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v1/aggregates/Customer/C1",
+          "answer": {
+            "status": 200,
+            "body": {
+              "path": "Customer/C1",
+              "type": "Customer",
+              "key": {
+                "id": "C1"
+              },
+              "fields": {
+                "name": "Ann",
+                "email": "ann@example.com",
+                "balance": "10.00"
+              },
+              "version": "V1"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "update of two values sends the difference under the first one's version",
+      "steps": [
+        {
+          "do": "get",
+          "type": "Customer",
+          "key": [
+            "C1"
+          ],
+          "as": "before"
+        },
+        {
+          "do": "copy",
+          "from": "before",
+          "as": "after",
+          "field": "name",
+          "value": "Ann B."
+        },
+        {
+          "do": "update",
+          "before": "before",
+          "after": "after"
+        }
+      ],
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v1/aggregates/Customer/C1",
+          "answer": {
+            "status": 200,
+            "body": {
+              "path": "Customer/C1",
+              "type": "Customer",
+              "key": {
+                "id": "C1"
+              },
+              "fields": {
+                "name": "Ann",
+                "email": "ann@example.com",
+                "balance": "10.00"
+              },
+              "version": "V1"
+            }
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/txn",
+          "body": {
+            "ops": [
+              {
+                "op": "unchanged",
+                "path": "Customer/C1",
+                "since": "V1"
+              },
+              {
+                "op": "update",
+                "path": "Customer/C1",
+                "fields": {
+                  "name": "Ann B."
+                },
+                "returning": true
+              }
+            ]
+          },
+          "answer": {
+            "status": 200,
+            "body": {
+              "version": "V2",
+              "results": [
+                {
+                  "op": "unchanged"
+                },
+                {
+                  "op": "update",
+                  "path": "Customer/C1",
+                  "values": {
+                    "name": "Ann B.",
+                    "email": "ann@example.com",
+                    "balance": "10.00"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "save by field checks only the changed fields",
+      "steps": [
+        {
+          "do": "get",
+          "type": "Customer",
+          "key": [
+            "C1"
+          ],
+          "as": "c"
+        },
+        {
+          "do": "set",
+          "on": "c",
+          "field": "name",
+          "value": "Ann B."
+        },
+        {
+          "do": "save_by_field",
+          "on": "c"
+        }
+      ],
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v1/aggregates/Customer/C1",
+          "answer": {
+            "status": 200,
+            "body": {
+              "path": "Customer/C1",
+              "type": "Customer",
+              "key": {
+                "id": "C1"
+              },
+              "fields": {
+                "name": "Ann",
+                "email": "ann@example.com",
+                "balance": "10.00"
+              },
+              "version": "V1"
+            }
+          }
+        },
+        {
+          "method": "PATCH",
+          "path": "/v1/aggregates/Customer/C1",
+          "body": {
+            "fields": {
+              "balance": "6.00"
+            }
+          },
+          "other": true,
+          "answer": {
+            "status": 200,
+            "body": {}
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/txn",
+          "body": {
+            "ops": [
+              {
+                "op": "check",
+                "path": "Customer/C1",
+                "where": {
+                  "name": {
+                    "eq": "Ann"
+                  }
+                }
+              },
+              {
+                "op": "update",
+                "path": "Customer/C1",
+                "fields": {
+                  "name": "Ann B."
+                },
+                "returning": true
+              }
+            ]
+          },
+          "answer": {
+            "status": 200,
+            "body": {
+              "version": "V2",
+              "results": [
+                {
+                  "op": "check"
+                },
+                {
+                  "op": "update",
+                  "path": "Customer/C1",
+                  "values": {
+                    "name": "Ann B.",
+                    "email": "ann@example.com",
+                    "balance": "6.00"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "save refuses a node another writer changed, whatever the field",
+      "steps": [
+        {
+          "do": "get",
+          "type": "Customer",
+          "key": [
+            "C1"
+          ],
+          "as": "c"
+        },
+        {
+          "do": "set",
+          "on": "c",
+          "field": "name",
+          "value": "Ann B."
+        },
+        {
+          "do": "save",
+          "on": "c",
+          "raises": "ConcurrentUpdate"
+        }
+      ],
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v1/aggregates/Customer/C1",
+          "answer": {
+            "status": 200,
+            "body": {
+              "path": "Customer/C1",
+              "type": "Customer",
+              "key": {
+                "id": "C1"
+              },
+              "fields": {
+                "name": "Ann",
+                "email": "ann@example.com",
+                "balance": "10.00"
+              },
+              "version": "V1"
+            }
+          }
+        },
+        {
+          "method": "PATCH",
+          "path": "/v1/aggregates/Customer/C1",
+          "body": {
+            "fields": {
+              "balance": "6.00"
+            }
+          },
+          "other": true,
+          "answer": {
+            "status": 200,
+            "body": {}
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/txn",
+          "body": {
+            "ops": [
+              {
+                "op": "unchanged",
+                "path": "Customer/C1",
+                "since": "V1"
+              },
+              {
+                "op": "update",
+                "path": "Customer/C1",
+                "fields": {
+                  "name": "Ann B."
+                },
+                "returning": true
+              }
+            ]
+          },
+          "answer": {
+            "status": 412,
+            "body": {
+              "type": "https://olivia-db.com/problems/precondition-failed",
+              "reason": "changed",
+              "op_index": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "check, increment and insert_under need no read",
+      "steps": [
+        {
+          "do": "run_txn",
+          "steps": [
+            {
+              "do": "check",
+              "ref": [
+                "Customer",
+                "C1"
+              ],
+              "where": {
+                "balance": {
+                  "ge": "4.00"
+                }
+              }
+            },
+            {
+              "do": "increment",
+              "ref": [
+                "Customer",
+                "C1"
+              ],
+              "field": "balance",
+              "by": "-4.00"
+            },
+            {
+              "do": "insert_under",
+              "ref": [
+                "Customer",
+                "C1"
+              ],
+              "type": "Order",
+              "value": {
+                "number": "o-1",
+                "item": "pen",
+                "total": "4.00"
+              }
+            }
+          ]
+        }
+      ],
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/txn",
+          "body": {
+            "ops": [
+              {
+                "op": "check",
+                "path": "Customer/C1",
+                "where": {
+                  "balance": {
+                    "ge": "4.00"
+                  }
+                }
+              },
+              {
+                "op": "update",
+                "path": "Customer/C1",
+                "add": {
+                  "balance": "-4.00"
+                },
+                "returning": true
+              },
+              {
+                "op": "insert",
+                "path": "Customer/C1/Order/o-1",
+                "fields": {
+                  "item": "pen",
+                  "total": "4.00"
+                },
+                "returning": true
+              }
+            ]
+          },
+          "answer": {
+            "status": 200,
+            "body": {
+              "version": "V1",
+              "results": [
+                {
+                  "op": "check"
+                },
+                {
+                  "op": "update",
+                  "path": "Customer/C1",
+                  "values": {
+                    "name": "Ann",
+                    "email": "ann@example.com",
+                    "balance": "6.00"
+                  }
+                },
+                {
+                  "op": "insert",
+                  "path": "Customer/C1/Order/o-1",
+                  "values": {
+                    "item": "pen",
+                    "total": "4.00"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "a get in a transaction is a dependency, and a changed node runs the work again",
+      "steps": [
+        {
+          "do": "run_txn",
+          "steps": [
+            {
+              "do": "get",
+              "type": "Customer",
+              "key": [
+                "C1"
+              ],
+              "as": "c"
+            },
+            {
+              "do": "set",
+              "on": "c",
+              "field": "name",
+              "value": "Ann B."
+            },
+            {
+              "do": "save",
+              "on": "c"
+            }
+          ]
+        }
+      ],
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/aggregates:batchGet",
+          "body": {
+            "paths": [
+              "Customer/C1"
+            ]
+          },
+          "answer": {
+            "status": 200,
+            "body": {
+              "results": [
+                {
+                  "path": "Customer/C1",
+                  "status": 200
+                }
+              ],
+              "version": "V1"
+            }
+          }
+        },
+        {
+          "method": "PATCH",
+          "path": "/v1/aggregates/Customer/C1",
+          "body": {
+            "fields": {
+              "balance": "6.00"
+            }
+          },
+          "other": true,
+          "answer": {
+            "status": 200,
+            "body": {}
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/txn",
+          "body": {
+            "ops": [
+              {
+                "op": "unchanged",
+                "path": "Customer/C1",
+                "since": "V1"
+              },
+              {
+                "op": "update",
+                "path": "Customer/C1",
+                "fields": {
+                  "name": "Ann B."
+                },
+                "returning": true
+              }
+            ]
+          },
+          "answer": {
+            "status": 412,
+            "body": {
+              "type": "https://olivia-db.com/problems/precondition-failed",
+              "reason": "changed",
+              "op_index": 0
+            }
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/aggregates:batchGet",
+          "body": {
+            "paths": [
+              "Customer/C1"
+            ]
+          },
+          "answer": {
+            "status": 200,
+            "body": {
+              "results": [
+                {
+                  "path": "Customer/C1",
+                  "status": 200
+                }
+              ],
+              "version": "V2"
+            }
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/txn",
+          "body": {
+            "ops": [
+              {
+                "op": "unchanged",
+                "path": "Customer/C1",
+                "since": "V2"
+              },
+              {
+                "op": "update",
+                "path": "Customer/C1",
+                "fields": {
+                  "name": "Ann B."
+                },
+                "returning": true
+              }
+            ]
+          },
+          "answer": {
+            "status": 200,
+            "body": {
+              "version": "V3",
+              "results": [
+                {
+                  "op": "unchanged"
+                },
+                {
+                  "op": "update",
+                  "path": "Customer/C1",
+                  "values": {
+                    "name": "Ann B.",
+                    "email": "ann@example.com",
+                    "balance": "6.00"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "a node that was not there must still not be there",
+      "steps": [
+        {
+          "do": "run_txn",
+          "max_attempts": 1,
+          "raises": "ConcurrentUpdate",
+          "steps": [
+            {
+              "do": "find",
+              "type": "Customer",
+              "key": [
+                "C2"
+              ],
+              "as": "none"
+            },
+            {
+              "do": "increment",
+              "ref": [
+                "Customer",
+                "C1"
+              ],
+              "field": "balance",
+              "by": "1.00"
+            }
+          ]
+        }
+      ],
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/aggregates:batchGet",
+          "body": {
+            "paths": [
+              "Customer/C2"
+            ]
+          },
+          "answer": {
+            "status": 200,
+            "body": {
+              "results": [
+                {
+                  "path": "Customer/C2",
+                  "status": 404
+                }
+              ],
+              "version": "V1"
+            }
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/aggregates/Customer/C2",
+          "body": {
+            "fields": {
+              "name": "Ann",
+              "email": "bo@example.com",
+              "balance": "10.00"
+            }
+          },
+          "other": true,
+          "answer": {
+            "status": 201,
+            "body": {}
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/txn",
+          "body": {
+            "ops": [
+              {
+                "op": "unchanged",
+                "path": "Customer/C2",
+                "since": "V1"
+              },
+              {
+                "op": "update",
+                "path": "Customer/C1",
+                "add": {
+                  "balance": "1.00"
+                },
+                "returning": true
+              }
+            ]
+          },
+          "answer": {
+            "status": 412,
+            "body": {
+              "type": "https://olivia-db.com/problems/precondition-failed",
+              "reason": "changed",
+              "op_index": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "a work that only reads is confirmed by batchGet: the highest absent node appeared",
+      "steps": [
+        {
+          "do": "run_txn",
+          "max_attempts": 1,
+          "raises": "ConcurrentUpdate",
+          "steps": [
+            {
+              "do": "find",
+              "ref": [
+                "Customer",
+                "C3"
+              ],
+              "type": "Order",
+              "key": [
+                "o-1"
+              ],
+              "as": "none"
+            }
+          ]
+        }
+      ],
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/aggregates:batchGet",
+          "body": {
+            "paths": [
+              "Customer/C3",
+              "Customer/C3/Order/o-1"
+            ]
+          },
+          "answer": {
+            "status": 200,
+            "body": {
+              "results": [
+                {
+                  "path": "Customer/C3",
+                  "status": 404
+                },
+                {
+                  "path": "Customer/C3/Order/o-1",
+                  "status": 404
+                }
+              ],
+              "version": "V1"
+            }
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/aggregates/Customer/C3",
+          "body": {
+            "fields": {
+              "name": "Ann",
+              "email": "cy@example.com",
+              "balance": "10.00"
+            }
+          },
+          "other": true,
+          "answer": {
+            "status": 201,
+            "body": {}
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/aggregates:batchGet",
+          "body": {
+            "paths": [
+              "Customer/C3"
+            ]
+          },
+          "answer": {
+            "status": 200,
+            "body": {
+              "results": [
+                {
+                  "path": "Customer/C3",
+                  "status": 200
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "a fetch guards the children that are not there yet",
+      "steps": [
+        {
+          "do": "run_txn",
+          "max_attempts": 1,
+          "raises": "ConcurrentUpdate",
+          "steps": [
+            {
+              "do": "get",
+              "type": "Customer",
+              "key": [
+                "C1"
+              ],
+              "fetch": [
+                "orders"
+              ],
+              "as": "c"
+            }
+          ]
+        }
+      ],
+      "requests": [
+        {
+          "method": "GET",
+          "path": "/v1/aggregates/Customer/C1?fetch=Order",
+          "answer": {
+            "status": 200,
+            "body": {
+              "path": "Customer/C1",
+              "type": "Customer",
+              "key": {
+                "id": "C1"
+              },
+              "fields": {
+                "name": "Ann",
+                "email": "ann@example.com",
+                "balance": "10.00"
+              },
+              "version": "V1"
+            }
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/aggregates/Customer/C1/Order/o-9",
+          "body": {
+            "fields": {
+              "item": "ink",
+              "total": "1.00"
+            }
+          },
+          "other": true,
+          "answer": {
+            "status": 201,
+            "body": {}
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/txn",
+          "body": {
+            "ops": [
+              {
+                "op": "unchanged",
+                "path": "Customer/C1",
+                "since": "V1",
+                "scope": "aggregate"
+              }
+            ]
+          },
+          "answer": {
+            "status": 412,
+            "body": {
+              "type": "https://olivia-db.com/problems/precondition-failed",
+              "reason": "changed",
+              "op_index": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "an insert that meets the key raises the declared exception",
+      "declare": {
+        "Customer": {
+          "already_exists": "DuplicateCustomer"
+        }
+      },
+      "steps": [
+        {
+          "do": "insert",
+          "type": "Customer",
+          "value": {
+            "name": "Ann",
+            "email": "ann@example.com",
+            "balance": "10.00",
+            "id": "C1"
+          },
+          "raises": "DuplicateCustomer"
+        }
+      ],
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/aggregates/Customer/C1",
+          "body": {
+            "fields": {
+              "name": "Ann",
+              "email": "ann@example.com",
+              "balance": "10.00"
+            },
+            "returning": true
+          },
+          "answer": {
+            "status": 409,
+            "body": {
+              "type": "https://olivia-db.com/problems/conflict",
+              "reason": "exists"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "an attempt sent again under its key is applied once",
+      "steps": [
+        {
+          "do": "run_txn",
+          "drop_first_answer": true,
+          "steps": [
+            {
+              "do": "increment",
+              "ref": [
+                "Customer",
+                "C1"
+              ],
+              "field": "balance",
+              "by": "1.00"
+            }
+          ]
+        }
+      ],
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/txn",
+          "body": {
+            "ops": [
+              {
+                "op": "update",
+                "path": "Customer/C1",
+                "add": {
+                  "balance": "1.00"
+                },
+                "returning": true
+              }
+            ]
+          },
+          "answer": {
+            "status": 200,
+            "body": {
+              "version": "V1",
+              "results": [
+                {
+                  "op": "update"
+                }
+              ]
+            }
+          },
+          "key": "k1"
+        },
+        {
+          "method": "POST",
+          "path": "/v1/txn",
+          "body": {
+            "ops": [
+              {
+                "op": "update",
+                "path": "Customer/C1",
+                "add": {
+                  "balance": "1.00"
+                },
+                "returning": true
+              }
+            ]
+          },
+          "answer": {
+            "status": 200,
+            "body": {
+              "version": "V1",
+              "replayed": true
+            }
+          },
+          "key": "k1"
+        }
+      ]
+    },
+    {
+      "name": "a key with only the read scope: one dependency is confirmed by batchGet",
+      "steps": [
+        {
+          "do": "run_txn",
+          "max_attempts": 1,
+          "steps": [
+            {
+              "do": "get",
+              "ref": [
+                "Customer",
+                "C1"
+              ],
+              "as": "c"
+            }
+          ]
+        }
+      ],
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/aggregates:batchGet",
+          "key_scopes": "read",
+          "body": {
+            "paths": [
+              "Customer/C1"
+            ]
+          },
+          "answer": {
+            "status": 200,
+            "body": {
+              "results": [
+                {
+                  "path": "Customer/C1",
+                  "status": 200
+                }
+              ]
+            }
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/aggregates:batchGet",
+          "key_scopes": "read",
+          "body": {
+            "paths": [
+              "Customer/C1"
+            ]
+          },
+          "answer": {
+            "status": 200,
+            "body": {
+              "results": [
+                {
+                  "path": "Customer/C1",
+                  "status": 200
+                }
+              ]
+            }
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/txn",
+          "key_scopes": "read",
+          "other": true,
+          "body": {
+            "ops": [
+              {
+                "op": "unchanged",
+                "path": "Customer/C1",
+                "since": "0"
+              }
+            ]
+          },
+          "answer": {
+            "status": 403,
+            "body": {}
+          }
+        }
+      ]
+    },
+    {
+      "name": "a write of another node does not refuse a work that only reads",
+      "steps": [
+        {
+          "do": "run_txn",
+          "max_attempts": 1,
+          "steps": [
+            {
+              "do": "get",
+              "ref": [
+                "Customer",
+                "C1"
+              ],
+              "as": "c"
+            }
+          ]
+        }
+      ],
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/aggregates:batchGet",
+          "body": {
+            "paths": [
+              "Customer/C1"
+            ]
+          },
+          "answer": {
+            "status": 200,
+            "body": {
+              "results": [
+                {
+                  "path": "Customer/C1",
+                  "status": 200,
+                  "node": {
+                    "version": "V1",
+                    "fields": {
+                      "name": "Ann",
+                      "email": "ann@example.com",
+                      "balance": "10.00"
+                    }
+                  }
+                }
+              ],
+              "version": "V1"
+            }
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/aggregates/Customer/C2",
+          "body": {
+            "fields": {
+              "name": "Bo",
+              "email": "bo@example.com",
+              "balance": "1.00"
+            }
+          },
+          "other": true,
+          "answer": {
+            "status": 201,
+            "body": {}
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/aggregates:batchGet",
+          "body": {
+            "paths": [
+              "Customer/C1"
+            ]
+          },
+          "answer": {
+            "status": 200,
+            "body": {
+              "results": [
+                {
+                  "path": "Customer/C1",
+                  "status": 200,
+                  "node": {
+                    "version": "V2",
+                    "fields": {
+                      "name": "Ann",
+                      "email": "ann@example.com",
+                      "balance": "10.00"
+                    }
+                  }
+                }
+              ],
+              "version": "V2"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "a single insert under a key is found by that key and replayed when sent again",
+      "steps": [
+        {
+          "do": "insert",
+          "type": "Customer",
+          "value": {
+            "id": "C2",
+            "name": "Bo",
+            "email": "bo@example.com",
+            "balance": "1.00"
+          }
+        },
+        {
+          "do": "txn_result",
+          "key": "k1"
+        }
+      ],
+      "requests": [
+        {
+          "method": "POST",
+          "path": "/v1/aggregates/Customer/C2",
+          "body": {
+            "fields": {
+              "name": "Bo",
+              "email": "bo@example.com",
+              "balance": "1.00"
+            },
+            "returning": true
+          },
+          "header_key": "k1",
+          "answer": {
+            "status": 201,
+            "body": {
+              "version": "V1"
+            }
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/txn",
+          "body": {
+            "lookup": true
+          },
+          "key": "k1",
+          "answer": {
+            "status": 200,
+            "body": {
+              "version": "V1",
+              "replayed": true
+            }
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/aggregates/Customer/C2",
+          "body": {
+            "fields": {
+              "name": "Bo",
+              "email": "bo@example.com",
+              "balance": "1.00"
+            },
+            "returning": true
+          },
+          "header_key": "k1",
+          "other": true,
+          "answer": {
+            "status": 201,
+            "body": {
+              "version": "V1",
+              "replayed": true
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
